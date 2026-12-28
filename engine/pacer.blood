@@ -1,0 +1,25 @@
+/// The mixer thread's clock on Windows: "Pro Audio" scheduling from MMCSS, and sleeps on a high-resolution
+/// waitable timer, which wake within a fraction of a millisecond where `Sleep` can be 15 ms late.
+namespace engine
+
+pub layer WinPacer: mixer.Pacer needs { win.Os } {
+    fn promote(frames: u32) -> bool {
+        let task: u32 = 0
+        win.Api.sound_thread(win.wide("Pro Audio").view_of(), mut task) != 0
+    }
+    fn now_ns() -> u64 { win.now().to_u64() * 100 }
+    fn sleep_until(deadline_ns: u64) {
+        let now = win.now().to_u64() * 100
+        if deadline_ns <= now { return }
+        // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS
+        let timer = win.Api.create_timer(0, 0, 2, 0x1f_0003)
+        if timer == 0 {
+            win.Api.sleep(((deadline_ns - now) / 1_000_000).to_u32())
+            return
+        }
+        // Negative: relative, in 100 ns units.
+        let due: i64 = 0 - ((deadline_ns - now) / 100).to_i64()
+        if win.Api.set_timer(timer, mut due, 0, 0, 0, 0) != 0 { let _ = win.Api.wait(timer, 1000) }
+        let _ = win.Api.close(timer)
+    }
+}

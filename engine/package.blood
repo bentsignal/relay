@@ -7,6 +7,8 @@ Package {
         Dep { name: "proto" }
         Dep { name: "ipc", caps: [.Net, .Fs, .Env, .Random] }
         Dep { name: "win", allow_ffi: true }
+        Dep { name: "dsp" }
+        Dep { name: "mixer" }
     ]
     ffi: Ffi { symbols: ["*", "@indirect"] }
 }

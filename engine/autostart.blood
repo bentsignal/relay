@@ -1,0 +1,15 @@
+/// Starting with Windows. The installer turns it on, and uninstalling turns it off.
+namespace engine
+
+priv const RUN_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+priv const RUN_NAME: str = "Relay"
+
+/// Starts the engine at sign-in, in the tray, or stops doing so.
+pub fn set_autostart(on: bool) needs { win.Os } {
+    let key = win.wide(RUN_KEY)
+    let name = win.wide(RUN_NAME)
+    if on {
+        let command = win.wide("${win.quoted(win.program_path())} --background")
+        let _ = win.Api.reg_set(win.HKCU, key.view_of(), name.view_of(), 1, command.view_of(), (command.len() * 2).to_u32())
+    } else { let _ = win.Api.reg_delete(win.HKCU, key.view_of(), name.view_of()) }
+}
