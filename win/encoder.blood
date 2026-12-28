@@ -1,0 +1,275 @@
+/// The graphics card's own video encoder, through Media Foundation, so NVIDIA, AMD and Intel all
+/// What a video encoder makes.
+@derive(Copy, Eq) pub enum Codec { H264, Hevc, Av1 }
+
+pub fn Codec.name(c: Codec) -> str { match c { .H264 => "H.264", .Hevc => "HEVC", .Av1 => "AV1" } }
+
+/// work. Pictures stay on the card; only the finished stream comes back.
+namespace win
+
+priv const SURFACES: u64 = 8
+/// Pictures that may wait for the encoder. It is sometimes busy just when the next one is there.
+priv const QUEUE: u64 = 3
+priv const HR_FALSE: i32 = 1
+
+pub struct Encoder {
+    gpu: Gpu
+    mft: u64
+    events: u64
+    manager: u64
+    scratch: u64
+    /// Pictures the encoder has asked for and not been given.
+    wants: u64 = 0
+    surfaces: Vec<u64> = []
+    queue: Vec<Shot> = []
+    next: u64 = 0
+    /// Frame times are sent relative to this, so they stay small.
+    base: i64
+    api: u64
+    /// When the last keyframe was asked for.
+    key_at: i64 = 0
+    pub width: u32
+    pub height: u32
+    pub codec: Codec
+}
+
+/// A picture that waits for the encoder.
+@derive(Copy) priv struct Shot { ix: u64, at: i64, duration: i64 }
+
+/// One encoded frame, in the encoder's start-code form.
+pub struct Packet { pub at: i64, pub key: bool, pub bytes: Vec<u8> }
+
+priv fn media_type() -> u64 needs { Os } fails { Error } {
+    let t: u64 = 0
+    ok(Api.mf_create_media_type(mut t), "MFCreateMediaType")?
+    t
+}
+
+priv fn subtype(codec: Codec) -> Guid {
+    match codec { .H264 => MFVideoFormat_H264, .Hevc => MFVideoFormat_HEVC, .Av1 => MFVideoFormat_AV1 }
+}
+
+/// The graphics card's encoders for `codec`, best first, on the card `luid` names or on any.
+/// `activate` makes the first one that will; otherwise 1 says there is one.
+priv fn find_encoder(luid: u64, codec: Codec, activate: bool) -> u64 needs { Os, std.Unsafe } fails { Error } {
+    let attrs: u64 = 0
+    ok(Api.mf_create_attributes(mut attrs, 1), "MFCreateAttributes")?
+    let blob = zalloc(8)
+    wr64(blob, 0, luid)
+    if luid != 0 { let _ = Call.guid_2(method(attrs, IMFAttributes_SetBlob), attrs, [MFT_ENUM_ADAPTER_LUID], blob, 8) }
+    let list: u64 = 0
+    let count: u32 = 0
+    // Hardware encoders, best first.
+    let hr = Api.mft_enum([MFT_CATEGORY_VIDEO_ENCODER], 0x44, [MFMediaType_Video, MFVideoFormat_NV12], [MFMediaType_Video, subtype(codec)], attrs, mut list, mut count)
+    release(attrs)
+    Api.mem_free(blob)
+    ok(hr, "look for a video encoder")?
+    let mft: u64 = 0
+    for i in 0..count.to_u64() {
+        let a = rd64(list, i * 8)
+        if mft == 0 && activate { let _ = Call.guid_out(method(a, IMFActivate_ActivateObject), a, [IID_IMFTransform], mut mft) }
+        if mft == 0 && !activate { mft = 1 }
+        release(a)
+    }
+    if list != 0 { Api.co_free(list) }
+    if mft == 0 { fail Error { what: "find an ${codec.name()} encoder on the graphics card", hr: 0x8000_4001u32 } }
+    mft
+}
+
+/// The formats a graphics card here can encode, H.264 first. H.264 is there even if none can:
+/// the recorder says why it cannot record.
+pub fn encodable() -> Vec<Codec> needs { Os, std.Unsafe } {
+    let out: Vec<Codec> = [.H264]
+    for c in [Codec.Hevc, .Av1] {
+        if try { find_encoder(0, c, false)? == 1 } catch { Error { .. } => false } { out.push(c) }
+    }
+    out
+}
+
+/// Sets one encoder option. Encoders differ in what they accept, so refusal is not an error.
+priv fn option(codec: u64, scratch: u64, key: Guid, v: u32) needs { Os, std.Unsafe } {
+    wr64(scratch, 0, 19)
+    wr64(scratch, 8, v.to_u64())
+    wr64(scratch, 16, 0)
+    let _ = Call.guid_1(method(codec, ICodecAPI_SetValue), codec, [key], scratch)
+}
+
+pub fn Encoder.open(gpu: Gpu, w: u32, h: u32, fps: u32, mbps: u32, codec: Codec, base: i64) -> Encoder needs { Os, std.Unsafe } fails { Error } {
+    let mft = find_encoder(gpu.luid, codec, true)?
+    let scratch = zalloc(256)
+    let attrs: u64 = 0
+    ok(Call.out1(method(mft, IMFTransform_GetAttributes), mft, mut attrs), "read the encoder's attributes")?
+    let _ = set_u32(attrs, MF_TRANSFORM_ASYNC_UNLOCK, 1)
+    let _ = set_u32(attrs, MF_LOW_LATENCY, 1)
+    release(attrs)
+
+    let token: u32 = 0
+    let manager: u64 = 0
+    ok(Api.mf_create_dxgi_manager(mut token, mut manager), "MFCreateDXGIDeviceManager")?
+    ok(Call.i2(method(manager, IMFDXGIDeviceManager_ResetDevice), manager, gpu.device, token.to_u64()), "share the graphics device")?
+    ok(Call.i2(method(mft, IMFTransform_ProcessMessage), mft, 2, manager), "give the encoder the graphics device")?
+
+    let api = query(mft, IID_ICodecAPI)
+    if api != 0 {
+        let bps = mbps * 1_000_000
+        // Variable rate with a ceiling: a still desktop costs almost nothing.
+        option(api, scratch, CODECAPI_AVEncCommonRateControlMode, 1)
+        option(api, scratch, CODECAPI_AVEncCommonMeanBitRate, bps)
+        option(api, scratch, CODECAPI_AVEncCommonMaxBitRate, bps / 2 * 3)
+        // One keyframe a second: clips start on them.
+        option(api, scratch, CODECAPI_AVEncMPVGOPSize, fps)
+        option(api, scratch, CODECAPI_AVEncMPVDefaultBPictureCount, 0)
+    }
+
+    let out = media_type()?
+    let _ = set_guid(out, MF_MT_MAJOR_TYPE, MFMediaType_Video)
+    let _ = set_guid(out, MF_MT_SUBTYPE, subtype(codec))
+    let _ = set_u32(out, MF_MT_AVG_BITRATE, mbps * 1_000_000)
+    // H.264 High, HEVC Main. AV1 encoders start at Main, 8 bits.
+    if codec != .Av1 { let _ = set_u32(out, MF_MT_MPEG2_PROFILE, if codec == .Hevc { 1 } else { 100 }) }
+    let input = media_type()?
+    let _ = set_guid(input, MF_MT_MAJOR_TYPE, MFMediaType_Video)
+    let _ = set_guid(input, MF_MT_SUBTYPE, MFVideoFormat_NV12)
+    for t in [out, input] {
+        let _ = set_u64(t, MF_MT_FRAME_SIZE, pair(w, h))
+        let _ = set_u64(t, MF_MT_FRAME_RATE, pair(fps, 1))
+        let _ = set_u64(t, MF_MT_PIXEL_ASPECT_RATIO, pair(1, 1))
+        let _ = set_u32(t, MF_MT_INTERLACE_MODE, 2)
+        let _ = set_u32(t, MF_MT_YUV_MATRIX, 1)
+        let _ = set_u32(t, MF_MT_TRANSFER_FUNCTION, 5)
+        let _ = set_u32(t, MF_MT_VIDEO_PRIMARIES, 2)
+        let _ = set_u32(t, MF_MT_VIDEO_NOMINAL_RANGE, 2)
+    }
+    ok(Call.i3(method(mft, IMFTransform_SetOutputType), mft, 0, out, 0), "set the encoder's output to ${w}x${h} at ${fps} fps")?
+    ok(Call.i3(method(mft, IMFTransform_SetInputType), mft, 0, input, 0), "set the encoder's input to ${w}x${h} at ${fps} fps")?
+    release(out)
+    release(input)
+
+    let events = some(query(mft, IID_IMFMediaEventGenerator), "the encoder's events")?
+    let _ = Call.i2(method(mft, IMFTransform_ProcessMessage), mft, 0, 0)
+    ok(Call.i2(method(mft, IMFTransform_ProcessMessage), mft, 0x1000_0000, 0), "start the encoder")?
+    ok(Call.i2(method(mft, IMFTransform_ProcessMessage), mft, 0x1000_0003, 0), "start the encoder's stream")?
+
+    let e = Encoder { gpu, mft, events, manager, scratch, base, api, width: w, height: h, codec }
+    for _ in 0..SURFACES { e.surfaces.push(gpu.texture(w, h, FORMAT_NV12, BIND_TARGET, false)?) }
+    move e
+}
+
+/// The surfaces pictures are drawn to before they are sent, in the order they are used.
+pub fn Encoder.surfaces(e: Encoder) -> Vec<u64> { e.surfaces.clone() }
+
+/// Which surface to draw the next picture to.
+pub fn Encoder.next(e: Encoder) -> u64 { e.next }
+
+pub fn Encoder.ready(e: Encoder) -> bool { e.queue.len() < QUEUE }
+
+/// Encodes the picture on surface `ix`, shown at time `at` for `duration`, as soon as it can.
+pub fn Encoder.send(mut e: Encoder, ix: u64, at: i64, duration: i64) needs { Os, std.Unsafe } fails { Error } {
+    e.queue.push(Shot { ix, at, duration })
+    e.next = (ix + 1) % SURFACES
+    e.feed()?
+}
+
+priv fn Encoder.feed(mut e: Encoder) needs { Os, std.Unsafe } fails { Error } {
+    while e.wants > 0 && e.queue.len() > 0 {
+        let shot = e.queue[0]
+        e.queue.drop_front(1)
+        e.submit(shot.ix, shot.at, shot.duration)?
+    }
+}
+
+priv fn Encoder.submit(mut e: Encoder, ix: u64, at: i64, duration: i64) needs { Os, std.Unsafe } fails { Error } {
+    // The encoder counts frames, but a still desktop has few of them: ask by the clock as well.
+    if at - e.key_at >= 10_000_000 {
+        if e.api != 0 { option(e.api, e.scratch, CODECAPI_AVEncVideoForceKeyFrame, 1) }
+        e.key_at = at
+    }
+    let buffer: u64 = 0
+    ok(Api.mf_surface_buffer([IID_ID3D11Texture2D], e.surfaces[ix], 0, 0, mut buffer), "MFCreateDXGISurfaceBuffer")?
+    let _ = Call.i1(method(buffer, IMFMediaBuffer_SetCurrentLength), buffer, e.width.to_u64() * e.height.to_u64() * 3 / 2)
+    let sample: u64 = 0
+    ok(Api.mf_create_sample(mut sample), "MFCreateSample")?
+    let _ = Call.i1(method(sample, IMFSample_AddBuffer), sample, buffer)
+    let _ = Call.i1(method(sample, IMFSample_SetSampleTime), sample, (at - e.base).to_u64())
+    let _ = Call.i1(method(sample, IMFSample_SetSampleDuration), sample, duration.to_u64())
+    let hr = Call.i3(method(e.mft, IMFTransform_ProcessInput), e.mft, 0, sample, 0)
+    release(sample)
+    release(buffer)
+    ok(hr, "encode a picture")?
+    e.wants -= 1
+}
+
+/// Handles whatever the encoder has to say, and returns the frames it has finished.
+pub fn Encoder.poll(mut e: Encoder) -> Vec<Packet> needs { Os, std.Unsafe } fails { Error } {
+    let done: Vec<Packet> = []
+    loop {
+        let event: u64 = 0
+        // MF_EVENT_FLAG_NO_WAIT
+        let hr = Call.out2(method(e.events, IMFMediaEventGenerator_GetEvent), e.events, 1, mut event)
+        if hr.to_u32() == E_NO_EVENTS { break }
+        ok(hr, "wait for the encoder")?
+        let _ = Call.i1(method(event, IMFMediaEvent_GetType), event, e.scratch)
+        let kind = rd32(e.scratch, 0)
+        release(event)
+        if kind == METransformNeedInput { e.wants += 1 }
+        if kind == METransformHaveOutput { if e.output()? is .Some(p) { done.push(p) } }
+    }
+    e.feed()?
+    move done
+}
+
+priv fn Encoder.output(mut e: Encoder) -> Option<Packet> needs { Os, std.Unsafe } fails { Error } {
+    let b = e.scratch
+    for i in 0..5u64 { wr64(b, i * 8, 0) }
+    let hr = Call.i4(method(e.mft, IMFTransform_ProcessOutput), e.mft, 0, 1, b, b + 32)
+    let extra = rd64(b, 24)
+    if extra != 0 { release(extra) }
+    if hr.to_u32() == E_STREAM_CHANGE {
+        let t: u64 = 0
+        ok(Call.out3(method(e.mft, IMFTransform_GetOutputAvailableType), e.mft, 0, 0, mut t), "read the encoder's new format")?
+        let _ = Call.i3(method(e.mft, IMFTransform_SetOutputType), e.mft, 0, t, 0)
+        release(t)
+        return .None
+    }
+    if hr.to_u32() == E_NEED_MORE_INPUT { return .None }
+    ok(hr, "take a frame from the encoder")?
+    let sample = rd64(b, 8)
+    if sample == 0 { return .None }
+    let _ = Call.i1(method(sample, IMFSample_GetSampleTime), sample, b + 40)
+    let at = rd64(b, 40).to_i64() + e.base
+    wr32(b, 48, 0)
+    let _ = Call.guid_1(method(sample, IMFAttributes_GetUINT32), sample, [MFSampleExtension_CleanPoint], b + 48)
+    let key = rd32(b, 48) != 0
+    let bytes = sample_bytes(sample, b + 56)?
+    release(sample)
+    .Some(Packet { at, key, bytes })
+}
+
+/// The bytes of a Media Foundation sample. `scratch` is 16 bytes of working memory.
+pub fn sample_bytes(sample: u64, scratch: u64) -> Vec<u8> needs { Os, std.Unsafe } fails { Error } {
+    let buffer: u64 = 0
+    ok(Call.out1(method(sample, IMFSample_ConvertToContiguousBuffer), sample, mut buffer), "read a sample")?
+    let hr = Call.i3(method(buffer, IMFMediaBuffer_Lock), buffer, scratch, 0, scratch + 8)
+    if hr < 0 { release(buffer) }
+    ok(hr, "read a sample's bytes")?
+    let n = rd32(scratch, 8).to_u64()
+    let out = Vec.zeroed_u8(n)
+    let _ = Api.copy_out(mut out.view_of_mut(), rd64(scratch, 0), n)
+    let _ = Call.i0(method(buffer, IMFMediaBuffer_Unlock), buffer)
+    release(buffer)
+    out
+}
+
+pub fn Encoder.close(e: Encoder) needs { Os, std.Unsafe } {
+    let _ = Call.i2(method(e.mft, IMFTransform_ProcessMessage), e.mft, 0, 0)
+    let _ = Call.i2(method(e.mft, IMFTransform_ProcessMessage), e.mft, 0x1000_0001, 0)
+    // An asynchronous encoder keeps its threads and sessions until it is told to stop.
+    let shutdown = query(e.mft, IID_IMFShutdown)
+    if shutdown != 0 { let _ = Call.i0(method(shutdown, 3), shutdown); release(shutdown) }
+    release(e.api)
+    release(e.events)
+    release(e.mft)
+    release(e.manager)
+    for t in e.surfaces { release(t) }
+    Api.mem_free(e.scratch)
+}

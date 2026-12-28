@@ -1,0 +1,56 @@
+/// The settings of each effect, as the window edits them and the engine saves them.
+namespace dsp
+
+/// The engine's sample rate.
+pub const ENGINE_RATE: u32 = 48000
+
+@derive(Copy, Eq, std.Json) pub enum FilterKind { Peak, LowShelf, HighShelf, LowPass, HighPass, Notch }
+
+@derive(Copy, Eq, std.Json)
+pub struct EqBand {
+    pub enabled: bool = true
+    pub kind: FilterKind = .Peak
+    pub freq: f32 = 1000.0
+    pub q: f32 = 1.0
+    pub gain_db: f32 = 0.0
+}
+
+/// The bands a new strip or bus starts with: a high-pass that is off, two shelves and two peaks.
+pub fn EqBand.default_layout() -> Vec<EqBand> {
+    [
+        EqBand { enabled: false, kind: .HighPass, freq: 80.0, q: 0.707 }
+        EqBand { kind: .LowShelf, freq: 120.0, q: 0.707 }
+        EqBand { freq: 500.0 }
+        EqBand { freq: 3000.0 }
+        EqBand { kind: .HighShelf, freq: 8000.0, q: 0.707 }
+    ]
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct GateParams {
+    pub enabled: bool = false
+    pub threshold_db: f32 = -45.0
+    /// How much quieter it is when closed, in dB, as a positive number.
+    pub range_db: f32 = 60.0
+    pub attack_ms: f32 = 1.0
+    pub hold_ms: f32 = 80.0
+    pub release_ms: f32 = 150.0
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct CompressorParams {
+    pub enabled: bool = false
+    pub threshold_db: f32 = -18.0
+    pub ratio: f32 = 3.0
+    pub knee_db: f32 = 6.0
+    pub attack_ms: f32 = 5.0
+    pub release_ms: f32 = 120.0
+    pub makeup_db: f32 = 0.0
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct LimiterParams {
+    pub enabled: bool = false
+    pub ceiling_db: f32 = -1.0
+    pub release_ms: f32 = 60.0
+}

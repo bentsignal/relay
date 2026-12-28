@@ -1,0 +1,204 @@
+/// Direct3D 11: the device, and the GPU's own video scaler, which turns a captured picture into
+/// the encoder's size and colour format without the CPU touching a pixel.
+namespace win
+
+@derive(Copy)
+pub struct Gpu {
+    pub device: u64
+    pub context: u64
+    pub video_device: u64
+    pub video_context: u64
+    /// The same device as WinRT sees it.
+    pub winrt: u64
+    pub luid: u64
+}
+
+pub fn Gpu.open() -> Gpu needs { Os, std.Unsafe } fails { Error } {
+    let device: u64 = 0
+    let context: u64 = 0
+    // BGRA and video support.
+    ok(Api.d3d11_create_device(0, 1, 0, 0x820, 0, 0, 7, mut device, 0, mut context), "D3D11CreateDevice")?
+    let lock = query(device, IID_ID3D10Multithread)
+    if lock != 0 { let _ = Call.i1(method(lock, ID3D10Multithread_SetMultithreadProtected), lock, 1); release(lock) }
+    let dxgi = some(query(device, IID_IDXGIDevice), "IDXGIDevice")?
+    // Ask for GPU time ahead of a game that is using all of it. Refusal is fine.
+    let _ = Call.i1(method(dxgi, IDXGIDevice_SetGPUThreadPriority), dxgi, 7)
+    let winrt: u64 = 0
+    ok(Api.winrt_device(dxgi, mut winrt), "CreateDirect3D11DeviceFromDXGIDevice")?
+    let luid: u64 = 0
+    let adapter: u64 = 0
+    if Call.out1(method(dxgi, IDXGIDevice_GetAdapter), dxgi, mut adapter) >= 0 {
+        // DXGI_ADAPTER_DESC is DXGI_ADAPTER_DESC1 without its last field.
+        let desc = zalloc(SIZEOF_DXGI_ADAPTER_DESC1)
+        if Call.i1(method(adapter, 8), adapter, desc) >= 0 { luid = rd64(desc, DXGI_ADAPTER_DESC1_AdapterLuid) }
+        Api.mem_free(desc)
+        release(adapter)
+    }
+    release(dxgi)
+    Gpu {
+        device, context, winrt, luid
+        video_device: some(query(device, IID_ID3D11VideoDevice), "ID3D11VideoDevice")?
+        video_context: some(query(context, IID_ID3D11VideoContext), "ID3D11VideoContext")?
+    }
+}
+
+pub fn Gpu.close(g: Gpu) needs { Os, std.Unsafe } {
+    for p in [g.video_context, g.video_device, g.winrt, g.context, g.device] { release(p) }
+}
+
+/// The same device for another task, which closes it too.
+pub fn Gpu.share(g: Gpu) -> Gpu needs { Os, std.Unsafe } {
+    for p in [g.video_context, g.video_device, g.winrt, g.context, g.device] { add_ref(p) }
+    g
+}
+
+/// Whether the driver was reset or the card removed.
+pub fn Gpu.lost(g: Gpu) -> bool needs { Os, std.Unsafe } { Call.i0(method(g.device, ID3D11Device_GetDeviceRemovedReason), g.device) < 0 }
+
+pub const FORMAT_NV12: u32 = 103
+pub const FORMAT_BGRA: u32 = 87
+pub const BIND_TARGET: u32 = 0x20
+
+/// A texture; `readable` ones live where the CPU can map them.
+pub fn Gpu.texture(g: Gpu, w: u32, h: u32, format: u32, bind: u32, readable: bool) -> u64 needs { Os, std.Unsafe } fails { Error } {
+    let d = zalloc(SIZEOF_D3D11_TEXTURE2D_DESC)
+    let fields: [u32; 11] = [w, h, 1, 1, format, 1, 0, if readable { 3 } else { 0 }, bind, if readable { 0x20000 } else { 0 }, 0]
+    for i in 0..11u64 { wr32(d, i * 4, fields[i]) }
+    let out: u64 = 0
+    let hr = Call.out3(method(g.device, ID3D11Device_CreateTexture2D), g.device, d, 0, mut out)
+    Api.mem_free(d)
+    ok(hr, "CreateTexture2D")?
+    out
+}
+
+/// A texture's width and height.
+pub fn texture_size(texture: u64) -> (u32, u32) needs { Os, std.Unsafe } {
+    let d = zalloc(SIZEOF_D3D11_TEXTURE2D_DESC)
+    let _ = Call.i1(method(texture, ID3D11Texture2D_GetDesc), texture, d)
+    let out = (rd32(d, 0), rd32(d, 4))
+    Api.mem_free(d)
+    out
+}
+
+/// Scales pictures of one size to another, centred with black bars when the shapes differ.
+@derive(Copy)
+pub struct Scaler { gpu: Gpu, enumerator: u64, processor: u64, pub in_w: u32, pub in_h: u32, out_w: u32, out_h: u32, scratch: u64 }
+
+/// `yuv` output is BT.709 limited range, for the encoder; otherwise RGB, for the screen.
+pub fn Scaler.open(gpu: Gpu, in_w: u32, in_h: u32, out_w: u32, out_h: u32, fps: u32, yuv: bool) -> Scaler needs { Os, std.Unsafe } fails { Error } {
+    let scratch = zalloc(128)
+    let fields: [u32; 10] = [0, fps, 1, in_w, in_h, fps, 1, out_w, out_h, 1]
+    for i in 0..10u64 { wr32(scratch, i * 4, fields[i]) }
+    let vd = gpu.video_device
+    let vc = gpu.video_context
+    let enumerator: u64 = 0
+    ok(Call.out2(method(vd, ID3D11VideoDevice_CreateVideoProcessorEnumerator), vd, scratch, mut enumerator), "CreateVideoProcessorEnumerator")?
+    let processor: u64 = 0
+    ok(Call.out3(method(vd, ID3D11VideoDevice_CreateVideoProcessor), vd, enumerator, 0, mut processor), "CreateVideoProcessor")?
+    let s = Scaler { gpu, enumerator, processor, in_w, in_h, out_w, out_h, scratch }
+
+    let _ = Call.i3(method(vc, ID3D11VideoContext_VideoProcessorSetStreamFrameFormat), vc, processor, 0, 0)
+    // The driver's "enhancements" would change the picture.
+    let _ = Call.i3(method(vc, ID3D11VideoContext_VideoProcessorSetStreamAutoProcessingMode), vc, processor, 0, 0)
+    wr32(scratch, 0, 0)
+    let _ = Call.i3(method(vc, ID3D11VideoContext_VideoProcessorSetStreamColorSpace), vc, processor, 0, scratch)
+    wr32(scratch, 0, if yuv { 0x14 } else { 0 })
+    let _ = Call.i2(method(vc, ID3D11VideoContext_VideoProcessorSetOutputColorSpace), vc, processor, scratch)
+    let black: [f32; 4] = if yuv { [0.0627, 0.5, 0.5, 1.0] } else { [0.0, 0.0, 0.0, 1.0] }
+    for i in 0..4u64 { wr32(scratch, i * 4, black[i].to_bits()) }
+    let _ = Call.i3(method(vc, ID3D11VideoContext_VideoProcessorSetOutputBackgroundColor), vc, processor, if yuv { 1 } else { 0 }, scratch)
+
+    // The largest centred rectangle with the source's shape.
+    let w = out_w.to_u64()
+    let h = w * in_h.to_u64() / in_w.to_u64()
+    if h > out_h.to_u64() { h = out_h.to_u64(); w = h * in_w.to_u64() / in_h.to_u64() }
+    // A pixel or two of rounding should fill, not leave a hairline.
+    if out_w.to_u64() - w <= 4 { w = out_w.to_u64() }
+    if out_h.to_u64() - h <= 4 { h = out_h.to_u64() }
+    let x = (out_w.to_u64() - w) / 2 & 0xffff_fffe
+    let y = (out_h.to_u64() - h) / 2 & 0xffff_fffe
+    s.rect(ID3D11VideoContext_VideoProcessorSetStreamDestRect, x, y, w, h)
+    s
+}
+
+priv fn Scaler.rect(s: Scaler, slot: u64, x: u64, y: u64, w: u64, h: u64) needs { Os, std.Unsafe } {
+    wr32(s.scratch, 0, x.to_u32())
+    wr32(s.scratch, 4, y.to_u32())
+    wr32(s.scratch, 8, (x + w).to_u32())
+    wr32(s.scratch, 12, (y + h).to_u32())
+    let vc = s.gpu.video_context
+    let _ = Call.i4(method(vc, slot), vc, s.processor, 0, 1, s.scratch)
+}
+
+/// A texture this scaler can draw to.
+pub fn Scaler.target(s: Scaler, texture: u64) -> u64 needs { Os, std.Unsafe } fails { Error } {
+    let d = s.scratch
+    wr32(d, 0, 1)
+    wr32(d, 4, 0)
+    wr32(d, 8, 0)
+    wr32(d, 12, 0)
+    let view_: u64 = 0
+    let vd = s.gpu.video_device
+    ok(Call.out4(method(vd, ID3D11VideoDevice_CreateVideoProcessorOutputView), vd, texture, s.enumerator, d, mut view_), "CreateVideoProcessorOutputView")?
+    view_
+}
+
+/// Draws `texture` to `target`, a view from `Scaler.target`.
+pub fn Scaler.draw(s: Scaler, texture: u64, target: u64) needs { Os, std.Unsafe } fails { Error } {
+    let d = s.scratch
+    for i in 0..4u64 { wr32(d, i * 4, if i == 1 { 1 } else { 0 }) }
+    let input: u64 = 0
+    let vd = s.gpu.video_device
+    let vc = s.gpu.video_context
+    ok(Call.out4(method(vd, ID3D11VideoDevice_CreateVideoProcessorInputView), vd, texture, s.enumerator, d, mut input), "CreateVideoProcessorInputView")?
+    s.rect(ID3D11VideoContext_VideoProcessorSetStreamSourceRect, 0, 0, s.in_w.to_u64(), s.in_h.to_u64())
+    for i in 0..9u64 { wr64(d, i * 8, 0) }
+    wr32(d, 0, 1)
+    wr64(d, D3D11_VIDEO_PROCESSOR_STREAM_pInputSurface, input)
+    let hr = Call.i5(method(vc, ID3D11VideoContext_VideoProcessorBlt), vc, s.processor, target, 0, 1, d)
+    release(input)
+    ok(hr, "VideoProcessorBlt")?
+}
+
+pub fn Scaler.close(s: Scaler) needs { Os, std.Unsafe } {
+    release(s.processor)
+    release(s.enumerator)
+    Api.mem_free(s.scratch)
+}
+
+/// Reads a BGRA texture back as RGBA, opaque.
+pub fn Gpu.read_pixels(g: Gpu, texture: u64, w: u32, h: u32) -> Vec<u8> needs { Os, std.Unsafe } fails { Error } {
+    let copy = g.texture(w, h, FORMAT_BGRA, 0, true)?
+    defer release(copy)
+    // D3D11_BOX: only the picture, when the texture is larger.
+    let box_ = zalloc(24)
+    defer Api.mem_free(box_)
+    wr32(box_, 12, w)
+    wr32(box_, 16, h)
+    wr32(box_, 20, 1)
+    let c = g.context
+    let _ = Call.i8(method(c, ID3D11DeviceContext_CopySubresourceRegion), c, copy, 0, 0, 0, 0, texture, 0, box_)
+    let map = zalloc(16)
+    defer Api.mem_free(map)
+    ok(Call.i5(method(c, ID3D11DeviceContext_Map), c, copy, 0, 1, 0, map), "read a picture back")?
+    let from = rd64(map, 0)
+    let pitch = rd32(map, 8).to_u64()
+    let row = w.to_u64() * 4
+    let out = Vec.zeroed_u8(row * h.to_u64())
+    for y in 0..h.to_u64() { let _ = Api.copy_out(mut out.slice_mut(y * row, (y + 1) * row), from + y * pitch, row) }
+    let _ = Call.i2(method(c, ID3D11DeviceContext_Unmap), c, copy, 0)
+    swap_red_blue(mut out)
+    out
+}
+
+priv fn swap_red_blue(mut px: Vec<u8>) {
+    let i: u64 = 0
+    let n = px.len()
+    while i + 3 < n {
+        let b = px[i]
+        px[i] = px[i + 2]
+        px[i + 2] = b
+        px[i + 3] = 255
+        i += 4
+    }
+}

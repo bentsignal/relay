@@ -1,0 +1,4 @@
+Workspace {
+    members: ["dsp", "proto", "win"]
+    toolchain: "0.0.23"
+}

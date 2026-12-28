@@ -1,0 +1,122 @@
+/// Windows Graphics Capture: pictures of a window or a display, straight from the compositor.
+namespace win
+
+@derive(Copy, Eq)
+pub enum Target { Window { hwnd: u64 }, Display { monitor: u64 } }
+
+pub struct Source {
+    gpu: Gpu, item: u64, pool: u64, session: u64, out: u64, pub w: u32, pub h: u32
+    /// A picture kept for the next call, and how many calls found one since one did not.
+    spare: u64 = 0
+    fine: u64 = 0
+}
+
+priv const PICTURES: u64 = 3
+
+/// One captured picture, valid until it is closed.
+@derive(Copy)
+pub struct Frame { frame: u64, surface: u64, pub texture: u64, pub w: u32, pub h: u32 }
+
+/// Starts capturing `target`, at most about `fps` pictures a second. `cursor` includes the pointer.
+pub fn Source.open(gpu: Gpu, target: Target, fps: u32, cursor: bool) -> Source needs { Os, std.Unsafe } fails { Error } {
+    let interop = factory("Windows.Graphics.Capture.GraphicsCaptureItem", IID_ICaptureItemInterop)?
+    let item: u64 = 0
+    let hr = match target {
+        .Window(h) => Call.guid_out2(method(interop, IGraphicsCaptureItemInterop_CreateForWindow), interop, h, [IID_ICaptureItem], mut item)
+        .Display(m) => Call.guid_out2(method(interop, IGraphicsCaptureItemInterop_CreateForMonitor), interop, m, [IID_ICaptureItem], mut item)
+    }
+    release(interop)
+    ok(hr, "capture this window or display")?
+    let out = zalloc(64)
+    let _ = Call.i1(method(item, IGraphicsCaptureItem_get_Size), item, out)
+    let w = std.num.max(rd32(out, 0), 2)
+    let h = std.num.max(rd32(out, 4), 2)
+
+    let pools = factory("Windows.Graphics.Capture.Direct3D11CaptureFramePool", IID_IFramePoolStatics2)?
+    let pool: u64 = 0
+    let hr = Call.out5(method(pools, IFramePoolStatics2_CreateFreeThreaded), pools, gpu.winrt, FORMAT_BGRA.to_u64(), PICTURES, pair(h, w), mut pool)
+    release(pools)
+    ok(hr, "create a capture pool")?
+    let session: u64 = 0
+    ok(Call.out2(method(pool, IFramePool_CreateCaptureSession), pool, item, mut session), "create a capture session")?
+    let s2 = query(session, IID_ICaptureSession2)
+    if s2 != 0 { let _ = Call.i1(method(s2, ICaptureSession2_put_IsCursorCaptureEnabled), s2, if cursor { 1 } else { 0 }); release(s2) }
+    // No yellow border around what is being recorded.
+    let s3 = query(session, IID_ICaptureSession3)
+    if s3 != 0 { let _ = Call.i1(method(s3, ICaptureSession3_put_IsBorderRequired), s3, 0); release(s3) }
+    // Fast displays offer far more pictures than are used. The limit rounds up to a whole display
+    // refresh, so it is set well below one frame's time.
+    let s5 = query(session, IID_ICaptureSession5)
+    if s5 != 0 { let _ = Call.i1(method(s5, ICaptureSession5_put_MinUpdateInterval), s5, 10_000_000 * 10 / 32 / fps.to_u64()); release(s5) }
+    ok(Call.i0(method(session, ICaptureSession_StartCapture), session), "start capturing")?
+    Source { gpu, item, pool, session, out, w, h }
+}
+
+/// The newest picture since the last call, if the target changed at all. A target about as fast as
+/// the calls is never quite in step with them: none for one call, two for the next. Then the
+/// second of the two is kept for the next call, so none is lost.
+pub fn Source.latest(mut s: Source) -> Option<Frame> needs { Os, std.Unsafe } {
+    let older: u64 = 0
+    let newest: u64 = 0
+    loop {
+        let f: u64 = 0
+        if Call.out1(method(s.pool, IFramePool_TryGetNextFrame), s.pool, mut f) < 0 || f == 0 { break }
+        if older != 0 { close_winrt(older) }
+        older = newest
+        newest = f
+    }
+    if older == 0 { older = std.mem.take(mut s.spare) }
+    if newest == 0 { newest = older; older = 0 }
+    if newest == 0 { s.fine = 0; return .None }
+    s.fine += 1
+    s.drop_spare()
+    if older != 0 {
+        if s.fine < 300 { s.spare = newest; newest = older } else { close_winrt(older) }
+    }
+    let _ = Call.i1(method(newest, ICaptureFrame_get_ContentSize), newest, s.out)
+    let w = rd32(s.out, 0)
+    let h = rd32(s.out, 4)
+    if (w != s.w || h != s.h) && w >= 2 && h >= 2 && w < 0x8000_0000 && h < 0x8000_0000 {
+        // The window changed size: this picture is clipped or padded, so wait for the next one.
+        close_winrt(newest)
+        s.drop_spare()
+        s.w = w
+        s.h = h
+        let _ = Call.i4(method(s.pool, IFramePool_Recreate), s.pool, s.gpu.winrt, FORMAT_BGRA.to_u64(), PICTURES, pair(h, w))
+        return .None
+    }
+    let surface: u64 = 0
+    if Call.out1(method(newest, ICaptureFrame_get_Surface), newest, mut surface) < 0 { close_winrt(newest); return .None }
+    let access = query(surface, IID_IDxgiInterfaceAccess)
+    let texture: u64 = 0
+    if access != 0 { let _ = Call.guid_out(method(access, 3), access, [IID_ID3D11Texture2D], mut texture); release(access) }
+    let f = Frame { frame: newest, surface, texture, w: s.w, h: s.h }
+    if texture == 0 { f.close(); return .None }
+    .Some(f)
+}
+
+pub fn Frame.close(f: Frame) needs { Os, std.Unsafe } {
+    release(f.texture)
+    release(f.surface)
+    close_winrt(f.frame)
+}
+
+/// Closes and releases a WinRT object.
+priv fn close_winrt(obj: u64) needs { Os, std.Unsafe } {
+    let c = query(obj, IID_IClosable)
+    if c != 0 { let _ = Call.i0(method(c, IClosable_Close), c); release(c) }
+    release(obj)
+}
+
+priv fn Source.drop_spare(mut s: Source) needs { Os, std.Unsafe } {
+    if s.spare != 0 { close_winrt(s.spare) }
+    s.spare = 0
+}
+
+pub fn Source.close(s: Source) needs { Os, std.Unsafe } {
+    if s.spare != 0 { close_winrt(s.spare) }
+    close_winrt(s.session)
+    close_winrt(s.pool)
+    release(s.item)
+    Api.mem_free(s.out)
+}

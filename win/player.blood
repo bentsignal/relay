@@ -1,0 +1,148 @@
+/// Plays a clip with Media Foundation's media engine. It keeps sound and picture together itself;
+/// each new picture is scaled on the graphics card and handed over as pixels.
+namespace win
+
+/// The engine insists on an object to report events to. Vial asks for its state instead, so these
+/// do nothing; they may be called from any thread.
+@c_fn("vial_notify_query") pub fn notify_query(me: u64, _iid: u64, out: u64) -> i32 needs { Api } {
+    // The object keeps its own address in its last field.
+    Api.copy_mem(out, me + 40, 8)
+    0
+}
+@c_fn("vial_notify_count") pub fn notify_count(_me: u64) -> u32 { 1 }
+@c_fn("vial_notify_event") pub fn notify_event(_me: u64, _event: u32, _a: u64, _b: u32) -> i32 { 0 }
+
+pub shareable extern service Notify {
+    @c_symbol("vial_notify_query") fn query() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("vial_notify_count") fn count() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("vial_notify_event") fn event() -> std.ffi.CFn<fn(u64, u32, u64, u32) -> i32>;
+}
+
+pub struct Player {
+    gpu: Gpu, engine: u64, manager: u64, target: u64, staging: u64, scratch: u64
+    pub w: u32, pub h: u32
+}
+
+/// Opens `path` paused on its first picture. Pictures come out `w` by `h`.
+pub fn Player.open(path: str, w: u32, h: u32) -> Player needs { Os, std.Unsafe, Notify } fails { Error } {
+    let _ = Api.mf_startup(MF_VERSION, 1)
+    let gpu = Gpu.open()?
+    let token: u32 = 0
+    let manager: u64 = 0
+    ok(Api.mf_create_dxgi_manager(mut token, mut manager), "MFCreateDXGIDeviceManager")?
+    ok(Call.i2(method(manager, IMFDXGIDeviceManager_ResetDevice), manager, gpu.device, token.to_u64()), "share the graphics device")?
+
+    // An object whose methods are at its first field: a table of four functions.
+    let notify = zalloc(48)
+    wr64(notify, 0, notify + 8)
+    wr64(notify, 8, Notify.query().raw())
+    wr64(notify, 16, Notify.count().raw())
+    wr64(notify, 24, Notify.count().raw())
+    wr64(notify, 32, Notify.event().raw())
+    wr64(notify, 40, notify)
+
+    let attrs: u64 = 0
+    ok(Api.mf_create_attributes(mut attrs, 3), "MFCreateAttributes")?
+    let _ = set_unknown(attrs, MF_MEDIA_ENGINE_CALLBACK, notify)
+    let _ = set_unknown(attrs, MF_MEDIA_ENGINE_DXGI_MANAGER, manager)
+    let _ = set_u32(attrs, MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, FORMAT_BGRA)
+    let factory_ = create(CLSID_MediaEngineClassFactory, IID_IMFMediaEngineClassFactory, "create a media engine")?
+    let engine: u64 = 0
+    let hr = Call.out3(method(factory_, IMFMediaEngineClassFactory_CreateInstance), factory_, 0, attrs, mut engine)
+    release(factory_)
+    release(attrs)
+    ok(hr, "create a media engine")?
+    let url = Api.text_new(wide(path).view_of())
+    let hr = Call.i1(method(engine, IMFMediaEngine_SetSource), engine, url)
+    Api.text_free(url)
+    ok(hr, "open the clip")?
+    Player {
+        gpu, engine, manager, w, h
+        target: gpu.texture(w, h, FORMAT_BGRA, BIND_TARGET, false)?
+        staging: gpu.texture(w, h, FORMAT_BGRA, 0, true)?
+        scratch: zalloc(64)
+    }
+}
+
+/// Where `scratch` says whether a picture is on its way from the graphics card.
+priv const UNDER_WAY: u64 = 32
+
+/// Puts the newest picture in `pixels` as RGBA, `w` by `h`. False when there is no new one.
+/// The graphics card takes some milliseconds for one. Unless `wait`, it is fetched on the next call.
+pub fn Player.picture(p: Player, mut pixels: Vec<u8>, wait: bool) -> bool needs { Os, std.Unsafe } {
+    let got = p.fetch(mut pixels, wait)
+    if rd64(p.scratch, UNDER_WAY) != 0 || !p.ask() { return got }
+    wait && p.fetch(mut pixels, true) || got
+}
+
+/// Has the graphics card copy a new picture to where it can be read, if there is one.
+priv fn Player.ask(p: Player) -> bool needs { Os, std.Unsafe } {
+    let at: u64 = 0
+    // S_FALSE is "nothing new", which is not a failure code.
+    if Call.out1(method(p.engine, IMFMediaEngine_OnVideoStreamTick), p.engine, mut at) != 0 { return false }
+    let s = p.scratch
+    wr64(s, 0, 0)
+    wr32(s, 8, p.w)
+    wr32(s, 12, p.h)
+    if Call.i4(method(p.engine, IMFMediaEngine_TransferVideoFrame), p.engine, p.target, 0, s, 0) < 0 { return false }
+    let c = p.gpu.context
+    let _ = Call.i2(method(c, ID3D11DeviceContext_CopyResource), c, p.staging, p.target)
+    // Without this the card may leave it for later.
+    let _ = Call.i0(method(c, ID3D11DeviceContext_Flush), c)
+    wr64(s, UNDER_WAY, 1)
+    true
+}
+
+/// Reads the picture that is under way, if it has arrived.
+priv fn Player.fetch(p: Player, mut pixels: Vec<u8>, wait: bool) -> bool needs { Os, std.Unsafe } {
+    let s = p.scratch
+    if rd64(s, UNDER_WAY) == 0 { return false }
+    let c = p.gpu.context
+    let hr = Call.i5(method(c, ID3D11DeviceContext_Map), c, p.staging, 0, 1, if wait { 0 } else { MAP_DO_NOT_WAIT }, s + 16)
+    if hr == STILL_DRAWING { return false }
+    wr64(s, UNDER_WAY, 0)
+    if hr < 0 { return false }
+    let from = rd64(s, 16)
+    let pitch = rd32(s, 24).to_u64()
+    let row = p.w.to_u64() * 4
+    if pixels.len() != row * p.h.to_u64() { pixels = Vec.zeroed_u8(row * p.h.to_u64()) }
+    for y in 0..p.h.to_u64() { let _ = Api.copy_out(mut pixels.slice_mut(y * row, (y + 1) * row), from + y * pitch, row) }
+    let _ = Call.i2(method(c, ID3D11DeviceContext_Unmap), c, p.staging, 0)
+    swap_red_blue(mut pixels)
+    true
+}
+
+priv const MAP_DO_NOT_WAIT: u64 = 0x100000
+/// `DXGI_ERROR_WAS_STILL_DRAWING`
+priv const STILL_DRAWING: i32 = -2005270518
+
+/// Seconds. `ready` first: before the file is open there is no length.
+pub fn Player.ready(p: Player) -> bool needs { Os, std.Unsafe } { Call.i0(method(p.engine, IMFMediaEngine_GetReadyState), p.engine) & 0xffff >= 2 }
+pub fn Player.length(p: Player) -> f64 needs { Os, std.Unsafe } { Call.number(method(p.engine, IMFMediaEngine_GetDuration), p.engine) }
+pub fn Player.at(p: Player) -> f64 needs { Os, std.Unsafe } { Call.number(method(p.engine, IMFMediaEngine_GetCurrentTime), p.engine) }
+pub fn Player.seek(p: Player, seconds: f64) needs { Os, std.Unsafe } { let _ = Call.seek(method(p.engine, IMFMediaEngine_SetCurrentTime), p.engine, seconds) }
+pub fn Player.ended(p: Player) -> bool needs { Os, std.Unsafe } { Call.i0(method(p.engine, IMFMediaEngine_IsEnded), p.engine) != 0 }
+
+/// From 0 to 1.
+pub fn Player.volume(p: Player, v: f64) needs { Os, std.Unsafe } { let _ = Call.seek(method(p.engine, IMFMediaEngine_SetVolume), p.engine, v) }
+
+pub fn Player.play(p: Player, on: bool) needs { Os, std.Unsafe } {
+    let _ = Call.i0(method(p.engine, if on { IMFMediaEngine_Play } else { IMFMediaEngine_Pause }), p.engine)
+}
+
+/// Whether the file cannot be played, for example HEVC without Microsoft's extension.
+pub fn Player.broken(p: Player) -> bool needs { Os, std.Unsafe } {
+    let e: u64 = 0
+    let _ = Call.out1(method(p.engine, IMFMediaEngine_GetError), p.engine, mut e)
+    e != 0
+}
+
+pub fn Player.close(p: Player) needs { Os, std.Unsafe } {
+    let _ = Call.i0(method(p.engine, IMFMediaEngine_Shutdown), p.engine)
+    release(p.engine)
+    release(p.manager)
+    release(p.target)
+    release(p.staging)
+    p.gpu.close()
+    Api.mem_free(p.scratch)
+}

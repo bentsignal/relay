@@ -1,8 +1,12 @@
-/target
-.DS_Store
 *.swp
+.DS_Store
+.blood/
 .idea/
 .vscode/
-/dist
-/vendor
 /.claude/
+/dist
+/target
+/vendor
+dist/
+out/
+target/

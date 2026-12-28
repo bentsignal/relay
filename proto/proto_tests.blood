@@ -1,0 +1,21 @@
+namespace proto
+
+test "a state survives the trip to the window" {
+    let s = EngineState {
+        version: "0.2.0"
+        mixer: MixerConfig {
+            strips: [Strip { id: 1, name: "Mic", source: .Device { key: "{0.0.1}", name: "USB Mic" }, routes: [1, 2] }]
+            buses: [Bus { id: 1, name: "Speakers", sink: .Network { peer: "ab12" }, status: .Missing { why: "offline" } }]
+        }
+        network: Network { problem: .Some("blocked"), peers: [Peer { id: "ab12", name: "Mac", state: .Degraded { why: "loss" } }] }
+    }
+    let back = std.json.decode<EngineState>(std.json.encode(s))?
+    assert back == s
+}
+
+test "commands keep their payloads" {
+    for c in [Command.SetRoute { strip: 3, bus: 4, on: true }, .Quit, .SetStripEffects { id: 2, effects: Effects { denoise: true } }] {
+        let m = ClientMsg.Command { command: c.clone() }
+        assert std.json.decode<ClientMsg>(std.json.encode(m))? == m
+    }
+}

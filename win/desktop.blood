@@ -1,0 +1,159 @@
+/// What is on screen: the window in use, whether it is a game, and the displays.
+namespace win
+
+/// The program that owns `hwnd`, as a full path; empty when Windows will not say.
+pub fn window_program(hwnd: u64) -> str needs { Os } {
+    let pid: u32 = 0
+    let _ = Api.window_process(hwnd, mut pid)
+    // PROCESS_QUERY_LIMITED_INFORMATION: allowed even for games behind an anti-cheat.
+    let process = Api.open_process(0x1000, 0, pid)
+    if process == 0 { return "" }
+    let name = Vec.filled(1024, 0u16)
+    let n: u32 = 1024
+    let done = Api.process_image_name(process, 0, mut name.view_of_mut(), mut n)
+    let _ = Api.close(process)
+    if done == 0 { "" } else { narrow(name.view_of()) }
+}
+
+/// Whether the process still runs. One that Windows will not talk about counts as running.
+pub fn runs(pid: u32) -> bool needs { Os } {
+    let process = Api.open_process(0x1000, 0, pid)
+    // ERROR_INVALID_PARAMETER: there is no such process.
+    if process == 0 { return Api.last_error() != 87 }
+    let code: u32 = 0
+    let known = Api.exit_code(process, mut code) != 0
+    let _ = Api.close(process)
+    // STILL_ACTIVE
+    !known || code == 259
+}
+
+/// Puts a window above the others without taking the keyboard, which Windows gives to no program
+/// that asks for it from the background.
+pub fn raise(hwnd: u64) needs { Os } {
+    // HWND_TOPMOST and back; SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+    for after in [0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_fffeu64] { let _ = Api.place_window(hwnd, after, 0, 0, 0, 0, 0x13) }
+}
+
+pub fn window_title(hwnd: u64) -> str needs { Os } {
+    let text = Vec.filled(256, 0u16)
+    let _ = Api.window_text(hwnd, mut text.view_of_mut(), 256)
+    narrow(text.view_of())
+}
+
+/// `[left, top, right, bottom]` of a display.
+pub fn monitor_rect(monitor: u64) -> [i32; 4] needs { Os, std.Unsafe } {
+    let info = zalloc(SIZEOF_MONITORINFOEXW)
+    wr32(info, 0, 40)
+    let r: [i32; 4] = [0, 0, 1920, 1080]
+    if Api.monitor_info(monitor, info) != 0 { for i in 0..4u64 { r[i] = rd32(info, 4 + i * 4).to_i32() } }
+    Api.mem_free(info)
+    r
+}
+
+/// `[left, top, right, bottom]` of what a display leaves free of the taskbar.
+pub fn work_rect(monitor: u64) -> [i32; 4] needs { Os, std.Unsafe } {
+    let info = zalloc(SIZEOF_MONITORINFOEXW)
+    wr32(info, 0, 40)
+    let r: [i32; 4] = [0, 0, 1920, 1040]
+    if Api.monitor_info(monitor, info) != 0 { for i in 0..4u64 { r[i] = rd32(info, 20 + i * 4).to_i32() } }
+    Api.mem_free(info)
+    r
+}
+
+pub const HKCU: u64 = 0xffff_ffff_8000_0001u64
+
+/// A text value under HKEY_CURRENT_USER, or empty.
+pub fn registry_text(key: str, name: str) -> str needs { Os } {
+    let data = Vec.filled(1024, 0u16)
+    let bytes: u32 = 2046
+    if Api.reg_get(HKCU, wide(key).view_of(), wide(name).view_of(), 2, 0, mut data.view_of_mut(), mut bytes) != 0 { return "" }
+    narrow(data.view_of())
+}
+
+/// The display with the taskbar.
+pub fn primary_monitor() -> u64 needs { Os } { Api.monitor_from_window(0, 1) }
+
+/// Display number `n`, counting from 1 as `\\.\DISPLAYn`, or 0 when it is not connected.
+pub fn monitor_number(gpu: Gpu, n: u32) -> u64 needs { Os, std.Unsafe } {
+    let found: u64 = 0
+    let dxgi = query(gpu.device, IID_IDXGIDevice)
+    let adapter: u64 = 0
+    if dxgi == 0 { return 0 }
+    let _ = Call.out1(method(dxgi, IDXGIDevice_GetAdapter), dxgi, mut adapter)
+    let desc = zalloc(SIZEOF_DXGI_OUTPUT_DESC)
+    for i in 0..16u64 {
+        let output: u64 = 0
+        if adapter == 0 || Call.out2(method(adapter, IDXGIAdapter_EnumOutputs), adapter, i, mut output) < 0 { break }
+        if Call.i1(method(output, IDXGIOutput_GetDesc), output, desc) >= 0 && narrow_at(desc) == "\\\\.\\DISPLAY${n}" { found = rd64(desc, DXGI_OUTPUT_DESC_Monitor) }
+        release(output)
+    }
+    Api.mem_free(desc)
+    release(adapter)
+    release(dxgi)
+    found
+}
+
+pub const FOLDER_VIDEOS: Guid = Guid { lo: 0x455b_99b5_1898_9b1du64, hi: 0xfcdd_e474_7cab_1c84u64 }
+pub const FOLDER_LOCAL: Guid = Guid { lo: 0x4fcf_6fba_f1b3_2785u64, hi: 0x9170_157f_8e7b_559du64 }
+pub const FOLDER_ROAMING: Guid = Guid { lo: 0x4cf6_65f9_3eb6_85dbu64, hi: 0x3d9f_7265_efe3_3aa0u64 }
+
+pub fn known_folder(id: Guid) -> str needs { Os, std.Unsafe } {
+    let p: u64 = 0
+    if Api.known_folder([id], 0, 0, mut p) < 0 { return "" }
+    let s = narrow_at(p)
+    Api.co_free(p)
+    s
+}
+
+/// This program's own path.
+pub fn program_path() -> str needs { Os } {
+    let name = Vec.filled(1024, 0u16)
+    let _ = Api.module_file_name(0, mut name.view_of_mut(), 1024)
+    narrow(name.view_of())
+}
+
+/// The local time as `2026-12-22 21.03.11`, which sorts and is allowed in file names.
+pub fn time_stamp() -> str needs { Os } {
+    let t = Vec.filled(8, 0u16)
+    Api.local_time(mut t.view_of_mut())
+    "${t[0]}-${two(t[1])}-${two(t[3])} ${two(t[4])}.${two(t[5])}.${two(t[6])}"
+}
+
+priv fn two(n: u16) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+/// How many bytes still fit on the disk that `dir` is on. Plenty when Windows will not say.
+pub fn room(dir: str) -> u64 needs { Os } {
+    let free: u64 = 0
+    if Api.disk_room(wide(dir).view_of(), mut free, 0, 0) == 0 { 0xffff_ffff_ffff } else { free }
+}
+
+/// Waits until the screen has shown what was drawn. Windows' other waits end only 64 times a second, which is
+/// too seldom for what should move smoothly.
+pub fn next_refresh() needs { Os } { if Api.desktop_flush() < 0 { Api.sleep(5) } }
+
+/// Opens a file, folder or program the way Explorer would.
+pub fn open_path(path: str, args: str) needs { Os } {
+    let _ = Api.shell_execute(0, wide("open").view_of(), wide(path).view_of(), wide(args).view_of(), 0, 5)
+}
+
+/// The window of a class with this exact title, or 0.
+pub fn window_titled(class: str, title: str) -> u64 needs { Os } {
+    let hwnd: u64 = 0
+    loop {
+        hwnd = Api.find_window(0, hwnd, wide(class).view_of(), 0)
+        if hwnd == 0 || window_title(hwnd) == title { return hwnd }
+    }
+}
+
+/// Colours a window's title bar, `0xrrggbb`. Windows 10 cannot, and leaves it as it is.
+pub fn set_title_colour(hwnd: u64, colour: u32) needs { Os } {
+    let bgr = (colour & 0xff) << 16 | colour & 0xff00 | colour >> 16
+    let _ = Api.window_attribute(hwnd, 35, mut bgr, 4)
+}
+
+/// Gives a window the program's own icon, for its title bar and the taskbar.
+pub fn set_window_icon(hwnd: u64) needs { Os } {
+    let icon = Api.load_icon(Api.module_handle(0), 1)
+    if icon == 0 { return }
+    for size in 0..2u64 { let _ = Api.send_message(hwnd, 0x80, size, icon) }
+}

@@ -1,0 +1,43 @@
+/// A WebSocket to a program on this computer, through WinHTTP.
+namespace win
+
+/// One task may receive while another sends.
+@derive(Copy) pub struct Socket { priv at: u64, priv session: u64, priv connect: u64 }
+
+priv const TEXT: u32 = 2
+
+/// Connects to `ws://127.0.0.1:port/`.
+pub fn Socket.open(port: u32) -> Socket needs { Os } fails { Error } {
+    // WINHTTP_ACCESS_TYPE_NO_PROXY
+    let session = some(Api.http_open(wide("Vial").view_of(), 1, 0, 0, 0), "start WinHTTP")?
+    let connect = some(Api.http_connect(session, wide("127.0.0.1").view_of(), port, 0), "find the Stream Deck")?
+    let request = some(Api.http_request(connect, wide("GET").view_of(), wide("/").view_of(), 0, 0, 0, 0), "ask the Stream Deck")?
+    defer { let _ = Api.http_close(request) }
+    // WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET
+    let there = Api.http_option(request, 114, 0, 0) != 0 && Api.http_send(request, 0, 0, 0, 0, 0, 0) != 0 && Api.http_receive(request, 0) != 0
+    if !there { fail Error { what: "reach the Stream Deck", hr: Api.last_error() } }
+    Socket { at: some(Api.socket_upgrade(request, 0), "talk to the Stream Deck")?, session, connect }
+}
+
+pub fn Socket.send(s: Socket, text: str) -> bool needs { Os } {
+    let b: Vec<u8> = []
+    b.push_str(text)
+    Api.socket_send(s.at, TEXT, b, b.len().to_u32()) == 0
+}
+
+/// The next message, or nothing once the connection is closed.
+pub fn Socket.receive(s: Socket) -> Option<str> needs { Os } {
+    let whole: Vec<u8> = []
+    let size: u32 = 16 * 1024
+    let part = Vec.zeroed_u8(size.to_u64())
+    loop {
+        let got: u32 = 0
+        let kind: u32 = 0
+        if Api.socket_receive(s.at, mut part.view_of_mut(), size, mut got, mut kind) != 0 || kind == 4 { return .None }
+        for i in 0..got.to_u64() { whole.push(part[i]) }
+        // Odd kinds are pieces of a longer message.
+        if kind % 2 == 0 { return .Some(std.text.from_utf8_lossy(whole)) }
+    }
+}
+
+pub fn Socket.close(s: Socket) needs { Os } { for h in [s.at, s.connect, s.session] { let _ = Api.http_close(h) } }

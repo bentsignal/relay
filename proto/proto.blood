@@ -1,0 +1,391 @@
+/// Types shared by the engine and the window. Messages travel as JSON, one per frame (`wire.blood`).
+namespace proto
+
+/// Raised whenever the messages change so that an older window and a newer engine can't talk.
+pub const IPC_VERSION: u32 = 2
+
+// ------------------------------------------------------------------ Mixer
+
+/// Where a strip's sound comes from.
+@derive(Eq, std.Json)
+pub enum Source {
+    /// A capture device such as a microphone. `key` is the system's lasting ID for it.
+    Device { key: str, name: str }
+    /// One of Relay's virtual playback devices: what apps send to "Relay".
+    Virtual { index: u8 }
+    /// The sound of one program, captured without a virtual device.
+    App { process: str }
+    /// Everything playing on an output (loopback).
+    Loopback { key: str, name: str }
+    /// Sound arriving from another device on the network.
+    Network { peer: str, stream: u32 }
+    /// Nothing chosen yet.
+    None
+}
+
+/// Where a bus's sound goes.
+@derive(Eq, std.Json)
+pub enum Sink {
+    Device { key: str, name: str }
+    /// One of Relay's virtual microphones.
+    VirtualMic { index: u8 }
+    /// Sent to another device on the network.
+    Network { peer: str }
+    None
+}
+
+@derive(Eq, std.Json)
+pub enum PortStatus {
+    Idle
+    Starting
+    Running
+    /// The device or peer isn't there right now.
+    Missing { why: str }
+    Error { why: str }
+}
+
+@derive(Eq, std.Json)
+pub struct Effects {
+    pub eq: Vec<dsp.EqBand> = dsp.EqBand.default_layout()
+    pub eq_enabled: bool = false
+    pub gate: dsp.GateParams = dsp.GateParams {}
+    pub compressor: dsp.CompressorParams = dsp.CompressorParams {}
+    pub limiter: dsp.LimiterParams = dsp.LimiterParams {}
+    /// Noise suppression (inputs only).
+    pub denoise: bool = false
+}
+
+@derive(Eq, std.Json)
+pub struct Strip {
+    pub id: u32
+    pub name: str
+    pub source: Source
+    pub gain_db: f32 = 0.0
+    pub mute: bool = false
+    /// The buses this strip feeds.
+    pub routes: Vec<u32> = []
+    pub effects: Effects = Effects {}
+    pub status: PortStatus = .Idle
+}
+
+@derive(Eq, std.Json)
+pub struct Bus {
+    pub id: u32
+    pub name: str
+    pub sink: Sink
+    pub gain_db: f32 = 0.0
+    pub mute: bool = false
+    pub effects: Effects = Effects {}
+    pub status: PortStatus = .Idle
+}
+
+@derive(Eq, std.Json)
+pub struct MixerConfig {
+    pub strips: Vec<Strip> = []
+    pub buses: Vec<Bus> = []
+}
+
+// ------------------------------------------------------------------ Devices
+
+@derive(Eq, std.Json)
+pub struct DeviceInfo {
+    pub key: str
+    pub name: str
+    pub is_default: bool = false
+    /// One of Relay's own virtual devices; never offered as hardware.
+    pub is_relay: bool = false
+    pub sample_rate: u32 = 48000
+    pub channels: u16 = 2
+}
+
+@derive(Eq, std.Json)
+pub struct Devices {
+    pub inputs: Vec<DeviceInfo> = []
+    pub outputs: Vec<DeviceInfo> = []
+}
+
+@derive(Eq, std.Json)
+pub struct AppInfo {
+    pub pid: u32
+    /// The program's file name, such as `Spotify.exe`.
+    pub process: str
+    pub name: str
+}
+
+@derive(Eq, std.Json)
+pub enum VirtualAudioState {
+    Unknown
+    /// The driver needs its one-time install.
+    NeedsInstall
+    Installing
+    Starting
+    Ready
+    Unsupported
+    Error { why: str }
+}
+
+@derive(Eq, std.Json)
+pub struct VirtualAudio {
+    pub state: VirtualAudioState = .Unknown
+    /// Relay's devices are the system's defaults.
+    pub is_default: bool = false
+}
+
+// ------------------------------------------------------------------ Network
+
+@derive(Copy, Eq, std.Json)
+pub enum Platform { Windows, Macos, Linux, Other }
+
+@derive(Eq, std.Json)
+pub enum LinkState {
+    /// Seen on the network, not connected.
+    Available
+    /// Waiting for the other device to allow the connection.
+    Requesting
+    /// The other device asked to connect and waits for this user.
+    Incoming
+    Connecting
+    Live
+    /// Connected, but the link is poor; `why` says how.
+    Degraded { why: str }
+    /// Was connected and stopped answering.
+    Lost { why: str }
+    /// The other side said no, or the versions can't talk.
+    Refused { why: str }
+    /// Paired before, not seen on the network now.
+    Offline
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct LinkStats {
+    pub rtt_ms: f32 = 0.0
+    pub jitter_ms: f32 = 0.0
+    pub loss_pct: f32 = 0.0
+    pub buffer_ms: f32 = 0.0
+    pub send_kbps: f32 = 0.0
+    pub recv_kbps: f32 = 0.0
+    pub glitches: u32 = 0
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum StreamKind { Audio, Video }
+
+@derive(Eq, std.Json)
+pub struct RemoteStream {
+    pub id: u32
+    pub kind: StreamKind
+    pub name: str
+}
+
+@derive(Eq, std.Json)
+pub struct Peer {
+    /// The peer's identity: the start of the hex SHA-256 of its public key.
+    pub id: str
+    pub name: str
+    pub platform: Platform = .Other
+    pub version: str = ""
+    pub paired: bool = false
+    pub state: LinkState = .Available
+    pub addresses: Vec<str> = []
+    pub stats: LinkStats = LinkStats {}
+    /// The streams the peer is sending us now.
+    pub incoming: Vec<RemoteStream> = []
+}
+
+@derive(Eq, std.Json)
+pub struct Network {
+    pub this_id: str = ""
+    pub this_name: str = ""
+    pub enabled: bool = true
+    /// Why discovery or listening isn't working, when it isn't.
+    pub problem: Option<str> = .None
+    pub port: u16 = 0
+    pub peers: Vec<Peer> = []
+    /// Windows Firewall has no rule for Relay, so other devices can't reach this one.
+    pub firewall_blocked: bool = false
+}
+
+// ------------------------------------------------------------------ Video
+
+@derive(Copy, Eq, std.Json)
+pub enum VideoSourceKind { Screen, Window, Camera }
+
+@derive(Eq, std.Json)
+pub struct VideoSource {
+    pub key: str
+    pub name: str
+    pub kind: VideoSourceKind
+}
+
+@derive(Eq, std.Json)
+pub struct VideoSend {
+    pub id: u32
+    pub source: str
+    pub peer: str
+    pub with_audio: bool = false
+    pub status: PortStatus = .Idle
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub fps: f32 = 0.0
+    pub kbps: f32 = 0.0
+    pub encoder: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct VideoReceive {
+    pub peer: str
+    pub stream: u32
+    pub name: str
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub fps: f32 = 0.0
+    pub latency_ms: f32 = 0.0
+    /// Offered to other apps (OBS, Discord) as the webcam "Relay Camera".
+    pub as_camera: bool = false
+    pub decoder: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct Video {
+    pub sources: Vec<VideoSource> = []
+    pub sending: Vec<VideoSend> = []
+    pub receiving: Vec<VideoReceive> = []
+    pub camera_supported: bool = false
+}
+
+// ------------------------------------------------------------------ Updates
+
+@derive(Copy, Eq, std.Json)
+pub enum Channel { Stable, Dev }
+
+pub fn Channel.name(c: Channel) -> str { match c { .Stable => "stable", .Dev => "dev" } }
+
+@derive(Eq, std.Json)
+pub enum UpdateState {
+    Idle
+    Checking
+    UpToDate
+    Available { version: str }
+    /// How far the download is, from 0 to 1.
+    Downloading { done: f32 }
+    /// Downloaded; applying it restarts Relay.
+    Ready { version: str }
+    Error { why: str }
+}
+
+@derive(Eq, std.Json)
+pub struct Update {
+    pub channel: Channel = .Stable
+    pub current: str = ""
+    pub state: UpdateState = .Idle
+}
+
+// ------------------------------------------------------------------ Engine
+
+@derive(Copy, Eq, std.Json)
+pub struct EngineHealth {
+    pub cpu_pct: f32 = 0.0
+    pub block_ms: f32 = 0.0
+    pub overruns: u32 = 0
+    pub uptime_s: u64 = 0
+}
+
+@derive(Eq, std.Json)
+pub struct EngineState {
+    pub version: str = ""
+    pub mixer: MixerConfig = MixerConfig {}
+    pub devices: Devices = Devices {}
+    pub apps: Vec<AppInfo> = []
+    pub virtual_audio: VirtualAudio = VirtualAudio {}
+    pub network: Network = Network {}
+    pub video: Video = Video {}
+    pub update: Update = Update {}
+    pub engine: EngineHealth = EngineHealth {}
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Level {
+    pub peak_l: f32 = 0.0
+    pub peak_r: f32 = 0.0
+    pub rms_l: f32 = 0.0
+    pub rms_r: f32 = 0.0
+    /// How much the dynamics are turning it down, in dB.
+    pub reduction_db: f32 = 0.0
+}
+
+/// One strip's or bus's level.
+@derive(Copy, Eq, std.Json)
+pub struct Metered { pub id: u32, pub level: Level }
+
+@derive(Eq, std.Json)
+pub struct Meters {
+    pub strips: Vec<Metered> = []
+    pub buses: Vec<Metered> = []
+}
+
+@derive(Eq, std.Json)
+pub enum Command {
+    AddStrip { source: Source }
+    RemoveStrip { id: u32 }
+    SetStripSource { id: u32, source: Source }
+    SetStripName { id: u32, name: str }
+    SetStripGain { id: u32, gain_db: f32 }
+    SetStripMute { id: u32, mute: bool }
+    SetRoute { strip: u32, bus: u32, on: bool }
+    SetStripEffects { id: u32, effects: Effects }
+
+    AddBus { sink: Sink }
+    RemoveBus { id: u32 }
+    SetBusSink { id: u32, sink: Sink }
+    SetBusName { id: u32, name: str }
+    SetBusGain { id: u32, gain_db: f32 }
+    SetBusMute { id: u32, mute: bool }
+    SetBusEffects { id: u32, effects: Effects }
+
+    InstallVirtualAudio
+    /// Runs the one-time administrator step that lets Relay through the firewall.
+    FixFirewall
+    MakeRelayDefault { on: bool }
+
+    SetNetworkEnabled { on: bool }
+    SetDeviceName { name: str }
+    Connect { peer: str }
+    AcceptPeer { peer: str }
+    RejectPeer { peer: str }
+    ForgetPeer { peer: str }
+
+    StartVideo { source: str, peer: str, with_audio: bool }
+    StopVideo { id: u32 }
+    /// Opens the viewer of a stream that is arriving, for example after it was closed.
+    WatchVideo { peer: str, stream: u32 }
+    SetVideoCamera { peer: str, stream: u32, on: bool }
+
+    SetChannel { channel: Channel }
+    CheckForUpdates
+    ApplyUpdate
+
+    /// Stops the engine: Relay quits, and its virtual devices go away.
+    Quit
+}
+
+/// What the window sends.
+@derive(Eq, std.Json)
+pub enum ClientMsg {
+    /// First, with the token from the engine's address file.
+    Hello { ipc_version: u32, client: str, token: str }
+    Command { command: Command }
+    /// Asks for levels about 30 times a second, while the window shows them.
+    Meters { on: bool }
+}
+
+/// What the engine sends.
+@derive(Eq, std.Json)
+pub enum ServerMsg {
+    Hello { ipc_version: u32, engine_version: str }
+    State { state: EngineState }
+    Meters { meters: Meters }
+    /// Something to tell the user, such as a command that failed.
+    Notice { text: str, error: bool }
+    /// Another copy of the window was started: come to the front.
+    Show
+}

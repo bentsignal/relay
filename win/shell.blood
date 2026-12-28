@@ -1,0 +1,117 @@
+/// What Explorer offers: thumbnails, the recycle bin, the clipboard and the folder picker.
+namespace win
+
+pub struct Picture { pub w: u32, pub h: u32, pub rgba: Vec<u8> }
+
+/// Windows' own thumbnail of a video or picture, about `w` by `h`. Windows keeps these, so the
+/// second time is instant.
+pub fn thumbnail(path: str, w: u32, h: u32) -> Picture needs { Os, std.Unsafe } fails { Error } {
+    let factory_: u64 = 0
+    ok(Api.item_from_path(wide(path).view_of(), 0, [IID_IShellItemImageFactory], mut factory_), "open ${path}")?
+    let bitmap: u64 = 0
+    // SIIGBF_THUMBNAILONLY
+    let hr = Call.out3(method(factory_, IShellItemImageFactory_GetImage), factory_, pair(h, w), 8, mut bitmap)
+    release(factory_)
+    ok(hr, "make a thumbnail")?
+    defer { let _ = Api.image_free(bitmap) }
+    // BITMAP: its width and height are the second and third 32-bit fields.
+    let shape = Vec.zeroed_u8(32)
+    let _ = Api.image_get(bitmap, 32, mut shape.view_of_mut())
+    let real_w = shape[4].to_u32() | shape[5].to_u32() << 8
+    let real_h = shape[8].to_u32() | shape[9].to_u32() << 8
+    if real_w == 0 || real_h == 0 { fail Error { what: "read a thumbnail", hr: 0x8000_4005u32 } }
+    let info = zalloc(64)
+    defer Api.mem_free(info)
+    wr32(info, 0, 40)
+    wr32(info, 4, real_w)
+    // Negative: the top row first.
+    wr32(info, 8, (0 - real_h.to_i32()).to_u32())
+    wr32(info, 12, 1 | 32 << 16)
+    let rgba = Vec.zeroed_u8(real_w.to_u64() * real_h.to_u64() * 4)
+    let dc = Api.screen_dc(0)
+    let rows = Api.image_bits(dc, bitmap, 0, real_h, mut rgba.view_of_mut(), info, 0)
+    let _ = Api.release_dc(0, dc)
+    if rows == 0 { fail Error { what: "read a thumbnail", hr: 0x8000_4005u32 } }
+    swap_red_blue(mut rgba)
+    Picture { w: real_w, h: real_h, rgba }
+}
+
+/// Each path with a NUL after it, and one more at the end, as the older shell functions want them.
+priv fn path_list(paths: [str]) -> Vec<u16> {
+    let v: Vec<u16> = []
+    for p in paths { for unit in wide(p) { v.push(unit) } }
+    v.push(0)
+    v
+}
+
+/// Moves files to the recycle bin.
+pub fn recycle(paths: [str]) -> bool needs { Os, std.Unsafe } {
+    let list = path_list(paths)
+    let from = zalloc(list.len() * 2)
+    for i in 0..list.len() { wr16(from, i * 2, list[i]) }
+    let op = zalloc(64)
+    wr32(op, 8, 3)
+    wr64(op, 16, from)
+    // FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+    wr32(op, 32, 0x454)
+    let done = Api.file_operation(op) == 0
+    Api.mem_free(op)
+    Api.mem_free(from)
+    done
+}
+
+/// Memory the clipboard can keep, holding `bytes`.
+priv fn shared_memory(bytes: [u8]) -> u64 needs { Os } {
+    let memory = Api.global_alloc(2, bytes.len())
+    let p = Api.global_lock(memory)
+    if p == 0 { return 0 }
+    let _ = Api.copy_in(p, bytes, bytes.len())
+    let _ = Api.global_unlock(memory)
+    memory
+}
+
+/// Puts files on the clipboard, to paste into a chat or a folder. `png` is what a picture's file
+/// holds, for programs that take pictures and not files; empty for anything else.
+pub fn copy_files(paths: [str], png: [u8]) -> bool needs { Os } {
+    // DROPFILES: where the paths start, and that they are UTF-16.
+    let list: Vec<u8> = [20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]
+    for unit in path_list(paths) { list.push((unit & 0xff).to_u8()); list.push((unit >> 8).to_u8()) }
+    if Api.clipboard_open(0) == 0 { return false }
+    let _ = Api.clipboard_empty()
+    let done = Api.clipboard_set(15, shared_memory(list)) != 0
+    if png.len() > 0 { let _ = Api.clipboard_set(Api.clipboard_format(wide("PNG").view_of()), shared_memory(png)) }
+    let _ = Api.clipboard_close()
+    done
+}
+
+/// Shows a file in its folder.
+pub fn reveal(path: str) needs { Os } {
+    // Explorer's own way, which also finds a window that has the folder open already. It comes to the front.
+    let _ = Api.allow_foreground(0xffff_ffff)
+    let item = Api.item_of_path(wide(path).view_of())
+    if item != 0 {
+        let done = Api.open_folder_and_select(item, 0, 0, 0) >= 0
+        Api.free_item(item)
+        if done { return }
+    }
+    open_path("explorer.exe", "/select,\"${path}\"")
+}
+
+/// Asks for a folder. Empty when the user changes their mind.
+pub fn pick_folder(owner: u64) -> str needs { Os, std.Unsafe } {
+    let d = try { create(CLSID_FileOpenDialog, IID_IFileOpenDialog, "open the folder picker")? } catch { Error { .. } => return "" }
+    defer release(d)
+    // FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM
+    let _ = Call.i1(method(d, IFileOpenDialog_SetOptions), d, 0x60)
+    if Call.i1(method(d, IFileOpenDialog_Show), d, owner) != 0 { return "" }
+    let item: u64 = 0
+    if Call.out1(method(d, IFileOpenDialog_GetResult), d, mut item) < 0 { return "" }
+    let name: u64 = 0
+    // SIGDN_FILESYSPATH
+    let hr = Call.out2(method(item, IShellItem_GetDisplayName), item, 0x8005_8000, mut name)
+    release(item)
+    if hr < 0 { return "" }
+    let path = narrow_at(name)
+    Api.co_free(name)
+    path
+}

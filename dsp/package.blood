@@ -1,0 +1,6 @@
+/// `dsp`: realtime-safe audio processing. EQ, dynamics, metering, gain smoothing and the
+/// resampler. Planar stereo blocks; nothing allocates after construction.
+Package {
+    name: "dsp"
+    caps: []
+}

@@ -1,0 +1,7 @@
+/// `proto`: what the engine and the window say to each other. The window is a remote control: it
+/// sends `Command`s and draws the `EngineState` and `Meters` the engine sends back.
+Package {
+    name: "proto"
+    caps: []
+    deps: [Dep { name: "dsp" }]
+}

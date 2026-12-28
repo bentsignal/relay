@@ -1,0 +1,38 @@
+/// Downloads over HTTPS with Windows' own client, which brings the certificates and proxy
+/// settings with it.
+namespace win
+
+pub struct Download { session: u64, connect: u64, request: u64 }
+
+/// Starts fetching `https://host/path`, following redirects.
+pub fn Download.open(host: str, path: str) -> Download needs { Os } fails { Error } {
+    let session = some(Api.http_open(wide("Vial").view_of(), 4, 0, 0, 0), "use the network")?
+    // WINHTTP_FLAG_SECURE
+    let connect = Api.http_connect(session, wide(host).view_of(), 443, 0)
+    let request = if connect == 0 { 0 } else { Api.http_request(connect, wide("GET").view_of(), wide(path).view_of(), 0, 0, 0, 0x80_0000) }
+    let d = Download { session, connect, request }
+    let sent = request != 0 && Api.http_send(request, 0, 0, 0, 0, 0, 0) != 0 && Api.http_receive(request, 0) != 0
+    if !sent {
+        let code = Api.last_error()
+        d.close()
+        fail Error { what: "reach ${host}", hr: code }
+    }
+    let status: u32 = 0
+    let bytes: u32 = 4
+    // WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER
+    let _ = Api.http_header(request, 0x2000_0013, 0, mut status, mut bytes, 0)
+    if status != 200 { d.close(); fail Error { what: "get what it needs from ${host} (HTTP ${status})", hr: status } }
+    d
+}
+
+/// Reads up to `into.len()` bytes; 0 at the end.
+pub fn Download.read(d: Download, mut into: Vec<u8>) -> u64 needs { Os } fails { Error } {
+    let got: u32 = 0
+    let n = into.len().to_u32()
+    if Api.http_read(d.request, mut into.view_of_mut(), n, mut got) == 0 { fail Error { what: "finish a download", hr: Api.last_error() } }
+    got.to_u64()
+}
+
+pub fn Download.close(d: Download) needs { Os } {
+    for h in [d.request, d.connect, d.session] { if h != 0 { let _ = Api.http_close(h) } }
+}

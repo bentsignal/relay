@@ -1,0 +1,198 @@
+/// The Win32 functions Vial uses. Pointers and handles are plain `u64` addresses; `@ptr [u16]`
+/// arguments are NUL-terminated UTF-16 (`win.wide`).
+namespace win
+
+@target(os: "windows")
+pub shareable extern service Api {
+    // memory
+    fn calloc(n: u64, size: u64) -> u64 = "calloc";
+    fn mem_free(p: u64) = "free";
+    fn copy_in(dst: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy";
+    fn copy_out(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memmove";
+    fn copy_mem(dst: u64, src: u64, n: u64) = "RtlMoveMemory";
+    fn wcslen(p: u64) -> u64 = "wcslen";
+
+    // processes, time and synchronization
+    fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    fn process_image_name(process: u64, flags: u32, @ptr mut name: [u16], mut len: u32) -> i32 = "QueryFullProcessImageNameW";
+    fn close(handle: u64) -> i32 = "CloseHandle";
+    fn create_mutex(sec: u64, owner: i32, @ptr name: [u16]) -> u64 = "CreateMutexW";
+    fn last_error() -> u32 = "GetLastError";
+    fn create_file_mapping(file: u64, sec: u64, protect: u32, hi: u32, lo: u32, @ptr name: [u16]) -> u64 = "CreateFileMappingW";
+    fn open_file_mapping(access: u32, inherit: i32, @ptr name: [u16]) -> u64 = "OpenFileMappingW";
+    fn map_view(mapping: u64, access: u32, hi: u32, lo: u32, bytes: u64) -> u64 = "MapViewOfFile";
+    fn unmap_view(at: u64) -> i32 = "UnmapViewOfFile";
+    fn qpc(mut out: i64) -> i32 = "QueryPerformanceCounter";
+    fn qpf(mut out: i64) -> i32 = "QueryPerformanceFrequency";
+    fn sleep(ms: u32) = "Sleep";
+    fn create_timer(sec: u64, name: u64, flags: u32, access: u32) -> u64 = "CreateWaitableTimerExW";
+    fn set_timer(timer: u64, mut due: i64, period: i32, done: u64, arg: u64, resume: i32) -> i32 = "SetWaitableTimer";
+    fn create_event(sec: u64, manual: i32, initial: i32, name: u64) -> u64 = "CreateEventW";
+    fn set_event(event: u64) -> i32 = "SetEvent";
+    fn wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    fn module_handle(name: u64) -> u64 = "GetModuleHandleW";
+    fn module_file_name(module: u64, @ptr mut out: [u16], n: u32) -> u32 = "GetModuleFileNameW";
+    fn disk_room(@ptr dir: [u16], mut free: u64, total: u64, all_free: u64) -> i32 = "GetDiskFreeSpaceExW";
+    fn file_attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW";
+    fn copy_file(@ptr from: [u16], @ptr to: [u16], fail_if_there: i32) -> i32 = "CopyFileW";
+    fn local_time(@ptr mut out: [u16]) = "GetLocalTime";
+    fn current_thread() -> u64 = "GetCurrentThread";
+    fn thread_priority(thread: u64, priority: i32) -> i32 = "SetThreadPriority";
+    fn sound_thread(@ptr class: [u16], mut task: u32) -> u64 = "AvSetMmThreadCharacteristicsW";
+    fn priority_class(process: u64, class: u32) -> i32 = "SetPriorityClass";
+    fn process_information(process: u64, kind: u32, info: u64, bytes: u32) -> i32 = "SetProcessInformation";
+    fn exit_process(code: u32) = "ExitProcess";
+    fn trim_working_set(process: u64, min: u64, max: u64) -> i32 = "SetProcessWorkingSetSize";
+    fn current_process() -> u64 = "GetCurrentProcess";
+    fn process_id() -> u32 = "GetCurrentProcessId";
+    fn exit_code(process: u64, mut code: u32) -> i32 = "GetExitCodeProcess";
+
+    // windows and messages
+    fn register_class(class: u64) -> u32 = "RegisterClassExW";
+    fn create_window(ex: u32, @ptr class: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, instance: u64, param: u64) -> u64 = "CreateWindowExW";
+    fn def_window_proc(hwnd: u64, msg: u32, w: u64, l: u64) -> u64 = "DefWindowProcW";
+    fn get_message(msg: u64, hwnd: u64, lo: u32, hi: u32) -> i32 = "GetMessageW";
+    fn translate_message(msg: u64) -> i32 = "TranslateMessage";
+    fn dispatch_message(msg: u64) -> u64 = "DispatchMessageW";
+    fn post_message(hwnd: u64, msg: u32, w: u64, l: u64) -> i32 = "PostMessageW";
+    fn find_window(parent: u64, after: u64, @ptr class: [u16], title: u64) -> u64 = "FindWindowExW";
+    fn register_message(@ptr name: [u16]) -> u32 = "RegisterWindowMessageW";
+    fn register_hotkey(hwnd: u64, id: i32, with: u32, key: u32) -> i32 = "RegisterHotKey";
+    fn unregister_hotkey(hwnd: u64, id: i32) -> i32 = "UnregisterHotKey";
+    fn key_state(key: i32) -> i16 = "GetKeyState";
+    fn kill_window_timer(hwnd: u64, id: u64) -> i32 = "KillTimer";
+    fn set_window_timer(hwnd: u64, id: u64, ms: u32, proc_: u64) -> u64 = "SetTimer";
+    fn foreground_window() -> u64 = "GetForegroundWindow";
+    fn window_process(hwnd: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId";
+    fn window_text(hwnd: u64, @ptr mut out: [u16], n: i32) -> i32 = "GetWindowTextW";
+    fn class_name(hwnd: u64, @ptr mut out: [u16], n: i32) -> i32 = "GetClassNameW";
+    fn is_window(hwnd: u64) -> i32 = "IsWindow";
+    fn is_iconic(hwnd: u64) -> i32 = "IsIconic";
+    fn is_visible(hwnd: u64) -> i32 = "IsWindowVisible";
+    fn window_rect(hwnd: u64, @ptr mut rect: [i32]) -> i32 = "GetWindowRect";
+    fn window_long(hwnd: u64, index: i32) -> u64 = "GetWindowLongPtrW";
+    fn monitor_from_window(hwnd: u64, flags: u32) -> u64 = "MonitorFromWindow";
+    fn monitor_info(monitor: u64, info: u64) -> i32 = "GetMonitorInfoW";
+    fn cursor_pos(@ptr mut out: [i32]) -> i32 = "GetCursorPos";
+    fn screen_to_client(hwnd: u64, @ptr mut at: [i32]) -> i32 = "ScreenToClient";
+    fn set_foreground(hwnd: u64) -> i32 = "SetForegroundWindow";
+    fn show_window(hwnd: u64, cmd: i32) -> i32 = "ShowWindow";
+    fn place_window(hwnd: u64, after: u64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos";
+    fn create_menu() -> u64 = "CreatePopupMenu";
+    fn append_menu(menu: u64, flags: u32, id: u64, @ptr text: [u16]) -> i32 = "AppendMenuW";
+    fn track_menu(menu: u64, flags: u32, x: i32, y: i32, reserved: i32, hwnd: u64, rect: u64) -> i32 = "TrackPopupMenu";
+    fn end_menu() -> i32 = "EndMenu";
+    fn menu_default(menu: u64, item: u32, by_position: u32) -> i32 = "SetMenuDefaultItem";
+    fn allow_foreground(pid: u32) -> i32 = "AllowSetForegroundWindow";
+    fn destroy_menu(menu: u64) -> i32 = "DestroyMenu";
+    fn icon_from_bytes(@ptr bits: [u8], size: u32, is_icon: i32, version: u32, w: i32, h: i32, flags: u32) -> u64 = "CreateIconFromResourceEx";
+    fn system_metric(index: i32) -> i32 = "GetSystemMetrics";
+    fn set_window_long(hwnd: u64, index: i32, value: u64) -> u64 = "SetWindowLongPtrW";
+    fn call_window_proc(old: u64, hwnd: u64, msg: u32, w: u64, l: u64) -> u64 = "CallWindowProcW";
+    fn window_attribute(hwnd: u64, which: u32, mut value: u32, bytes: u32) -> i32 = "DwmSetWindowAttribute";
+    fn desktop_flush() -> i32 = "DwmFlush";
+    fn window_dpi(hwnd: u64) -> u32 = "GetDpiForWindow";
+    fn set_prop(hwnd: u64, @ptr name: [u16], value: u64) -> i32 = "SetPropW";
+    fn remove_prop(hwnd: u64, @ptr name: [u16]) -> u64 = "RemovePropW";
+    fn get_prop(hwnd: u64, @ptr name: [u16]) -> u64 = "GetPropW";
+    fn send_message(hwnd: u64, msg: u32, w: u64, l: u64) -> u64 = "SendMessageW";
+
+    // shell, registry and sound
+    fn notify_icon(op: u32, data: u64) -> i32 = "Shell_NotifyIconW";
+    fn item_of_path(@ptr path: [u16]) -> u64 = "ILCreateFromPathW";
+    fn free_item(item: u64) = "ILFree";
+    fn open_folder_and_select(folder: u64, count: u32, items: u64, flags: u32) -> i32 = "SHOpenFolderAndSelectItems";
+    fn shell_execute(hwnd: u64, @ptr verb: [u16], @ptr file: [u16], @ptr args: [u16], dir: u64, show: i32) -> u64 = "ShellExecuteW";
+    fn reg_get(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: u64, @ptr mut out: [u16], mut bytes: u32) -> i32 = "RegGetValueW";
+    fn reg_set(root: u64, @ptr key: [u16], @ptr name: [u16], kind: u32, @ptr data: [u16], bytes: u32) -> i32 = "RegSetKeyValueW";
+    fn reg_delete(root: u64, @ptr key: [u16], @ptr name: [u16]) -> i32 = "RegDeleteKeyValueW";
+    fn reg_open(root: u64, @ptr key: [u16], options: u32, access: u32, mut out: u64) -> i32 = "RegOpenKeyExW";
+    fn reg_enum(key: u64, index: u32, @ptr mut name: [u16], mut len: u32, reserved: u64, class: u64, class_len: u64, time: u64) -> i32 = "RegEnumKeyExW";
+    fn reg_close(key: u64) -> i32 = "RegCloseKey";
+    fn play_sound(data: u64, module: u64, flags: u32) -> i32 = "PlaySoundW";
+    fn activate_audio(@ptr device: [u16], @ptr iid: [Guid], params: u64, handler: u64, mut operation: u64) -> i32 = "ActivateAudioInterfaceAsync";
+    fn known_folder(@ptr id: [Guid], flags: u32, token: u64, mut out: u64) -> i32 = "SHGetKnownFolderPath";
+    fn file_operation(op: u64) -> i32 = "SHFileOperationW";
+
+    fn item_from_path(@ptr path: [u16], ctx: u64, @ptr iid: [Guid], mut out: u64) -> i32 = "SHCreateItemFromParsingName";
+    fn image_get(object: u64, size: i32, @ptr mut out: [u8]) -> i32 = "GetObjectW";
+    fn image_bits(dc: u64, bitmap: u64, first: u32, rows: u32, @ptr mut out: [u8], info: u64, usage: u32) -> i32 = "GetDIBits";
+    fn image_free(object: u64) -> i32 = "DeleteObject";
+    fn screen_dc(hwnd: u64) -> u64 = "GetDC";
+    fn release_dc(hwnd: u64, dc: u64) -> i32 = "ReleaseDC";
+    fn load_icon(module: u64, name: u64) -> u64 = "LoadIconW";
+    fn clipboard_format(@ptr name: [u16]) -> u32 = "RegisterClipboardFormatW";
+    fn clipboard_open(hwnd: u64) -> i32 = "OpenClipboard";
+    fn clipboard_empty() -> i32 = "EmptyClipboard";
+    fn clipboard_set(format: u32, memory: u64) -> u64 = "SetClipboardData";
+    fn clipboard_close() -> i32 = "CloseClipboard";
+    fn global_alloc(flags: u32, bytes: u64) -> u64 = "GlobalAlloc";
+    fn global_lock(memory: u64) -> u64 = "GlobalLock";
+    fn global_unlock(memory: u64) -> i32 = "GlobalUnlock";
+    fn text_new(@ptr text: [u16]) -> u64 = "SysAllocString";
+    fn text_free(text: u64) = "SysFreeString";
+
+    // the network, and checking what came from it
+    fn http_open(@ptr agent: [u16], access: u32, proxy: u64, bypass: u64, flags: u32) -> u64 = "WinHttpOpen";
+    fn http_connect(session: u64, @ptr host: [u16], port: u32, reserved: u32) -> u64 = "WinHttpConnect";
+    fn http_request(connect: u64, @ptr verb: [u16], @ptr path: [u16], version: u64, referer: u64, accept: u64, flags: u32) -> u64 = "WinHttpOpenRequest";
+    fn http_send(request: u64, headers: u64, headers_len: u32, body: u64, body_len: u32, total: u32, context: u64) -> i32 = "WinHttpSendRequest";
+    fn http_receive(request: u64, reserved: u64) -> i32 = "WinHttpReceiveResponse";
+    fn http_header(request: u64, info: u32, name: u64, mut out: u32, mut bytes: u32, index: u64) -> i32 = "WinHttpQueryHeaders";
+    fn http_read(request: u64, @ptr mut out: [u8], n: u32, mut got: u32) -> i32 = "WinHttpReadData";
+    fn http_option(handle: u64, option: u32, value: u64, bytes: u32) -> i32 = "WinHttpSetOption";
+    fn socket_upgrade(request: u64, context: u64) -> u64 = "WinHttpWebSocketCompleteUpgrade";
+    fn socket_send(socket: u64, kind: u32, @ptr data: [u8], bytes: u32) -> u32 = "WinHttpWebSocketSend";
+    fn socket_receive(socket: u64, @ptr mut out: [u8], bytes: u32, mut got: u32, mut kind: u32) -> u32 = "WinHttpWebSocketReceive";
+    fn http_close(handle: u64) -> i32 = "WinHttpCloseHandle";
+
+    // COM and WinRT
+    fn co_initialize(reserved: u64, mode: u32) -> i32 = "CoInitializeEx";
+    fn co_create(@ptr clsid: [Guid], outer: u64, ctx: u32, @ptr iid: [Guid], mut out: u64) -> i32 = "CoCreateInstance";
+    fn co_free(p: u64) = "CoTaskMemFree";
+    fn create_hstring(@ptr text: [u16], len: u32, mut out: u64) -> i32 = "WindowsCreateString";
+    fn delete_hstring(h: u64) -> i32 = "WindowsDeleteString";
+    fn activation_factory(class: u64, @ptr iid: [Guid], mut out: u64) -> i32 = "RoGetActivationFactory";
+
+    // graphics
+    fn d3d11_create_device(adapter: u64, driver: u32, software: u64, flags: u32, levels: u64, nlevels: u32, sdk: u32, mut device: u64, level: u64, mut context: u64) -> i32 = "D3D11CreateDevice";
+    fn winrt_device(dxgi: u64, mut out: u64) -> i32 = "CreateDirect3D11DeviceFromDXGIDevice";
+
+    // Media Foundation
+    fn mf_startup(version: u32, flags: u32) -> i32 = "MFStartup";
+    fn mf_create_attributes(mut out: u64, n: u32) -> i32 = "MFCreateAttributes";
+    fn mf_create_media_type(mut out: u64) -> i32 = "MFCreateMediaType";
+    fn mf_create_sample(mut out: u64) -> i32 = "MFCreateSample";
+    fn mf_create_buffer(size: u32, mut out: u64) -> i32 = "MFCreateMemoryBuffer";
+    fn mf_create_dxgi_manager(mut token: u32, mut out: u64) -> i32 = "MFCreateDXGIDeviceManager";
+    fn mf_surface_buffer(@ptr iid: [Guid], surface: u64, sub: u32, bottom_up: i32, mut out: u64) -> i32 = "MFCreateDXGISurfaceBuffer";
+    fn mft_enum(@ptr category: [Guid], flags: u32, @ptr input: [Guid], @ptr output: [Guid], attrs: u64, mut list: u64, mut count: u32) -> i32 = "MFTEnum2";
+}
+
+/// Calls through a function pointer: `fp` is the method's address and `me` its object. Integers
+/// of any width cross in 64-bit slots, as the Windows x64 calling convention allows.
+pub shareable extern service Call {
+    @indirect fn i0(fp: u64, me: u64) -> i32;
+    @indirect fn i1(fp: u64, me: u64, a: u64) -> i32;
+    @indirect fn i2(fp: u64, me: u64, a: u64, b: u64) -> i32;
+    @indirect fn i3(fp: u64, me: u64, a: u64, b: u64, c: u64) -> i32;
+    @indirect fn i4(fp: u64, me: u64, a: u64, b: u64, c: u64, d: u64) -> i32;
+    @indirect fn i5(fp: u64, me: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i32;
+    @indirect fn i6(fp: u64, me: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i32;
+    @indirect fn i8(fp: u64, me: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64) -> i32;
+    @indirect fn out1(fp: u64, me: u64, mut out: u64) -> i32;
+    @indirect fn out2(fp: u64, me: u64, a: u64, mut out: u64) -> i32;
+    @indirect fn out3(fp: u64, me: u64, a: u64, b: u64, mut out: u64) -> i32;
+    @indirect fn out4(fp: u64, me: u64, a: u64, b: u64, c: u64, mut out: u64) -> i32;
+    @indirect fn out5(fp: u64, me: u64, a: u64, b: u64, c: u64, d: u64, mut out: u64) -> i32;
+    @indirect fn guid_out(fp: u64, me: u64, @ptr iid: [Guid], mut out: u64) -> i32;
+    @indirect fn guid_out2(fp: u64, me: u64, a: u64, @ptr iid: [Guid], mut out: u64) -> i32;
+    @indirect fn guid_ctx_out(fp: u64, me: u64, @ptr iid: [Guid], ctx: u64, params: u64, mut out: u64) -> i32;
+    @indirect fn guid_1(fp: u64, me: u64, @ptr key: [Guid], a: u64) -> i32;
+    @indirect fn guid_2(fp: u64, me: u64, @ptr key: [Guid], a: u64, b: u64) -> i32;
+    @indirect fn guid_guid(fp: u64, me: u64, @ptr key: [Guid], @ptr value: [Guid]) -> i32;
+    @indirect fn seek(fp: u64, me: u64, seconds: f64) -> i32;
+    @indirect fn number(fp: u64, me: u64) -> f64;
+}
+
+pub bundle Os = { Api, Call }

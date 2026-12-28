@@ -1,0 +1,109 @@
+/// COM objects, raw memory and UTF-16 text.
+namespace win
+
+/// A failed Windows call: what was being done, and the HRESULT.
+pub struct Error { pub what: str, pub hr: u32 }
+
+pub fn Error.text(e: Error) -> str { "${e.what} failed (0x${std.text.fmt_hex_u64(e.hr.to_u64(), 8)})" }
+
+/// Fails with `what` when `hr` is a failure code.
+pub fn ok(hr: i32, what: str) fails { Error } {
+    if hr < 0 { fail Error { what: what.clone(), hr: hr.to_u32() } }
+}
+
+/// A COM pointer that must not be null.
+pub fn some(p: u64, what: str) -> u64 fails { Error } {
+    if p == 0 { fail Error { what: what.clone(), hr: 0x8000_4003u32 } }
+    p
+}
+
+pub fn rd64(p: u64, off: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p + off).read() }
+pub fn rd32(p: u64, off: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p + off).read() }
+pub fn wr64(p: u64, off: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p + off).write(v) }
+pub fn wr32(p: u64, off: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(p + off).write(v) }
+pub fn wr16(p: u64, off: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(p + off).write(v) }
+
+/// Zeroed memory. Vial allocates these once per object, so they are rarely freed.
+pub fn zalloc(bytes: u64) -> u64 needs { Os } { Api.calloc(1, bytes) }
+
+/// The address of `obj`'s method in vtable `slot`.
+pub fn method(obj: u64, slot: u64) -> u64 needs { std.Unsafe } { rd64(rd64(obj, 0), slot * 8) }
+
+pub fn release(obj: u64) needs { Os, std.Unsafe } {
+    if obj != 0 { let _ = Call.i0(method(obj, 2), obj) }
+}
+
+pub fn add_ref(obj: u64) needs { Os, std.Unsafe } {
+    if obj != 0 { let _ = Call.i0(method(obj, 1), obj) }
+}
+
+/// `QueryInterface`, or 0 when the object does not have it.
+pub fn query(obj: u64, iid: Guid) -> u64 needs { Os, std.Unsafe } {
+    let out: u64 = 0
+    if Call.guid_out(method(obj, 0), obj, [iid], mut out) < 0 { 0 } else { out }
+}
+
+pub fn wide(s: str) -> Vec<u16> {
+    let v = std.utf16.utf8_to_utf16(s)
+    v.push(0)
+    v
+}
+
+/// The text before the first NUL.
+pub fn narrow(units: [u16]) -> str {
+    let n: u64 = 0
+    while n < units.len() && units[n] != 0 { n += 1 }
+    std.utf16.utf16_to_utf8_lossy(units[0..n])
+}
+
+/// The NUL-terminated UTF-16 text at `p`.
+pub fn narrow_at(p: u64) -> str needs { Os, std.Unsafe } {
+    if p == 0 { return "" }
+    let units: Vec<u16> = []
+    let n = Api.wcslen(p)
+    for i in 0..n { units.push(std.ffi.Ptr.from_raw<u16>(p).read_at(i)) }
+    std.utf16.utf16_to_utf8_lossy(units.view_of())
+}
+
+/// Copies `s` to `p` as NUL-terminated UTF-16, at most `max` units with the NUL.
+pub fn put_wide(p: u64, s: str, max: u64) needs { std.Unsafe } {
+    let units = std.utf16.utf8_to_utf16(s)
+    let n = std.num.min(units.len(), max - 1)
+    for i in 0..n { wr16(p, i * 2, units[i]) }
+    wr16(p, n * 2, 0)
+}
+
+pub fn create(clsid: Guid, iid: Guid, what: str) -> u64 needs { Os } fails { Error } {
+    let out: u64 = 0
+    ok(Api.co_create([clsid], 0, 0x17, [iid], mut out), what)?
+    out
+}
+
+/// A WinRT class's activation factory.
+pub fn factory(class: str, iid: Guid) -> u64 needs { Os } fails { Error } {
+    let name = wide(class)
+    let h: u64 = 0
+    ok(Api.create_hstring(name.view_of(), (name.len() - 1).to_u32(), mut h), "WindowsCreateString")?
+    let out: u64 = 0
+    let hr = Api.activation_factory(h, [iid], mut out)
+    let _ = Api.delete_hstring(h)
+    ok(hr, class)?
+    out
+}
+
+pub fn set_u32(attrs: u64, key: Guid, v: u32) -> i32 needs { Os, std.Unsafe } { Call.guid_1(method(attrs, IMFAttributes_SetUINT32), attrs, [key], v.to_u64()) }
+pub fn set_u64(attrs: u64, key: Guid, v: u64) -> i32 needs { Os, std.Unsafe } { Call.guid_1(method(attrs, IMFAttributes_SetUINT64), attrs, [key], v) }
+pub fn set_guid(attrs: u64, key: Guid, v: Guid) -> i32 needs { Os, std.Unsafe } { Call.guid_guid(method(attrs, IMFAttributes_SetGUID), attrs, [key], [v]) }
+pub fn set_unknown(attrs: u64, key: Guid, v: u64) -> i32 needs { Os, std.Unsafe } { Call.guid_1(method(attrs, IMFAttributes_SetUnknown), attrs, [key], v) }
+
+/// Two 32-bit halves in one attribute, as frame sizes and rates are stored.
+pub fn pair(hi: u32, lo: u32) -> u64 { hi.to_u64() << 32 | lo.to_u64() }
+
+/// Windows' performance counter in 100 ns units, the clock of captured frames and audio.
+pub fn now() -> i64 needs { Os } {
+    let c: i64 = 0
+    let f: i64 = 1
+    let _ = Api.qpc(mut c)
+    let _ = Api.qpf(mut f)
+    c / f * 10_000_000 + c % f * 10_000_000 / f
+}
