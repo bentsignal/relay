@@ -1,0 +1,173 @@
+/// Updates. Releases are on GitHub, packed by Velopack. Each channel has a feed listing its packages, kept on
+/// the fixed release `channels`; each package is a file of the release `v<version>`. Velopack's `Update.exe`,
+/// which the installer put next to Relay's folder, swaps a package in and starts Relay again.
+namespace engine
+
+priv const HOST: str = "github.com"
+priv const RELEASES: str = "/bentsignal/relay/releases"
+/// How often the engine looks for a new release.
+pub const CHECK_EVERY_MS: u64 = 30 * 60 * 1000
+
+/// The Velopack channel a Relay channel is packed into.
+pub fn feed_name(c: proto.Channel) -> str { match c { .Stable => "win", .Dev => "win-dev" } }
+
+pub fn feed_path(c: proto.Channel) -> str { "/download/channels/releases.${feed_name(c)}.json" }
+
+pub struct Release {
+    pub version: str, pub file: str, pub sha256: str, pub bytes: u64
+    /// The GitHub release it is a file of.
+    pub tag: str
+}
+
+/// The release to move to from `current`: the newest full package in the feed. Normally only a newer one counts;
+/// after the user changes channel, any version other than `current` does, so leaving the dev channel goes back
+/// to the newest stable release.
+pub fn pick(feed: str, current: str, changed_channel: bool) -> Option<Release> fails { std.json.Bad } {
+    let best: Option<Release> = .None
+    let have = "0.0.0"
+    for a in std.json.decode<Feed>(feed)?.Assets {
+        if a.Type != "Full" || !safe_name(a.FileName) || a.SHA256.len() != 64 { continue }
+        if best.is_some() && !newer(a.Version, have) { continue }
+        have = a.Version.clone()
+        best = .Some(Release { version: a.Version.clone(), file: a.FileName.clone(), sha256: std.text.ascii_lower_str(a.SHA256), bytes: a.Size, tag: "v${a.Version}" })
+    }
+    let .Some(r) = best else { return .None }
+    let wanted = if changed_channel { r.version != current } else { newer(r.version, current) }
+    if wanted { .Some(r) } else { .None }
+}
+
+@derive(std.Json) struct Feed { Assets: Vec<Asset> = [] }
+@derive(std.Json) struct Asset { Version: str = "", Type: str = "", FileName: str = "", SHA256: str = "", Size: u64 = 0 }
+
+/// The name becomes part of a path, so it must be nothing but a name.
+pub fn safe_name(s: str) -> bool {
+    for c in s.chars() { if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-' || c == '_') { return false } }
+    s.ends_with(".nupkg")
+}
+
+/// Whether version `a` comes after `b`. Versions are three numbers.
+pub fn newer(a: str, b: str) -> bool {
+    let x = parts(a)
+    let y = parts(b)
+    for i in 0..3u64 { if x[i] != y[i] { return x[i] > y[i] } }
+    false
+}
+
+priv fn parts(v: str) -> [u64; 3] {
+    let out: [u64; 3] = [0, 0, 0]
+    let i: u64 = 0
+    for c in v.chars() {
+        if c == '.' { i += 1; if i > 2 { break } } else if c >= '0' && c <= '9' { out[i] = out[i] * 10 + (c - '0').to_u64() } else { break }
+    }
+    out
+}
+
+/// The folder Velopack keeps this installation in, or empty when Relay was not installed by it.
+pub fn install_root() -> str needs { win.Os, std.sys.Fs } {
+    let here = win.folder_of(win.program_path())
+    let there = try { std.sys.Fs.exists("${here}\\sq.version")? && std.sys.Fs.exists("${win.folder_of(here)}\\Update.exe")? } catch { std.sys.IoError { .. } => false }
+    if there { win.folder_of(here) } else { "" }
+}
+
+/// The installed version, from the manifest Velopack puts beside the program; empty when not installed.
+pub fn installed_version() -> str needs { win.Os, std.sys.Fs } {
+    if install_root().len() == 0 { return "" }
+    let text = try { std.sys.Fs.read_text("${win.folder_of(win.program_path())}\\sq.version")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return "" }
+    version_in(text)
+}
+
+/// The version in a Velopack `sq.version` manifest.
+pub fn version_in(text: str) -> str {
+    let from = try { text.find("<version>")? } catch { std.NotFound {} => return "" }
+    let to = try { text.find("</version>")? } catch { std.NotFound {} => return "" }
+    if to <= from + 9 { "" } else { text[from + 9..to].trim().clone() }
+}
+
+/// Looks for a release to move to. Only an installed Relay updates itself.
+pub fn check(c: proto.Channel, changed_channel: bool) -> Option<Release> needs { win.Os, std.sys.Fs } fails { win.Error } {
+    let current = installed_version()
+    if current.len() == 0 { return .None }
+    let feed = download_text(feed_path(c))?
+    try { pick(feed, current, changed_channel)? } catch { std.json.Bad { .. } => fail win.Error { what: "read the list of releases", hr: 0 } }
+}
+
+/// A small file from the releases.
+pub fn download_text(path: str) -> str needs { win.Os } fails { win.Error } {
+    let d = win.Download.open(HOST, "${RELEASES}${path}")?
+    defer d.close()
+    let feed: Vec<u8> = []
+    let part = Vec.zeroed_u8(65_536)
+    loop {
+        let n = d.read(mut part)?
+        if n == 0 { break }
+        feed.push_bytes(part[0..n])
+        if feed.len() > 4_000_000 { fail win.Error { what: "read the list of releases", hr: 0 } }
+    }
+    std.text.from_utf8_lossy(feed.view_of())
+}
+
+/// Downloads a release and checks it. `progress` gets the bytes so far, and stops it with false.
+pub fn fetch(r: Release, progress: |u64| -> bool) -> str needs { win.Os, std.sys.Fs } fails { win.Error, std.sys.IoError } {
+    let dir = "${install_root()}\\packages"
+    std.sys.Fs.make_dir_all(dir)?
+    let path = "${dir}\\${r.file}"
+    let d = win.Download.open(HOST, "${RELEASES}/download/${r.tag}/${r.file}")?
+    defer d.close()
+    let all: Vec<u8> = Vec.with_capacity(r.bytes)
+    let part = Vec.zeroed_u8(262_144)
+    loop {
+        let n = d.read(mut part)?
+        if n == 0 { break }
+        all.push_bytes(part[0..n])
+        if all.len() > r.bytes || !progress(all.len()) { break }
+    }
+    if all.len() != r.bytes || hex(std.crypto.sha256(all.view_of())) != r.sha256 { fail win.Error { what: "download the update whole", hr: 0 } }
+    // Only the newest package stays; changing between channels would gather them.
+    let old = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+    for e in old { if e.name.ends_with(".nupkg") { let _ = try { std.sys.Fs.remove("${dir}\\${e.name}")?; true } catch { std.sys.IoError { .. } => false } } }
+    std.sys.Fs.write(path, all)?
+    path
+}
+
+priv fn hex(bytes: [u8]) -> str {
+    let s = ""
+    for b in bytes { s.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
+    s
+}
+
+/// Hands over to `Update.exe`, which waits for this program to end, installs, and starts Relay again. The
+/// caller then quits.
+pub fn install(package: str) needs { win.Os } {
+    let update = "${win.folder_of(win.folder_of(win.program_path()))}\\Update.exe"
+    win.open_path(update, "--silent apply --waitPid ${win.Api.process_id()} --package ${win.quoted(package)}")
+}
+
+fn asset(v: str, kind: str) -> str {
+    "{\"PackageId\":\"Relay\",\"Version\":\"${v}\",\"Type\":\"${kind}\",\"FileName\":\"Relay-${v}-full.nupkg\",\"SHA1\":\"\",\"SHA256\":\"0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789abcdef\",\"Size\":7}"
+}
+
+test "the newest full package wins, by number and not by text" {
+    let feed = "{\"Assets\":[${asset("0.1.9", "Full")},${asset("0.1.10", "Full")},${asset("0.1.11", "Delta")}]}"
+    let .Some(r) = pick(feed, "0.1.8", false)? else { assert false; return }
+    assert r.version == "0.1.10" && r.bytes == 7 && r.sha256.ends_with("cdef") && r.tag == "v0.1.10"
+    assert pick(feed, "0.1.10", false)?.is_none()
+    assert pick(feed, "0.2.0", false)?.is_none()
+}
+
+test "changing channel can go back to an older version" {
+    let feed = "{\"Assets\":[${asset("0.3.0", "Full")}]}"
+    assert pick(feed, "0.3.4", false)?.is_none()
+    let .Some(r) = pick(feed, "0.3.4", true)? else { assert false; return }
+    assert r.version == "0.3.0"
+    assert pick(feed, "0.3.0", true)?.is_none()
+}
+
+test "a package name cannot leave the packages folder" {
+    assert safe_name("Relay-0.1.2-full.nupkg")
+    assert !safe_name("..\\..\\evil.nupkg") && !safe_name("a/b.nupkg") && !safe_name("evil.exe")
+}
+
+test "the version comes out of sq.version" {
+    assert version_in("<package><metadata><id>Relay</id><version>0.2.1</version></metadata></package>") == "0.2.1"
+    assert version_in("nothing") == ""
+}

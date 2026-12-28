@@ -1,0 +1,33 @@
+/// Windows Firewall: Relay needs inbound UDP for discovery and links. The one-time setup script
+/// (`usbip/install-driver.ps1`, run elevated) adds the rule along with the audio driver.
+namespace engine
+
+/// The rule the setup script adds.
+pub const FIREWALL_RULE: str = "Relay (LAN)"
+
+/// True when Relay's firewall rule is missing.
+pub fn firewall_blocked() -> bool needs { win.Os, win.Spawn, std.Unsafe } {
+    match win.run_hidden("netsh advfirewall firewall show rule \"name=${FIREWALL_RULE}\"", 10000) {
+        .Exited { code } => code != 0
+        // Without netsh there is no Windows Firewall to ask.
+        .Failed { .. } | .TimedOut => false
+    }
+}
+
+/// The setup script beside the engine, if this build has it.
+pub fn setup_script() -> Option<str> needs { win.Os, std.sys.Fs } {
+    let dir = win.folder_of(win.program_path())
+    for p in ["${dir}\\usbip\\install-driver.ps1", "${dir}\\install-driver.ps1"] {
+        if try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false } { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// Runs the setup script elevated (one administrator prompt) and waits for it. Its exit code is 0
+/// when everything is in place. Slow: call it away from the engine's loop.
+pub fn run_setup(script: str) -> win.Ran needs { win.Os, win.Spawn, std.Unsafe } {
+    let inner = "'-NoProfile','-ExecutionPolicy','Bypass','-File','\"${script}\"'"
+    let command = "$$p = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList ${inner}; exit $$p.ExitCode"
+    // Ten minutes for the user to answer the prompt and the drivers to install.
+    win.run_hidden("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"${command.replace("\"", "\\\"")}\"", 600000)
+}

@@ -1,0 +1,65 @@
+/// What the engine keeps between runs: the mixer, this device's name, the update channel and
+/// whether Relay's devices stay the Windows defaults. Saved as `config.json` in the data folder.
+namespace engine
+
+@derive(Eq, std.Json)
+pub struct Config {
+    pub mixer: proto.MixerConfig = proto.MixerConfig {}
+    pub next_id: u32 = 1
+    pub device_name: str = ""
+    pub network_enabled: bool = true
+    pub channel: proto.Channel = .Stable
+    /// Keep Relay's virtual devices as the Windows defaults.
+    pub relay_default: bool = true
+    /// Set once the first-run layout has been made.
+    pub initialized: bool = false
+}
+
+pub fn config_file(data: str) -> str { std.path.join(data, "config.json") }
+
+/// Reads the settings. One that can't be read is kept beside as `config.json.bak` and Relay
+/// starts fresh, so a settings file from another version never stops the engine.
+pub fn Config.load(data: str, host: str) -> Config needs { std.sys.Fs } {
+    let path = config_file(data)
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+    let .Some(text) = text else { return Config { device_name: host.clone() } }
+    let c = try { std.json.decode<Config>(text)? } catch {
+        std.json.Bad { .. } => {
+            let _ = try { std.sys.write_text("${path}.bak", text)?; true } catch { std.sys.IoError { .. } => false }
+            return Config { device_name: host.clone() }
+        }
+    }
+    if c.device_name.is_empty() { c.device_name = host.clone() }
+    c
+}
+
+/// Writes the settings all at once, without the live status of each strip and bus.
+pub fn Config.save(c: Config, data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(data)?
+    let clean = c.clone()
+    for s in mut clean.mixer.strips { s.status = .Idle }
+    for b in mut clean.mixer.buses { b.status = .Idle }
+    let path = config_file(data)
+    let tmp = "${path}.tmp"
+    std.sys.write_text(tmp, std.json.format_pretty(std.json.encode(clean)) ?? std.json.encode(clean))?
+    std.sys.Fs.rename(tmp, path)?
+}
+
+pub fn Config.alloc_id(mut c: Config) -> u32 {
+    let id = c.next_id
+    c.next_id += 1
+    id
+}
+
+pub fn Config.new_strip(mut c: Config, name: str, move source: proto.Source, move routes: Vec<u32>) -> proto.Strip {
+    proto.Strip { id: c.alloc_id(), name: name.clone(), source, routes }
+}
+
+pub fn Config.new_bus(mut c: Config, name: str, move sink: proto.Sink) -> proto.Bus {
+    proto.Bus { id: c.alloc_id(), name: name.clone(), sink }
+}
+
+/// The computer's name, which this device is called on the network until the user renames it.
+pub fn host_name() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("COMPUTERNAME") ?? std.sys.Env.var_non_empty("HOSTNAME") ?? "This device"
+}

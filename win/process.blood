@@ -1,0 +1,46 @@
+/// Running other programs without a console window flashing up, which `std.sys.Process` can't
+/// promise from a windowed program.
+namespace win
+
+@target(os: "windows")
+pub shareable extern service Spawn {
+    fn create_process(app: u64, @ptr mut line: [u16], pa: u64, ta: u64, inherit: i32, flags: u32, env: u64, dir: u64, startup: u64, info: u64) -> i32 = "CreateProcessW";
+}
+
+/// CREATE_NO_WINDOW
+priv const NO_WINDOW: u32 = 0x0800_0000
+
+/// What came of running a program: its exit code, or why it didn't run.
+pub enum Ran { Exited { code: u32 }, Failed { why: str }, TimedOut }
+
+/// Runs `line` (the program, quoted if it has spaces, then its arguments) with no window and
+/// waits up to `ms` for it. A program still running then is left to finish.
+pub fn run_hidden(line: str, ms: u32) -> Ran needs { Os, Spawn, std.Unsafe } {
+    let startup = zalloc(104)
+    defer Api.mem_free(startup)
+    wr32(startup, 0, 104)
+    let info = zalloc(24)
+    defer Api.mem_free(info)
+    let text = wide(line)
+    if Spawn.create_process(0, mut text.view_of_mut(), 0, 0, 0, NO_WINDOW, 0, 0, startup, info) == 0 {
+        return .Failed { why: "couldn't start ${line} (error ${Api.last_error()})" }
+    }
+    let process = rd64(info, 0)
+    let _ = Api.close(rd64(info, 8))
+    defer { let _ = Api.close(process) }
+    // WAIT_TIMEOUT
+    if Api.wait(process, ms) == 0x102 { return .TimedOut }
+    let code: u32 = 0
+    let _ = Api.exit_code(process, mut code)
+    .Exited { code }
+}
+
+/// `s` quoted for a command line, when it needs to be.
+pub fn quoted(s: str) -> str { if s.contains(" ") || s.is_empty() { "\"${s}\"" } else { s.clone() } }
+
+/// The folder `path` is in, without the last separator.
+pub fn folder_of(path: str) -> str {
+    let cut = path.len()
+    while cut > 0 && path.byte(cut - 1) != 92 && path.byte(cut - 1) != 47 { cut -= 1 }
+    if cut == 0 { "." } else { path[0..cut - 1].clone() }
+}

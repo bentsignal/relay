@@ -1,0 +1,66 @@
+namespace win
+
+test "Relay's devices are told apart by the word Relay" {
+    assert is_relay_name("Speakers (Relay)")
+    assert is_relay_name("Relay")
+    assert is_relay_name("Microphone (Relay Mic)")
+    assert is_relay_name("Line (Relay)")
+    assert !is_relay_name("Relayer Speakers")
+    assert !is_relay_name("Speakers (Realtek(R) Audio)")
+    assert !is_relay_name("")
+}
+
+test "programs get names for people" {
+    assert pretty_app_name("chrome.exe") == "Chrome"
+    assert pretty_app_name("Spotify.EXE") == "Spotify"
+    assert pretty_app_name("x") == "X"
+    assert pretty_app_name(".exe") == ".exe"
+}
+
+test "a program's top process is the one its own kind didn't start" {
+    let all = [
+        Proc_ { pid: 10, parent: 1, exe: "explorer.exe" }
+        Proc_ { pid: 21, parent: 20, exe: "chrome.exe" }
+        Proc_ { pid: 20, parent: 10, exe: "Chrome.exe" }
+        Proc_ { pid: 22, parent: 20, exe: "chrome.exe" }
+    ]
+    assert root_of("chrome.exe", all) == 20
+    assert root_of("spotify.exe", all) == 0
+}
+
+test "a ring passes frames in order, drops what doesn't fit and fills gaps with silence" {
+    provide { std.Unsafe } { provide { Api, Call } {
+        let r = Ring.new(4)
+        assert r.write([1.0, -1.0, 2.0, -2.0, 3.0, -3.0]) == 3
+        assert r.fill() == 3 && r.room() == 1
+        assert r.write([4.0, -4.0, 5.0, -5.0]) == 1
+        assert r.overruns() == 1
+        let out: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+        assert r.read(mut out.slice_mut(0, 4)) == 2
+        assert out == [1.0, -1.0, 2.0, -2.0]
+        // Past the end of the room, round to its start.
+        assert r.write([6.0, -6.0, 7.0, -7.0]) == 2
+        let left: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0]
+        let right: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0]
+        assert r.read_planar(mut left.slice_mut(0, 5), mut right.slice_mut(0, 5)) == 4
+        assert left == [3.0, 4.0, 6.0, 7.0, 0.0] && right == [-3.0, -4.0, -6.0, -7.0, 0.0]
+        assert r.underruns() == 1 && r.fill() == 0
+        Ring.close(move r)
+    } }
+}
+
+test "a render stream's read takes what is there and pads silence only up to the least it needs" {
+    provide { std.Unsafe } { provide { Api, Call } {
+        let r = Ring.new(8)
+        let out: Vec<f32> = [9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0]
+        assert r.read_some(mut out.slice_mut(0, 8), 0) == 0
+        assert r.underruns() == 0
+        r.put([1.0, -1.0])
+        assert r.read_some(mut out.slice_mut(0, 8), 3) == 3
+        assert out == [1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 9.0, 9.0]
+        assert r.underruns() == 2
+        r.put([2.0, -2.0, 3.0, -3.0, 4.0, -4.0])
+        assert r.read_some(mut out.slice_mut(0, 4), 1) == 2 && r.fill() == 1
+        Ring.close(move r)
+    } }
+}

@@ -1,0 +1,345 @@
+/// Sound streams on endpoints: capture, render, loopback and one program's sound. Each runs on a
+/// thread of its own, woken by Windows' events, and passes interleaved stereo f32 at the device's
+/// rate through a `Ring`.
+///
+/// ```blood
+/// let s = win.Stream.open(.Capture, key, true)?   // or win.Stream.open_app(win.app_process(exe))?
+/// let ring = win.Ring.new(s.rate.to_u64() / 2)
+/// scope {
+///     let t = fork { s.pump(ring) }
+///     // ... read `ring` ...
+///     s.stop()
+///     t.join_ok()
+/// }
+/// win.Stream.close(move s)
+/// win.Ring.close(move ring)
+/// ```
+namespace win
+
+/// What a stream does.
+@derive(Copy, Eq) pub enum Kind {
+    /// Records a capture endpoint: a microphone or line in.
+    Capture
+    /// Plays to a render endpoint.
+    Render
+    /// Records what a render endpoint plays.
+    Loopback
+    /// Records what one program, and the programs it started, play.
+    App
+}
+
+/// A stream that is set up but moves sound only while `pump` runs. `pump` borrows it on one thread
+/// while others read its numbers and `stop` it.
+pub struct Stream {
+    pub kind: Kind
+    /// The endpoint's key; empty for `App`.
+    pub key: str
+    /// The device side: frames per second and channels. The ring is always stereo.
+    pub rate: u32
+    pub channels: u16
+    /// How often Windows wakes the stream, and the device buffer, in frames.
+    pub period: u32
+    pub buffer: u32
+    /// Windows' own latency for the stream, in 100 ns units (0 when it won't say).
+    pub latency: i64
+    client: u64
+    io: u64
+    event: u64
+    scratch: u64
+    stopping: Atomic<bool>
+    failure: Atomic<u32>
+    moved: Atomic<u64>
+    gaps: Atomic<u64>
+}
+
+// AUDCLNT_STREAMFLAGS_*
+priv const LOOPBACK: u64 = 0x2_0000
+priv const EVENTS: u64 = 0x4_0000
+priv const CONVERT: u64 = 0x8800_0000
+
+/// Opens a capture, render or loopback stream on the endpoint `key`. A loopback stream takes a
+/// render endpoint's key. `low_latency` asks for the shortest period the device allows (IAudioClient3);
+/// otherwise Windows' usual 10 ms.
+pub fn Stream.open(kind: Kind, key: str, low_latency: bool) -> Stream needs { Os, std.Unsafe } fails { Error } {
+    if kind == .App { fail Error { what: "open a program's sound by key", hr: 0x8007_0057u32 } }
+    let all = enumerator()?
+    defer release(all)
+    let device = find_device(all, key)?
+    let client: u64 = 0
+    let hr = Call.guid_ctx_out(method(device, IMMDevice_Activate), device, [IID_IAudioClient], 0x17, 0, mut client)
+    release(device)
+    ok(hr, "open the sound device")?
+    set_up(kind, key, client, low_latency)?
+}
+
+/// Records what the process `pid` and the processes it started play (process loopback, Windows 10
+/// 2004 and later), as 48 kHz stereo. See `app_process` for finding `pid`.
+pub fn Stream.open_app(pid: u32) -> Stream needs { Os, Opened, std.Unsafe } fails { Error } {
+    com()
+    // Never freed: Windows may still hold it.
+    let handler = listening_object(Opened.done().raw())
+    // A PROPVARIANT holding a VT_BLOB of AUDIOCLIENT_ACTIVATION_PARAMS: process loopback, include
+    // the process tree. Then the result.
+    let params = zalloc(64)
+    defer Api.mem_free(params)
+    wr16(params, 0, 65)
+    wr32(params, 8, SIZEOF_AUDIOCLIENT_ACTIVATION_PARAMS.to_u32())
+    wr64(params, 16, params + 24)
+    wr32(params, 24, 1)
+    wr32(params, 28, pid)
+    wr32(params, 32, 0)
+    let operation: u64 = 0
+    ok(Api.activate_audio(wide("VAD\\Process_Loopback"), [IID_IAudioClient], params, handler, mut operation), "listen to the program")?
+    defer release(operation)
+    // Windows finishes on a thread of its own; asking before then fails.
+    let client: u64 = 0
+    for _ in 0..300 {
+        wr32(params, 40, 0x8000_000e)
+        wr64(params, 48, 0)
+        let hr = Call.i2(method(operation, IActivateAudioInterfaceAsyncOperation_GetActivateResult), operation, params + 40, params + 48)
+        if hr >= 0 {
+            ok(rd32(params, 40).to_i32(), "listen to the program")?
+            client = rd64(params, 48)
+            break
+        }
+        Api.sleep(10)
+    }
+    set_up(.App, "", some(client, "listen to the program")?, false)?
+}
+
+/// Initializes `client`, which it then owns, for `kind`.
+priv fn set_up(kind: Kind, key: str, client: u64, low_latency: bool) -> Stream needs { Os, std.Unsafe } fails { Error } {
+    let scratch = zalloc(128)
+    let event = Api.create_event(0, 0, 0, 0)
+    let s = Stream { kind, key: key.clone(), rate: 48000, channels: 2, period: 0, buffer: 0, latency: 0, client, io: 0, event, scratch, stopping: Atomic.new(false), failure: Atomic.new(0u32), moved: Atomic.new(0u64), gaps: Atomic.new(0u64) }
+    try { s.initialize(low_latency)? } catch { Error { what, hr } => { Stream.close(move s); fail Error { what, hr } } }
+    move s
+}
+
+priv fn Stream.initialize(mut s: Stream, low_latency: bool) needs { Os, std.Unsafe } fails { Error } {
+    let flags = EVENTS | if s.kind == .Render || s.kind == .Capture { 0 } else { LOOPBACK }
+    let mix: u64 = 0
+    // A program's stream has no mix format of its own; Windows converts to the one asked for.
+    if s.kind != .App { ok(Call.out1(method(s.client, IAudioClient_GetMixFormat), s.client, mut mix), "read the device's format")? }
+    defer { if mix != 0 { Api.co_free(mix) } }
+    let float = mix != 0 && is_float(mix)
+    if mix != 0 {
+        s.rate = rd32(mix, 4)
+        s.channels = (rd32(mix, 0) >> 16).to_u16()
+    }
+    let done = false
+    if low_latency && float && s.kind != .Loopback { done = s.shortest(flags, mix) }
+    if !done {
+        let format = if float { mix } else { float_format(s.scratch + 64, s.rate, s.channels, if mix != 0 { mask_of(mix) } else { 3 }) }
+        let hr = Call.i6(method(s.client, IAudioClient_Initialize), s.client, 0, flags | if float { 0 } else { CONVERT }, 0, 0, format, 0)
+        ok(hr, "start the sound device")?
+    }
+    ok(Call.i1(method(s.client, IAudioClient_SetEventHandle), s.client, s.event), "wait for the sound device")?
+    let p = s.scratch
+    if Call.i1(method(s.client, IAudioClient_GetBufferSize), s.client, p) >= 0 { s.buffer = rd32(p, 0) }
+    if Call.i1(method(s.client, IAudioClient_GetStreamLatency), s.client, p) >= 0 { s.latency = rd64(p, 0).to_i64() }
+    if s.period == 0 && Call.i2(method(s.client, IAudioClient_GetDevicePeriod), s.client, p, p + 8) >= 0 {
+        s.period = (rd64(p, 0) * s.rate.to_u64() / 10_000_000).to_u32()
+    }
+    let iid = if s.kind == .Render { IID_IAudioRenderClient } else { IID_IAudioCaptureClient }
+    let io: u64 = 0
+    ok(Call.guid_out(method(s.client, IAudioClient_GetService), s.client, [iid], mut io), "reach the sound device's buffer")?
+    s.io = io
+}
+
+/// Initializes with the device's shortest period, when it has IAudioClient3. False when it doesn't.
+priv fn Stream.shortest(mut s: Stream, flags: u64, mix: u64) -> bool needs { Os, std.Unsafe } {
+    let c3 = query(s.client, IID_IAudioClient3)
+    if c3 == 0 { return false }
+    defer release(c3)
+    let p = s.scratch
+    // default, fundamental, minimum, maximum
+    if Call.i5(method(c3, IAudioClient3_GetSharedModeEnginePeriod), c3, mix, p, p + 4, p + 8, p + 12) < 0 { return false }
+    let shortest = rd32(p, 8)
+    if Call.i4(method(c3, IAudioClient3_InitializeSharedAudioStream), c3, flags, shortest.to_u64(), mix, 0) < 0 { return false }
+    s.period = shortest
+    true
+}
+
+/// 32-bit float samples.
+priv fn is_float(format: u64) -> bool needs { std.Unsafe } {
+    let tag = rd32(format, 0) & 0xffff
+    let bits = rd32(format, 12) >> 16
+    // WAVE_FORMAT_IEEE_FLOAT, or WAVE_FORMAT_EXTENSIBLE with KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+    bits == 32 && (tag == 3 || tag == 0xfffe && rd64(format, 24) == 0x0010_0000_0000_0003u64)
+}
+
+/// Which speaker each channel is, or 0.
+priv fn mask_of(format: u64) -> u32 needs { std.Unsafe } { if rd32(format, 0) & 0xffff == 0xfffe { rd32(format, 20) } else { 0 } }
+
+/// Writes a 32-bit float format at `at` and returns `at`.
+priv fn float_format(at: u64, rate: u32, channels: u16, mask: u32) -> u64 needs { std.Unsafe } {
+    let n = channels.to_u32()
+    wr16(at, 0, 0xfffe)
+    wr16(at, 2, channels)
+    wr32(at, 4, rate)
+    wr32(at, 8, rate * 4 * n)
+    wr16(at, 12, (n * 4).to_u16())
+    wr16(at, 14, 32)
+    wr16(at, 16, 22)
+    wr16(at, 18, 32)
+    wr32(at, 20, if mask != 0 { mask } else if n == 1 { 4 } else { 3 })
+    wr64(at, 24, 0x0010_0000_0000_0003u64)
+    wr64(at, 32, 0x719b_3800_aa00_0080u64)
+    at
+}
+
+/// Moves sound until `stop` or a failure: a capture, loopback or app stream writes into `ring`, a
+/// render stream plays from it (silence when it runs dry). Blocks, so call it on a thread of its
+/// own; it gives that thread "Pro Audio" priority while it runs. A failure, such as the device
+/// going away, ends it and shows in `failure`.
+pub fn Stream.pump(s: Stream, ring: Ring) needs { Os, std.Unsafe } {
+    if s.kind == .Render { s.play_with { out, least => ring.read_some(mut out, least) } } else { s.record_with { x => ring.put(x) } }
+}
+
+/// `pump` for a capture, loopback or app stream, handing each piece to `heard` as interleaved
+/// stereo instead of writing a ring. `heard` runs on the stream's thread and must not block.
+pub fn Stream.record_with(s: Stream, heard: [f32] -> ()) needs { Os, std.Unsafe } {
+    let mm = s.begin()
+    let hr = Call.i0(method(s.client, IAudioClient_Start), s.client)
+    if hr >= 0 { hr = s.record(heard) }
+    s.end(mm, hr)
+}
+
+/// `pump` for a render stream, asking `fill` for sound instead of reading a ring. `fill(out, least)`
+/// writes interleaved stereo frames into `out` (room for up to `out.len() / 2`) and returns how many
+/// it wrote; at least `least`, padding with silence when it has less, or the device runs dry. It
+/// runs on the stream's thread and must not block.
+pub fn Stream.play_with(s: Stream, fill: (mut [f32], u64) -> u64) needs { Os, std.Unsafe } {
+    let mm = s.begin()
+    let hr = s.play(fill)
+    s.end(mm, hr)
+}
+
+/// Joins the apartment and asks for "Pro Audio" priority; returns what `end` undoes.
+priv fn Stream.begin(s: Stream) -> u64 needs { Os } {
+    com()
+    let task: u32 = 0
+    Api.sound_thread(wide("Pro Audio").view_of(), mut task)
+}
+
+priv fn Stream.end(s: Stream, mm: u64, hr: i32) needs { Os, std.Unsafe } {
+    if hr < 0 { s.failure.store(hr.to_u32(), .Release) }
+    let _ = Call.i0(method(s.client, IAudioClient_Stop), s.client)
+    if mm != 0 { let _ = Api.end_sound_thread(mm) }
+}
+
+priv fn Stream.record(s: Stream, heard: [f32] -> ()) -> i32 needs { Os, std.Unsafe } {
+    let samples: Vec<f32> = Vec.with_capacity(16384)
+    let p = s.scratch
+    let channels = s.channels.to_u64()
+    while !s.stopping.load(.Acquire) {
+        // Loopback of a quiet device has nothing to say: no events and no sound.
+        let _ = Api.wait(s.event, 100)
+        loop {
+            // data, frames, flags
+            let hr = Call.i5(method(s.io, IAudioCaptureClient_GetBuffer), s.io, p, p + 8, p + 12, 0, 0)
+            if hr < 0 { return hr }
+            let frames = rd32(p, 8).to_u64()
+            // AUDCLNT_S_BUFFER_EMPTY
+            if hr != 0 || frames == 0 { break }
+            let flags = rd32(p, 12)
+            // AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT
+            if flags & 1 != 0 { let _ = s.gaps.fetch_add(1, .Relaxed) }
+            samples.clear()
+            stereo_from(rd64(p, 0), frames, channels, flags & 2 != 0, mut samples)
+            heard(samples)
+            let hr = Call.i1(method(s.io, IAudioCaptureClient_ReleaseBuffer), s.io, frames)
+            if hr < 0 { return hr }
+            let _ = s.moved.fetch_add(frames, .Relaxed)
+        }
+    }
+    0
+}
+
+priv fn Stream.play(s: Stream, fill: (mut [f32], u64) -> u64) -> i32 needs { Os, std.Unsafe } {
+    let p = s.scratch
+    let room = s.buffer.to_u64()
+    let samples: Vec<f32> = Vec.with_capacity(room * 2)
+    for _ in 0..room * 2 { samples.push(0.0) }
+    let channels = s.channels.to_u64()
+    let period = std.num.min(if s.period > 0 { s.period.to_u64() } else { s.rate.to_u64() / 100 }, room)
+    let hr = Call.i0(method(s.client, IAudioClient_Start), s.client)
+    if hr < 0 { return hr }
+    while !s.stopping.load(.Acquire) {
+        let _ = Api.wait(s.event, 100)
+        let hr = Call.i1(method(s.client, IAudioClient_GetCurrentPadding), s.client, p)
+        if hr < 0 { return hr }
+        let queued = std.num.min(rd32(p, 0).to_u64(), room)
+        // Two periods queued at most, so the rest waits upstream where the engine sees it; silence
+        // only when the device would otherwise run out before the next period, so a late writer adds
+        // no lasting delay.
+        let want = std.num.min(room - queued, if queued < period * 2 { period * 2 - queued } else { 0 })
+        let short = std.num.min(want, if queued < period { period - queued } else { 0 })
+        if want == 0 { continue }
+        let n = std.num.min(std.num.max(fill(mut samples.slice_mut(0, want * 2), short), short), want)
+        if n == 0 { continue }
+        let hr = Call.i2(method(s.io, IAudioRenderClient_GetBuffer), s.io, n, p + 8)
+        if hr < 0 { return hr }
+        stereo_to(rd64(p, 8), n, channels, samples)
+        let hr = Call.i2(method(s.io, IAudioRenderClient_ReleaseBuffer), s.io, n, 0)
+        if hr < 0 { return hr }
+        let _ = s.moved.fetch_add(n, .Relaxed)
+    }
+    0
+}
+
+/// The device's samples as stereo: mono doubled, the first two channels of more.
+priv fn stereo_from(data: u64, frames: u64, channels: u64, silent: bool, mut to: Vec<f32>) needs { std.Unsafe } {
+    let p = std.ffi.Ptr.from_raw<f32>(data)
+    for i in 0..frames {
+        if silent || channels == 0 { to.push(0.0); to.push(0.0); continue }
+        let l = p.read_at(i * channels)
+        to.push(l)
+        to.push(if channels > 1 { p.read_at(i * channels + 1) } else { l })
+    }
+}
+
+/// Stereo as the device's samples: both halves for mono, silence in channels past the second.
+priv fn stereo_to(data: u64, frames: u64, channels: u64, from: [f32]) needs { std.Unsafe } {
+    let p = std.ffi.MutPtr.from_raw<f32>(data)
+    for i in 0..frames {
+        let l = from[i * 2]
+        let r = from[i * 2 + 1]
+        if channels == 1 { p.write_at(i, (l + r) * 0.5); continue }
+        p.write_at(i * channels, l)
+        p.write_at(i * channels + 1, r)
+        for c in 2..channels { p.write_at(i * channels + c, 0.0) }
+    }
+}
+
+/// Ends `pump` soon after; safe from any thread.
+pub fn Stream.stop(s: Stream) needs { Os } {
+    s.stopping.store(true, .Release)
+    let _ = Api.set_event(s.event)
+}
+
+/// The HRESULT that ended `pump`, or 0.
+pub fn Stream.failure(s: Stream) -> u32 { s.failure.load(.Acquire) }
+
+/// Whether `pump` ended because the device went away or Windows' audio service restarted: list the
+/// devices again and open a new stream.
+pub fn Stream.invalidated(s: Stream) -> bool {
+    let f = s.failure()
+    f == AUDCLNT_E_DEVICE_INVALIDATED || f == AUDCLNT_E_RESOURCES_INVALIDATED || f == AUDCLNT_E_SERVICE_NOT_RUNNING
+}
+
+/// Frames moved so far.
+pub fn Stream.frames(s: Stream) -> u64 { s.moved.load(.Relaxed) }
+
+/// Times Windows says a capture skipped some sound. A render stream's shortfalls are counted where
+/// it reads from: `Ring.underruns`, or the engine's own `fill`.
+pub fn Stream.gaps(s: Stream) -> u64 { s.gaps.load(.Relaxed) }
+
+/// Frees the stream once `pump` has returned.
+pub fn Stream.close(move s: Stream) needs { Os, std.Unsafe } {
+    release(s.io)
+    release(s.client)
+    if s.event != 0 { let _ = Api.close(s.event) }
+    Api.mem_free(s.scratch)
+}

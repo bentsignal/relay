@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Builds, signs and packs Relay for Windows: bash pack.sh VERSION FOLDER [CHANNEL]
+#
+# What to publish ends up in FOLDER/release: Relay-Setup.exe, the Velopack package and its feed.
+# CHANNEL is `win` (stable, the default) or `win-dev`.
+#
+# Needs what build.sh needs, vpk (dotnet tool install -g vpk), python with binary-refinery (for the
+# usbip-win2 files), the Relay Camera DLL (scripts/windows/build-camera.ps1), and the script that
+# signs files, named once per checkout:
+#   git config relay.sign C:/path/to/sign-files.ps1
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")"
+version="${1:?which version?}"
+work="${2:?into which folder?}"
+channel="${3:-win}"
+
+sign="$(git config --get relay.sign)" || { echo "Say what signs files: git config relay.sign PATH" >&2; exit 1; }
+sign() { powershell -NoProfile -ExecutionPolicy Bypass -File "$sign" -NoCache -Path "$@"; }
+camera="target/camera/relay-camera.dll"
+[[ -f "$camera" ]] || { echo "Build the camera first: powershell -File scripts/windows/build-camera.ps1" >&2; exit 1; }
+[[ ! -e "$work" ]] || { echo "$work is already there." >&2; exit 1; }
+mkdir -p "$work/app/usbip" "$work/app/camera" "$work/packed"
+app="$work/app"
+
+RELAY_VERSION="$version" bash build.sh
+cp out/relay/Relay.exe out/relay/relay-engine.exe "$app/"
+python scripts/windows/fetch-usbip.py "$app/usbip"
+cp scripts/windows/install-driver.ps1 scripts/windows/install-camera.ps1 "$app/usbip/"
+cp "$camera" native/windows/virtual-camera/LICENSE-Windows-Camera-sample.txt "$app/camera/"
+cp LICENSE THIRD-PARTY-NOTICES.md "$app/"
+# Blood programs need Microsoft's C runtime, which a fresh Windows does not have.
+runtime=("/c/Program Files (x86)/Microsoft Visual Studio/"*/*/VC/Redist/MSVC/*/x64/*CRT/vcruntime140.dll)
+cp -- "${runtime[-1]}" "$app/"
+# What Windows runs elevated, and what Frame Server loads, are signed before they are packed.
+sign "$app/usbip/install-driver.ps1" "$app/usbip/install-camera.ps1" "$app/camera/relay-camera.dll"
+
+# vpk signs our programs, its updater and the installer as it makes them. The engine is the
+# program Velopack starts: it opens the window, and runs from then on in the tray.
+vpk pack -u Relay -v "$version" -p "$app" -e relay-engine.exe --packTitle Relay --packAuthors "Bent Signal" \
+  -i assets/relay.ico -c "$channel" -r win-x64 -o "$work/packed" --delta None --noPortable --skipVeloAppCheck \
+  --shortcuts StartMenuRoot \
+  --signTemplate "powershell -NoProfile -ExecutionPolicy Bypass -File \"$sign\" -NoCache -Path {{file}}"
+
+out="$work/release"
+mkdir -p "$out"
+cp -- "$work"/packed/*Setup.exe "$out/Relay-Setup.exe"
+cp -- "$work"/packed/*-full.nupkg "$work/packed/releases.$channel.json" "$out/"
+for f in "$out/Relay-Setup.exe" "$app/Relay.exe" "$app/relay-engine.exe"; do
+  powershell -NoProfile -Command "if ((Get-AuthenticodeSignature -LiteralPath '$(cygpath -w "$f")').Status -ne 'Valid') { exit 1 }" \
+    || { echo "$f is not signed." >&2; exit 1; }
+done
+ls -l "$out"

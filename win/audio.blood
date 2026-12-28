@@ -47,6 +47,12 @@ pub shareable extern service Opened {
     @c_symbol("vial_opened_count") fn count() -> std.ffi.CFn<fn(u64) -> u32>;
     @c_symbol("vial_opened_done") fn done() -> std.ffi.CFn<fn(u64, u64) -> i32>;
     @c_symbol("vial_volume_changed") fn changed() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    // What hears of sound devices coming, going and changing (`devices.blood`).
+    @c_symbol("relay_heard_query") fn heard_query() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("relay_heard_state") fn heard_state() -> std.ffi.CFn<fn(u64, u64, u32) -> i32>;
+    @c_symbol("relay_heard_device") fn heard_device() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("relay_heard_default") fn heard_default() -> std.ffi.CFn<fn(u64, u32, u32, u64) -> i32>;
+    @c_symbol("relay_heard_property") fn heard_property() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
 }
 
 /// An object whose methods are at its first field: a table of four functions, `last` after the usual

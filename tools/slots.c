@@ -21,6 +21,9 @@
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <endpointvolume.h>
+#include <audiopolicy.h>
+#include <audioclientactivationparams.h>
+#include <tlhelp32.h>
 #include <roapi.h>
 #include <winstring.h>
 #include <windows.graphics.capture.h>
@@ -72,6 +75,15 @@ int main(void){
   SLOT(IAudioClient,Initialize);SLOT(IAudioClient,GetBufferSize);SLOT(IAudioClient,Start);SLOT(IAudioClient,Stop);SLOT(IAudioClient,GetService);SLOT(IAudioClient,GetMixFormat);
   SLOT(IAudioCaptureClient,GetBuffer);SLOT(IAudioCaptureClient,ReleaseBuffer);SLOT(IAudioCaptureClient,GetNextPacketSize);
   SLOT(IAudioEndpointVolume,RegisterControlChangeNotify);SLOT(IAudioEndpointVolume,UnregisterControlChangeNotify);SLOT(IAudioEndpointVolume,GetMasterVolumeLevel);SLOT(IAudioEndpointVolume,QueryHardwareSupport);
+  SLOT(IMMDeviceEnumerator,RegisterEndpointNotificationCallback);SLOT(IMMDeviceEnumerator,UnregisterEndpointNotificationCallback);
+  SLOT(IMMNotificationClient,OnDeviceStateChanged);SLOT(IMMNotificationClient,OnDeviceAdded);SLOT(IMMNotificationClient,OnDeviceRemoved);SLOT(IMMNotificationClient,OnDefaultDeviceChanged);SLOT(IMMNotificationClient,OnPropertyValueChanged);
+  SLOT(IAudioClient,GetCurrentPadding);SLOT(IAudioClient,SetEventHandle);SLOT(IAudioClient,GetStreamLatency);SLOT(IAudioClient,GetDevicePeriod);SLOT(IAudioClient,Reset);
+  SLOT(IAudioClient3,GetSharedModeEnginePeriod);SLOT(IAudioClient3,InitializeSharedAudioStream);SLOT(IAudioClient3,GetCurrentSharedModeEnginePeriod);
+  SLOT(IAudioRenderClient,GetBuffer);SLOT(IAudioRenderClient,ReleaseBuffer);
+  SLOT(IAudioEndpointVolume,SetMasterVolumeLevelScalar);SLOT(IAudioEndpointVolume,GetMasterVolumeLevelScalar);SLOT(IAudioEndpointVolume,SetMute);SLOT(IAudioEndpointVolume,GetMute);
+  SLOT(IAudioSessionManager2,GetSessionEnumerator);SLOT(IAudioSessionEnumerator,GetCount);SLOT(IAudioSessionEnumerator,GetSession);
+  SLOT(IAudioSessionControl,GetState);SLOT(IAudioSessionControl2,GetProcessId);SLOT(IAudioSessionControl2,IsSystemSoundsSession);
+  SLOT(IActivateAudioInterfaceAsyncOperation,GetActivateResult);
   puts("");
   GUIDC("IID_ID3D11VideoDevice",IID_ID3D11VideoDevice);GUIDC("IID_ID3D11VideoContext",IID_ID3D11VideoContext);GUIDC("IID_ID3D10Multithread",IID_ID3D10Multithread);GUIDC("IID_ID3D11Texture2D",IID_ID3D11Texture2D);GUIDC("IID_IDXGIDevice",IID_IDXGIDevice);GUIDC("IID_IDXGIFactory1",IID_IDXGIFactory1);
   GS("IID_ICaptureItem","{79c3f95b-31f7-4ec2-a464-632ef5d30760}");{GUID i={0x3628E81B,0x3CAC,0x4C60,{0xB7,0xF4,0x23,0xCE,0x0E,0x0C,0x33,0x56}};GUIDC("IID_ICaptureItemInterop",i);}
@@ -82,6 +94,7 @@ int main(void){
   {GUID a={0xa9b3d012,0x3df2,0x4ee3,{0xb8,0xd1,0x86,0x95,0xf4,0x57,0xd3,0xc1}};GUIDC("IID_IDxgiInterfaceAccess",a);}
   GUIDC("IID_IMFTransform",IID_IMFTransform);GS("IID_IMFShutdown","{97ec2ea4-0e42-4937-97ac-9d6d328824e1}");GUIDC("IID_IMFMediaEventGenerator",IID_IMFMediaEventGenerator);GUIDC("IID_ICodecAPI",IID_ICodecAPI);GUIDC("IID_IMFMediaEngineClassFactory",IID_IMFMediaEngineClassFactory);GUIDC("IID_IMFMediaEngineNotify",IID_IMFMediaEngineNotify);GUIDC("IID_IMFMediaEngineEx",IID_IMFMediaEngineEx);GUIDC("IID_IMFDXGIBuffer",IID_IMFDXGIBuffer);
   GS("IID_IMMDeviceEnumerator","{A95664D2-9614-4F35-A746-DE8DB63617E6}");GS("CLSID_MMDeviceEnumerator","{BCDE0395-E52F-467C-8E3D-C4579291692E}");GS("IID_IAudioClient","{1CB9AD4C-DBFA-4c32-B178-C2F568A703B2}");GS("IID_IAudioCaptureClient","{C8ADBD64-E71E-48a0-A4DE-185C395CD317}");GS("IID_IAudioEndpointVolume","{5CDF2C82-841E-4546-9722-0CF74078229A}");
+  GS("IID_IAudioClient3","{7ED4EE07-8E67-4CD4-8C1A-2B7A5987AD42}");GS("IID_IAudioRenderClient","{F294ACFC-3146-4483-A7BF-ADDCA7C260E2}");GS("IID_IAudioSessionManager2","{77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F}");GS("IID_IAudioSessionControl2","{bfb7ff88-7239-4fc9-8fa2-07c950be9c6d}");GS("IID_IMMNotificationClient","{7991EEC9-7E89-4D85-8390-6C703CEC60C0}");
   GS("IID_IShellItemImageFactory","{bcc18b79-ba16-442f-80c4-8a59c30c463b}");GS("CLSID_FileOpenDialog","{dc1c5a9c-e88a-4dde-a5a1-60f82a20aef7}");GS("IID_IFileOpenDialog","{d57c7288-d4ad-4768-be02-9d969532d960}");
   GUIDC("CLSID_MediaEngineClassFactory",CLSID_MFMediaEngineClassFactory);GUIDC("CLSID_AACMFTEncoder",CLSID_AACMFTEncoder);
   GUIDC("MFT_CATEGORY_VIDEO_ENCODER",MFT_CATEGORY_VIDEO_ENCODER);
@@ -100,7 +113,9 @@ int main(void){
   S(DXGI_ADAPTER_DESC1);O(DXGI_ADAPTER_DESC1,VendorId);O(DXGI_ADAPTER_DESC1,AdapterLuid);O(DXGI_ADAPTER_DESC1,Flags);S(DXGI_OUTPUT_DESC);O(DXGI_OUTPUT_DESC,Monitor);
   S(MFT_OUTPUT_DATA_BUFFER);S(MFT_OUTPUT_STREAM_INFO);S(MFT_REGISTER_TYPE_INFO);S(NOTIFYICONDATAW);O(NOTIFYICONDATAW,uID);O(NOTIFYICONDATAW,uFlags);O(NOTIFYICONDATAW,uCallbackMessage);O(NOTIFYICONDATAW,hIcon);O(NOTIFYICONDATAW,szTip);O(NOTIFYICONDATAW,szInfo);O(NOTIFYICONDATAW,szInfoTitle);O(NOTIFYICONDATAW,dwInfoFlags);O(NOTIFYICONDATAW,uVersion);
   S(WNDCLASSEXW);O(WNDCLASSEXW,lpfnWndProc);O(WNDCLASSEXW,hInstance);O(WNDCLASSEXW,lpszClassName);O(WNDCLASSEXW,hIcon);S(MSG);S(MONITORINFOEXW);O(MONITORINFOEXW,szDevice);S(VARIANT);O(VARIANT,llVal);S(WAVEFORMATEX);
+  S(PROCESSENTRY32W);O(PROCESSENTRY32W,th32ProcessID);O(PROCESSENTRY32W,th32ParentProcessID);O(PROCESSENTRY32W,szExeFile);S(AUDIOCLIENT_ACTIVATION_PARAMS);S(PROPVARIANT);S(WAVEFORMATEXTENSIBLE);
   printf("pub const METransformNeedInput: u32 = %u\npub const METransformHaveOutput: u32 = %u\npub const METransformDrainComplete: u32 = %u\n",METransformNeedInput,METransformHaveOutput,METransformDrainComplete);
   printf("pub const MF_VERSION: u32 = 0x%xu32\npub const E_NEED_MORE_INPUT: u32 = 0x%xu32\npub const E_STREAM_CHANGE: u32 = 0x%xu32\npub const E_NO_EVENTS: u32 = 0x%xu32\npub const E_NOTACCEPTING: u32 = 0x%xu32\n",MF_VERSION,(unsigned)MF_E_TRANSFORM_NEED_MORE_INPUT,(unsigned)MF_E_TRANSFORM_STREAM_CHANGE,(unsigned)MF_E_NO_EVENTS_AVAILABLE,(unsigned)MF_E_NOTACCEPTING);
   printf("pub const AUDCLNT_E_DEVICE_INVALIDATED: u32 = 0x%xu32\n",(unsigned)AUDCLNT_E_DEVICE_INVALIDATED);
+  printf("pub const AUDCLNT_E_RESOURCES_INVALIDATED: u32 = 0x%xu32\npub const AUDCLNT_E_SERVICE_NOT_RUNNING: u32 = 0x%xu32\npub const AUDCLNT_S_BUFFER_EMPTY: u32 = 0x%xu32\n",(unsigned)AUDCLNT_E_RESOURCES_INVALIDATED,(unsigned)AUDCLNT_E_SERVICE_NOT_RUNNING,(unsigned)AUDCLNT_S_BUFFER_EMPTY);
   return 0;}

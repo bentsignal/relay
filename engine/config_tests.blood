@@ -1,0 +1,39 @@
+namespace engine
+
+test "settings survive a save and load" {
+    provide { std.sys.MemFs } {
+        let c = Config { device_name: "Studio", relay_default: false }
+        let s = c.new_strip("Mic", .Device { key: "k", name: "USB" }, [1])
+        c.mixer.strips.push(s)
+        c.mixer.strips[0].status = .Running
+        c.save("data")?
+        let back = Config.load("data", "Host")
+        assert back.device_name == "Studio"
+        assert !back.relay_default
+        assert back.next_id == 2
+        // The live status isn't kept.
+        assert back.mixer.strips[0].status == .Idle
+    }
+}
+
+test "a settings file that can't be read is kept aside and Relay starts fresh" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("data")?
+        std.sys.write_text("data/config.json", "{\"mixer\": 7")?
+        let c = Config.load("data", "Host")
+        assert c.device_name == "Host"
+        assert c.mixer.strips.is_empty()
+        assert std.sys.Fs.read_text("data/config.json.bak")? == "{\"mixer\": 7"
+    }
+}
+
+test "missing fields take their defaults" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("data")?
+        std.sys.write_text("data/config.json", "{\"device_name\": \"Den\"}")?
+        let c = Config.load("data", "Host")
+        assert c.device_name == "Den"
+        assert c.network_enabled
+        assert c.next_id == 1
+    }
+}

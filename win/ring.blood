@@ -1,0 +1,110 @@
+/// A ring of interleaved stereo f32 between two threads, the way device streams hand sound to the
+/// engine and take it back.
+namespace win
+
+/// Frames of interleaved stereo f32 (left, right, left, ...). One thread writes and one reads; both
+/// borrow it. Free it with `close` once neither does.
+pub struct Ring {
+    data: u64
+    /// Room, in frames.
+    pub frames: u64
+    written: Atomic<u64>
+    taken: Atomic<u64>
+    lost: Atomic<u64>
+    missed: Atomic<u64>
+}
+
+pub fn Ring.new(frames: u64) -> Ring needs { Os } {
+    Ring { data: zalloc(std.num.max(frames, 1) * 8), frames: std.num.max(frames, 1), written: Atomic.new(0u64), taken: Atomic.new(0u64), lost: Atomic.new(0u64), missed: Atomic.new(0u64) }
+}
+
+pub fn Ring.close(move r: Ring) needs { Os } { Api.mem_free(r.data) }
+
+/// Frames waiting to be read.
+pub fn Ring.fill(r: Ring) -> u64 { r.written.load(.Acquire) - r.taken.load(.Acquire) }
+
+/// Frames there is room for.
+pub fn Ring.room(r: Ring) -> u64 { r.frames - r.fill() }
+
+/// Frames the writer had no room for, so dropped.
+pub fn Ring.overruns(r: Ring) -> u64 { r.lost.load(.Relaxed) }
+
+/// Frames the reader wanted but weren't there, so silence.
+pub fn Ring.underruns(r: Ring) -> u64 { r.missed.load(.Relaxed) }
+
+/// Writes interleaved stereo. What doesn't fit is dropped and counted. Returns the frames written.
+pub fn Ring.write(r: Ring, samples: [f32]) -> u64 needs { std.Unsafe } {
+    let want = samples.len() / 2
+    let n = std.num.min(want, r.room())
+    let at = r.written.load(.Relaxed)
+    let p = std.ffi.MutPtr.from_raw<f32>(r.data)
+    for i in 0..n {
+        let slot = (at + i) % r.frames * 2
+        p.write_at(slot, samples[i * 2])
+        p.write_at(slot + 1, samples[i * 2 + 1])
+    }
+    r.written.store(at + n, .Release)
+    if n < want { let _ = r.lost.fetch_add(want - n, .Relaxed) }
+    n
+}
+
+/// Fills `out` with interleaved stereo; what isn't there yet is silence, and counted. Returns the
+/// frames that were there.
+pub fn Ring.read(r: Ring, mut out: [f32]) -> u64 needs { std.Unsafe } {
+    let want = out.len() / 2
+    let n = r.take(want, mut out, 0)
+    for i in n * 2..out.len() { out[i] = 0.0 }
+    if n < want { let _ = r.missed.fetch_add(want - n, .Relaxed) }
+    n
+}
+
+/// Takes what is waiting, up to `out.len() / 2` frames, into `out`; when that is fewer than
+/// `least`, pads with silence up to `least` and counts it. Returns the frames written. A render
+/// stream reads this way.
+pub fn Ring.read_some(r: Ring, mut out: [f32], least: u64) -> u64 needs { std.Unsafe } {
+    let n = r.take(out.len() / 2, mut out, 0)
+    if n >= least { return n }
+    for i in n * 2..least * 2 { out[i] = 0.0 }
+    let _ = r.missed.fetch_add(least - n, .Relaxed)
+    least
+}
+
+/// `write`, ignoring how much fitted.
+pub fn Ring.put(r: Ring, samples: [f32]) needs { std.Unsafe } { let _ = r.write(samples) }
+
+/// Reads into separate left and right channels, as `read` does.
+pub fn Ring.read_planar(r: Ring, mut left: [f32], mut right: [f32]) -> u64 needs { std.Unsafe } {
+    let want = std.num.min(left.len(), right.len())
+    let n = std.num.min(want, r.fill())
+    let at = r.taken.load(.Relaxed)
+    let p = std.ffi.Ptr.from_raw<f32>(r.data)
+    for i in 0..n {
+        let slot = (at + i) % r.frames * 2
+        left[i] = p.read_at(slot)
+        right[i] = p.read_at(slot + 1)
+    }
+    r.taken.store(at + n, .Release)
+    for i in n..want { left[i] = 0.0; right[i] = 0.0 }
+    if n < want { let _ = r.missed.fetch_add(want - n, .Relaxed) }
+    n
+}
+
+/// Takes up to `frames` frames into `out` from sample `from` on, without counting what's missing.
+pub fn Ring.take(r: Ring, frames: u64, mut out: [f32], from: u64) -> u64 needs { std.Unsafe } {
+    let n = std.num.min(std.num.min(frames, r.fill()), (out.len() - from) / 2)
+    let at = r.taken.load(.Relaxed)
+    let p = std.ffi.Ptr.from_raw<f32>(r.data)
+    for i in 0..n {
+        let slot = (at + i) % r.frames * 2
+        out[from + i * 2] = p.read_at(slot)
+        out[from + i * 2 + 1] = p.read_at(slot + 1)
+    }
+    r.taken.store(at + n, .Release)
+    n
+}
+
+/// Throws away what is waiting, as a reader does to catch up.
+pub fn Ring.skip(r: Ring, frames: u64) {
+    let n = std.num.min(frames, r.fill())
+    r.taken.store(r.taken.load(.Relaxed) + n, .Release)
+}

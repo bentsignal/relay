@@ -1,0 +1,300 @@
+/// Sound devices: the endpoints Windows offers, which of them are Relay's own, and the settings the
+/// engine changes on them. Each call joins the multithreaded apartment first, so any thread can make it.
+namespace win
+
+/// The way sound goes through an endpoint.
+@derive(Copy, Eq) pub enum Flow { Render, Capture }
+
+/// An endpoint as the engine lists it.
+@derive(Eq) pub struct Endpoint {
+    /// Windows' endpoint ID. It stays the same across restarts; streams are opened by it.
+    pub key: str
+    /// What Windows' sound settings call it, such as `Speakers (Relay)`.
+    pub name: str
+    pub flow: Flow
+    /// Windows' default device (the console role).
+    pub is_default: bool = false
+    /// One of Relay's own devices.
+    pub is_relay: bool = false
+    /// Windows' mix format, which shared streams run at.
+    pub rate: u32 = 48000
+    pub channels: u16 = 2
+}
+
+/// Whether `name` is one of Relay's devices: it has "Relay" as a word, as in "Speakers (Relay)" or
+/// "Relay Mic".
+pub fn is_relay_name(name: str) -> bool {
+    let start: u64 = 0
+    for i in 0..name.len() + 1 {
+        // Bytes of non-ASCII letters count as part of a word.
+        if i < name.len() && (std.text.is_ascii_alnum(name.byte(i)) || name.byte(i) >= 0x80) { continue }
+        if i - start == 5 && name[start..i] == "Relay" { return true }
+        start = i + 1
+    }
+    false
+}
+
+/// Joins the multithreaded apartment, as the calls here need. Harmless when already in it.
+pub fn com() needs { Os } { let _ = Api.co_initialize(0, 0) }
+
+/// Windows' list of sound devices. Release it.
+priv fn enumerator() -> u64 needs { Os } fails { Error } {
+    com()
+    create(CLSID_MMDeviceEnumerator, IID_IMMDeviceEnumerator, "list sound devices")?
+}
+
+/// EDataFlow.
+priv fn flow_code(f: Flow) -> u64 { if f == .Render { 0 } else { 1 } }
+
+/// The active endpoints that go `flow`'s way.
+pub fn endpoints(flow: Flow) -> Vec<Endpoint> needs { Os, std.Unsafe } {
+    let found: Vec<Endpoint> = []
+    let all = try { enumerator()? } catch { Error { .. } => return found }
+    defer release(all)
+    let default = default_of(all, flow)
+    let list: u64 = 0
+    // DEVICE_STATE_ACTIVE
+    if Call.out3(method(all, IMMDeviceEnumerator_EnumAudioEndpoints), all, flow_code(flow), 1, mut list) < 0 { return found }
+    defer release(list)
+    let count: u64 = 0
+    let _ = Call.out1(method(list, IMMDeviceCollection_GetCount), list, mut count)
+    for i in 0..count & 0xffff_ffff {
+        let device: u64 = 0
+        if Call.out2(method(list, IMMDeviceCollection_Item), list, i, mut device) < 0 { continue }
+        let key = id_of(device)
+        let name = name_of(device)
+        let (rate, channels) = mix_format(device)
+        release(device)
+        if key.len() == 0 { continue }
+        let is_default = key == default
+        let is_relay = is_relay_name(name)
+        if name.len() == 0 { name = key.clone() }
+        found.push(Endpoint { key, name, flow, is_default, is_relay, rate, channels })
+    }
+    found
+}
+
+/// The key of Windows' default endpoint for `flow`, or empty when there is none.
+pub fn default_endpoint(flow: Flow) -> str needs { Os, std.Unsafe } {
+    let all = try { enumerator()? } catch { Error { .. } => return "" }
+    let id = default_of(all, flow)
+    release(all)
+    id
+}
+
+priv fn default_of(all: u64, flow: Flow) -> str needs { Os, std.Unsafe } {
+    let device: u64 = 0
+    // eConsole
+    if Call.out3(method(all, IMMDeviceEnumerator_GetDefaultAudioEndpoint), all, flow_code(flow), 0, mut device) < 0 { return "" }
+    let id = id_of(device)
+    release(device)
+    id
+}
+
+/// Whether the endpoint `key` is there and working.
+pub fn endpoint_active(key: str) -> bool needs { Os, std.Unsafe } {
+    let all = try { enumerator()? } catch { Error { .. } => return false }
+    defer release(all)
+    let device = try { find_device(all, key)? } catch { Error { .. } => return false }
+    release(device)
+    true
+}
+
+/// The active endpoint `key`. Release it.
+priv fn find_device(all: u64, key: str) -> u64 needs { Os, std.Unsafe } fails { Error } {
+    let device: u64 = 0
+    let text = Api.text_new(wide(key).view_of())
+    let hr = Call.out2(method(all, IMMDeviceEnumerator_GetDevice), all, text, mut device)
+    Api.text_free(text)
+    ok(hr, "find the sound device")?
+    let state: u64 = 0
+    let _ = Call.out1(method(device, IMMDevice_GetState), device, mut state)
+    // DEVICE_STATE_ACTIVE
+    if state & 0xffff_ffff != 1 { release(device); fail Error { what: "find the sound device", hr: AUDCLNT_E_DEVICE_INVALIDATED } }
+    device
+}
+
+priv fn id_of(device: u64) -> str needs { Os, std.Unsafe } {
+    let text: u64 = 0
+    if Call.out1(method(device, IMMDevice_GetId), device, mut text) < 0 { return "" }
+    let id = narrow_at(text)
+    Api.co_free(text)
+    id
+}
+
+/// PKEY_Device_FriendlyName, or empty.
+priv fn name_of(device: u64) -> str needs { Os, std.Unsafe } {
+    let store: u64 = 0
+    if Call.out2(method(device, IMMDevice_OpenPropertyStore), device, 0, mut store) < 0 { return "" }
+    let m = zalloc(64)
+    wr64(m, 0, 0x4efd_df1c_a45c_254eu64)
+    wr64(m, 8, 0xe050_a846_d167_2080u64)
+    wr32(m, 16, 14)
+    let name = ""
+    // VT_LPWSTR
+    if Call.i2(method(store, IPropertyStore_GetValue), store, m, m + 24) >= 0 && rd32(m, 24) & 0xffff == 31 {
+        name = narrow_at(rd64(m, 32))
+        Api.co_free(rd64(m, 32))
+    }
+    Api.mem_free(m)
+    release(store)
+    name
+}
+
+/// The rate and channels of the device's mix format.
+priv fn mix_format(device: u64) -> (u32, u16) needs { Os, std.Unsafe } {
+    let client: u64 = 0
+    if Call.guid_ctx_out(method(device, IMMDevice_Activate), device, [IID_IAudioClient], 0x17, 0, mut client) < 0 { return (48000, 2) }
+    defer release(client)
+    let format: u64 = 0
+    if Call.out1(method(client, IAudioClient_GetMixFormat), client, mut format) < 0 { return (48000, 2) }
+    let found = (rd32(format, 4), (rd32(format, 0) >> 16).to_u16())
+    Api.co_free(format)
+    found
+}
+
+// ------------------------------------------------------------------ settings
+
+/// Full volume, unmuted. Relay's faders set the level, so its devices pass sound through as it is.
+pub fn set_full_volume(key: str) needs { Os, std.Unsafe } fails { Error } {
+    let v = endpoint_volume(key)?
+    defer release(v)
+    ok(Call.level(method(v, IAudioEndpointVolume_SetMasterVolumeLevelScalar), v, 1.0, 0), "set the volume")?
+    ok(Call.i2(method(v, IAudioEndpointVolume_SetMute), v, 0, 0), "unmute")?
+}
+
+/// The volume, from 0 to 1, and whether it is muted.
+pub fn endpoint_level(key: str) -> (f32, bool) needs { Os, std.Unsafe } fails { Error } {
+    let v = endpoint_volume(key)?
+    defer release(v)
+    let m = zalloc(16)
+    defer Api.mem_free(m)
+    ok(Call.i1(method(v, IAudioEndpointVolume_GetMasterVolumeLevelScalar), v, m), "read the volume")?
+    ok(Call.i1(method(v, IAudioEndpointVolume_GetMute), v, m + 8), "read the mute")?
+    (std.ffi.Ptr.from_raw<f32>(m).read(), rd32(m, 8) != 0)
+}
+
+priv fn endpoint_volume(key: str) -> u64 needs { Os, std.Unsafe } fails { Error } {
+    let all = enumerator()?
+    defer release(all)
+    let device = find_device(all, key)?
+    let v: u64 = 0
+    let hr = Call.guid_ctx_out(method(device, IMMDevice_Activate), device, [IID_IAudioEndpointVolume], 0x17, 0, mut v)
+    release(device)
+    ok(hr, "open the volume control")?
+    v
+}
+
+// IPolicyConfig: not documented, but what Windows' Sound control panel (and EarTrumpet and
+// SoundSwitch) use to set defaults and properties.
+priv const CLSID_PolicyConfig: Guid = Guid { lo: 0x4f9e_171d_870a_f99cu64, hi: 0xc92b_0cf4_3de6_0dafu64 }
+priv const IID_IPolicyConfig: Guid = Guid { lo: 0x41cf_850a_f867_9f50u64, hi: 0xc890_0229_0f43_729cu64 }
+priv const IID_IUnknown: Guid = Guid { lo: 0, hi: 0x4600_0000_0000_00c0u64 }
+priv const IPolicyConfig_SetPropertyValue: u64 = 12
+priv const IPolicyConfig_SetDefaultEndpoint: u64 = 13
+
+priv fn policy_config() -> u64 needs { Os, std.Unsafe } fails { Error } {
+    com()
+    let unknown = create(CLSID_PolicyConfig, IID_IUnknown, "open Windows' sound policy")?
+    let policy = query(unknown, IID_IPolicyConfig)
+    release(unknown)
+    some(policy, "open Windows' sound policy")?
+}
+
+/// Turns off Windows' sound effects ("Audio enhancements") on an endpoint, as the Settings switch
+/// does; no administrator needed. They include echo cancellation, which would erase sound Relay
+/// routes into its microphone while the same sound is playing.
+pub fn disable_effects(key: str) needs { Os, std.Unsafe } fails { Error } {
+    let policy = policy_config()?
+    defer release(policy)
+    let m = zalloc(48)
+    defer Api.mem_free(m)
+    // PKEY_AudioEndpoint_Disable_SysFx, then a PROPVARIANT of VT_UI4 1.
+    wr64(m, 0, 0x4edd_d492_1da5_d803u64)
+    wr64(m, 8, 0x0e7f_eeff_c0e0_238cu64)
+    wr32(m, 16, 5)
+    wr16(m, 24, 19)
+    wr32(m, 32, 1)
+    let id = Api.text_new(wide(key).view_of())
+    let hr = Call.i4(method(policy, IPolicyConfig_SetPropertyValue), policy, id, 0, m, m + 24)
+    Api.text_free(id)
+    ok(hr, "turn off sound effects")?
+}
+
+/// Makes `key` Windows' default for every role: console, multimedia and communications.
+pub fn set_default(key: str) needs { Os, std.Unsafe } fails { Error } {
+    let policy = policy_config()?
+    defer release(policy)
+    let id = Api.text_new(wide(key).view_of())
+    defer Api.text_free(id)
+    for role in 0..3u64 { ok(Call.i2(method(policy, IPolicyConfig_SetDefaultEndpoint), policy, id, role), "make it the default device")? }
+}
+
+// ------------------------------------------------------------------ changes
+
+/// Hears of endpoints coming, going and changing, so the engine knows when to list them again.
+/// Windows tells it on threads of its own; `changes` is safe to read from any thread.
+pub struct Watcher { enumerator: u64, client: u64 }
+
+/// Where the object Windows calls keeps its count, its own address, and a zero.
+priv const HEARD_COUNT: u64 = 72
+priv const HEARD_SELF: u64 = 80
+priv const HEARD_NONE: u64 = 88
+
+pub fn Watcher.open() -> Watcher needs { Os, Opened, std.Unsafe } fails { Error } {
+    let all = enumerator()?
+    // An IMMNotificationClient: its table of eight functions follows its first field.
+    let o = zalloc(96)
+    wr64(o, 0, o + 8)
+    wr64(o, 8, Opened.heard_query().raw())
+    wr64(o, 16, Opened.count().raw())
+    wr64(o, 24, Opened.count().raw())
+    wr64(o, 32, Opened.heard_state().raw())
+    wr64(o, 40, Opened.heard_device().raw())
+    wr64(o, 48, Opened.heard_device().raw())
+    wr64(o, 56, Opened.heard_default().raw())
+    wr64(o, 64, Opened.heard_property().raw())
+    wr64(o, HEARD_SELF, o)
+    let hr = Call.i1(method(all, IMMDeviceEnumerator_RegisterEndpointNotificationCallback), all, o)
+    if hr < 0 { release(all); Api.mem_free(o) }
+    ok(hr, "hear of sound device changes")?
+    Watcher { enumerator: all, client: o }
+}
+
+/// A number that changes whenever an endpoint is added, removed, enabled, disabled, renamed or made
+/// the default.
+pub fn Watcher.changes(w: Watcher) -> u32 needs { std.Unsafe } { rd32(w.client, HEARD_COUNT) }
+
+pub fn Watcher.close(move w: Watcher) needs { Os, std.Unsafe } {
+    // Returns once Windows calls the object no more.
+    let _ = Call.i1(method(w.enumerator, IMMDeviceEnumerator_UnregisterEndpointNotificationCallback), w.enumerator, w.client)
+    release(w.enumerator)
+    Api.mem_free(w.client)
+}
+
+/// IUnknown and IMMNotificationClient.
+@c_fn("relay_heard_query") pub fn heard_query(me: u64, iid: u64, out: u64) -> i32 needs { Api } {
+    let a: [u8; 4] = [0, 0, 0, 0]
+    let _ = Api.copy_out(mut a, iid, 4)
+    let first = a[0].to_u32() | a[1].to_u32() << 8 | a[2].to_u32() << 16 | a[3].to_u32() << 24
+    let b: [u8; 4] = [0, 0, 0, 0]
+    let _ = Api.copy_out(mut b, iid + 8, 4)
+    let yes = first == 0 && b[0] == 0xc0 || first == 0x7991_eec9
+    Api.copy_mem(out, me + if yes { HEARD_SELF } else { HEARD_NONE }, 8)
+    if yes { 0 } else { -2147467262 }
+}
+@c_fn("relay_heard_state") pub fn heard_state(me: u64, _id: u64, _state: u32) -> i32 needs { Api } { heard(me); 0 }
+@c_fn("relay_heard_device") pub fn heard_device(me: u64, _id: u64) -> i32 needs { Api } { heard(me); 0 }
+@c_fn("relay_heard_default") pub fn heard_default(me: u64, _flow: u32, _role: u32, _id: u64) -> i32 needs { Api } { heard(me); 0 }
+@c_fn("relay_heard_property") pub fn heard_property(me: u64, _id: u64, _key: u64) -> i32 needs { Api } { heard(me); 0 }
+
+/// Counts one change. Two at once may count once, which still changes the number.
+priv fn heard(me: u64) needs { Api } {
+    let n: [u8; 4] = [0, 0, 0, 0]
+    let _ = Api.copy_out(mut n, me + HEARD_COUNT, 4)
+    for i in 0..4u64 {
+        if n[i] != 255 { n[i] += 1; break }
+        n[i] = 0
+    }
+    let _ = Api.copy_in(me + HEARD_COUNT, n, 4)
+}

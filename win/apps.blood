@@ -1,0 +1,117 @@
+/// Programs that play sound: what the engine offers as an app source, captured with `Stream.open_app`.
+namespace win
+
+/// A program with a sound session on some output.
+@derive(Eq) pub struct App {
+    pub pid: u32
+    /// Its file name, such as `Spotify.exe`.
+    pub process: str
+    /// Its name for people, such as `Spotify`.
+    pub name: str
+    /// Whether it is playing right now rather than only holding a session open.
+    pub playing: bool = false
+}
+
+/// A running process.
+priv struct Proc_ { pid: u32, parent: u32, exe: str }
+
+priv fn processes() -> Vec<Proc_> needs { Os, std.Unsafe } {
+    let found: Vec<Proc_> = []
+    // TH32CS_SNAPPROCESS
+    let snap = Api.process_snapshot(2, 0)
+    // INVALID_HANDLE_VALUE
+    if snap == 0 || snap == std.u64.MAX { return found }
+    let e = zalloc(SIZEOF_PROCESSENTRY32W)
+    wr32(e, 0, SIZEOF_PROCESSENTRY32W.to_u32())
+    let more = Api.first_process(snap, e) != 0
+    while more {
+        found.push(Proc_ { pid: rd32(e, PROCESSENTRY32W_th32ProcessID), parent: rd32(e, PROCESSENTRY32W_th32ParentProcessID), exe: narrow_at(e + PROCESSENTRY32W_szExeFile) })
+        more = Api.next_process(snap, e) != 0
+    }
+    Api.mem_free(e)
+    let _ = Api.close(snap)
+    found
+}
+
+/// The top process of the program `exe`: the main `chrome.exe`, not one of its helpers. 0 when it
+/// isn't running.
+pub fn app_process(exe: str) -> u32 needs { Os, std.Unsafe } { root_of(exe, processes()) }
+
+priv fn root_of(exe: str, all: [Proc_]) -> u32 {
+    for p in all {
+        if !std.text.eq_ignore_ascii_case(p.exe, exe) { continue }
+        let parent_same = all.any({ q => q.pid == p.parent && std.text.eq_ignore_ascii_case(q.exe, exe) })
+        if !parent_same { return p.pid }
+    }
+    0
+}
+
+/// `chrome.exe` as `Chrome`.
+pub fn pretty_app_name(exe: str) -> str {
+    let n = if exe.len() > 4 && std.text.eq_ignore_ascii_case(exe[exe.len() - 4..].clone(), ".exe") { exe.len() - 4 } else { exe.len() }
+    if n == 0 || exe.byte(0) >= 0x80 { return exe[0..n].clone() }
+    let out = std.text.ascii_upper_str(exe[0..1].clone())
+    out.push(exe[1..n].clone())
+    out
+}
+
+/// Programs with a sound session that hasn't ended on any output, once each and by file name,
+/// leaving out this one.
+pub fn apps() -> Vec<App> needs { Os, std.Unsafe } {
+    let found: Vec<App> = []
+    let all = try { enumerator()? } catch { Error { .. } => return found }
+    defer release(all)
+    let procs = processes()
+    let me = Api.process_id()
+    let list: u64 = 0
+    // eRender, DEVICE_STATE_ACTIVE
+    if Call.out3(method(all, IMMDeviceEnumerator_EnumAudioEndpoints), all, 0, 1, mut list) < 0 { return found }
+    defer release(list)
+    let count: u64 = 0
+    let _ = Call.out1(method(list, IMMDeviceCollection_GetCount), list, mut count)
+    for i in 0..count & 0xffff_ffff {
+        let device: u64 = 0
+        if Call.out2(method(list, IMMDeviceCollection_Item), list, i, mut device) < 0 { continue }
+        for (pid, playing) in sessions(device) {
+            if pid == 0 || pid == me { continue }
+            let Some(at) = procs.find_index({ p => p.pid == pid }) else { continue }
+            let exe = procs[at].exe.clone()
+            if found.find_index({ a => std.text.eq_ignore_ascii_case(a.process, exe) }) is .Some(j) {
+                if playing { found[j].playing = true }
+                continue
+            }
+            found.push(App { pid, name: pretty_app_name(exe), process: exe, playing })
+        }
+        release(device)
+    }
+    found.sort_by { a, b => std.text.lower(a.process).cmp(std.text.lower(b.process)) }
+    found
+}
+
+/// The processes with a session on `device` that hasn't expired, and whether each is active.
+priv fn sessions(device: u64) -> Vec<(u32, bool)> needs { Os, std.Unsafe } {
+    let found: Vec<(u32, bool)> = []
+    let manager: u64 = 0
+    if Call.guid_ctx_out(method(device, IMMDevice_Activate), device, [IID_IAudioSessionManager2], 0x17, 0, mut manager) < 0 { return found }
+    defer release(manager)
+    let list: u64 = 0
+    if Call.out1(method(manager, IAudioSessionManager2_GetSessionEnumerator), manager, mut list) < 0 { return found }
+    defer release(list)
+    let count: u64 = 0
+    let _ = Call.out1(method(list, IAudioSessionEnumerator_GetCount), list, mut count)
+    for i in 0..count & 0x7fff_ffff {
+        let control: u64 = 0
+        if Call.out2(method(list, IAudioSessionEnumerator_GetSession), list, i, mut control) < 0 { continue }
+        let state: u64 = 0
+        let _ = Call.out1(method(control, IAudioSessionControl_GetState), control, mut state)
+        let more = query(control, IID_IAudioSessionControl2)
+        release(control)
+        if more == 0 { continue }
+        let pid: u64 = 0
+        let _ = Call.out1(method(more, IAudioSessionControl2_GetProcessId), more, mut pid)
+        release(more)
+        // AudioSessionStateExpired, AudioSessionStateActive
+        if state & 0xffff_ffff != 2 { found.push(((pid & 0xffff_ffff).to_u32(), state & 0xffff_ffff == 1)) }
+    }
+    found
+}

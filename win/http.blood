@@ -6,7 +6,7 @@ pub struct Download { session: u64, connect: u64, request: u64 }
 
 /// Starts fetching `https://host/path`, following redirects.
 pub fn Download.open(host: str, path: str) -> Download needs { Os } fails { Error } {
-    let session = some(Api.http_open(wide("Vial").view_of(), 4, 0, 0, 0), "use the network")?
+    let session = some(Api.http_open(wide("Relay").view_of(), 4, 0, 0, 0), "use the network")?
     // WINHTTP_FLAG_SECURE
     let connect = Api.http_connect(session, wide(host).view_of(), 443, 0)
     let request = if connect == 0 { 0 } else { Api.http_request(connect, wide("GET").view_of(), wide(path).view_of(), 0, 0, 0, 0x80_0000) }

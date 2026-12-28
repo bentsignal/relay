@@ -111,6 +111,10 @@ pub shareable extern service Api {
     fn reg_close(key: u64) -> i32 = "RegCloseKey";
     fn play_sound(data: u64, module: u64, flags: u32) -> i32 = "PlaySoundW";
     fn activate_audio(@ptr device: [u16], @ptr iid: [Guid], params: u64, handler: u64, mut operation: u64) -> i32 = "ActivateAudioInterfaceAsync";
+    fn end_sound_thread(task: u64) -> i32 = "AvRevertMmThreadCharacteristics";
+    fn process_snapshot(flags: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot";
+    fn first_process(snapshot: u64, entry: u64) -> i32 = "Process32FirstW";
+    fn next_process(snapshot: u64, entry: u64) -> i32 = "Process32NextW";
     fn known_folder(@ptr id: [Guid], flags: u32, token: u64, mut out: u64) -> i32 = "SHGetKnownFolderPath";
     fn file_operation(op: u64) -> i32 = "SHFileOperationW";
 
@@ -192,6 +196,7 @@ pub shareable extern service Call {
     @indirect fn guid_2(fp: u64, me: u64, @ptr key: [Guid], a: u64, b: u64) -> i32;
     @indirect fn guid_guid(fp: u64, me: u64, @ptr key: [Guid], @ptr value: [Guid]) -> i32;
     @indirect fn seek(fp: u64, me: u64, seconds: f64) -> i32;
+    @indirect fn level(fp: u64, me: u64, level: f32, context: u64) -> i32;
     @indirect fn number(fp: u64, me: u64) -> f64;
 }
 
