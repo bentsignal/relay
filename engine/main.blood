@@ -36,6 +36,8 @@ pub fn main() -> u8 {
             if first != "--background" { let _ = ask(ASK_OPEN) }
             return 0
         }
+        // Velopack doesn't always run the install hook, so an installed engine sees to it itself.
+        if install_root().len() > 0 { set_autostart(true) }
         run(first != "--background")
     } }
 }
