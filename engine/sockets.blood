@@ -1,0 +1,32 @@
+/// What `net` can't do itself, having no FFI: socket options, and Windows' finer timer, which lets the
+/// network thread wake every millisecond to pace video instead of every 15.
+namespace engine
+
+// SOL_SOCKET and SO_BROADCAST on Windows.
+priv const SOL_SOCKET: i32 = 0xffff
+priv const SO_BROADCAST: i32 = 0x20
+priv const BUFFER_BYTES: i32 = 4 * 1024 * 1024
+
+pub layer WinSockets: net.SocketOptions needs { std.os.Libc } {
+    fn prepare(fd: std.os.Fd, use: net.SocketUse) -> bool {
+        try {
+            match use {
+                .Main => {
+                    std.os.set_option(fd, SOL_SOCKET, std.os.SO_RCVBUF, BUFFER_BYTES)?
+                    std.os.set_option(fd, SOL_SOCKET, std.os.SO_SNDBUF, BUFFER_BYTES)?
+                }
+                .Beacon => {
+                    std.os.set_option(fd, SOL_SOCKET, std.os.SO_REUSEADDR, 1)?
+                    std.os.set_option(fd, SOL_SOCKET, SO_BROADCAST, 1)?
+                }
+                .Mdns => std.os.set_option(fd, SOL_SOCKET, std.os.SO_REUSEADDR, 1)?
+            }
+            true
+        } catch { std.os.Errno { .. } => false }
+    }
+}
+
+@target(os: "windows")
+pub shareable extern service Timing {
+    fn begin_period(ms: u32) -> u32 = "timeBeginPeriod";
+}

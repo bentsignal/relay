@@ -9,6 +9,7 @@ Package {
         Dep { name: "win", allow_ffi: true }
         Dep { name: "dsp" }
         Dep { name: "mixer" }
+        Dep { name: "net" }
     ]
     ffi: Ffi { symbols: ["*", "@indirect"] }
 }
