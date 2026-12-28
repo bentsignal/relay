@@ -1,0 +1,58 @@
+namespace net
+
+priv fn discovery_of(id: str, name: str, port: u16) -> Discovery {
+    let d = Discovery.new(id, name, .Windows, "1.2", port)
+    d.locals = [std.sys.Ipv4Addr.LOCALHOST, std.sys.Ipv4Addr.from_octets([192, 168, 1, 20])]
+    d
+}
+
+test "a beacon names the device and where it listens" {
+    let a = discovery_of("aaaaaaaaaaaaaaaa", "Studio", 47800)
+    let b = discovery_of("bbbbbbbbbbbbbbbb", "Laptop", 47900)
+    a.tick(0)
+    assert a.beacon_out.len() == 3
+    assert a.beacon_out[2].to == std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 168, 1, 255]), BEACON_PORT)
+    let from = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 168, 1, 20]), BEACON_PORT)
+    b.on_beacon(from, a.beacon_out[0].data)
+    assert b.found.len() == 1
+    assert b.found[0].id == "aaaaaaaaaaaaaaaa" && b.found[0].name == "Studio" && b.found[0].platform == .Windows
+    assert b.found[0].addr.port() == 47800
+    // Its own beacon, and the next one before its time, don't count.
+    a.on_beacon(from, a.beacon_out[0].data)
+    assert a.found.len() == 0
+    a.tick(BEACON_EVERY - 1)
+    assert a.beacon_out.len() == 3
+}
+
+test "an mDNS query is answered, and the answer is understood" {
+    let a = discovery_of("aaaaaaaaaaaaaaaa", "Studio", 47800)
+    let b = discovery_of("bbbbbbbbbbbbbbbb", "Laptop", 47900)
+    b.tick(0)
+    assert b.mdns_out.len() == 1
+    let query = b.mdns_out[0].data.clone()
+    let from_b = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 168, 1, 30]), MDNS_PORT)
+    a.on_mdns(from_b, query)
+    assert a.mdns_out.len() == 1
+    assert a.mdns_out[0].to == std.sys.SocketAddr.v4(mdns_group(), MDNS_PORT)
+    let from_a = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 168, 1, 20]), MDNS_PORT)
+    b.on_mdns(from_a, a.mdns_out[0].data)
+    assert b.found.len() == 1
+    assert b.found[0].id == "aaaaaaaaaaaaaaaa" && b.found[0].name == "Studio" && b.found[0].version == "1.2"
+    assert b.found[0].addr == std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 168, 1, 20]), 47800)
+}
+
+test "a one-shot mDNS query gets a direct answer" {
+    let a = discovery_of("aaaaaaaaaaaaaaaa", "Studio", 47800)
+    let from = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 168, 1, 30]), 50000)
+    a.on_mdns(from, mdns_query())
+    assert a.mdns_out.len() == 1 && a.mdns_out[0].to == from
+}
+
+test "compressed names are followed, and loops are not" {
+    // "a.b" at 12, then a pointer back to it.
+    let m: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 'a', 1, 'b', 0, 0xc0, 12]
+    let .Some((name, next)) = read_name(m, 17) else { assert false; return }
+    assert name == "a.b" && next == 19
+    let looped: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 12]
+    assert read_name(looped, 12) is .None
+}

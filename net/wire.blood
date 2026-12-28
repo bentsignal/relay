@@ -1,0 +1,196 @@
+/// What Relay devices send each other over UDP. Numbers are little-endian.
+///
+/// Every datagram starts with a type byte:
+/// - `1` handshake 1: sender index (u32), Noise `-> e` with zero padding as its payload.
+/// - `2` handshake 2: sender index, receiver index, Noise `<- e, ee, s, es` with the responder's `Hello`.
+/// - `3` handshake 3: receiver index, Noise `-> s, se` with the initiator's `Hello`.
+/// - `4` data: receiver index, counter (u64), then one sealed message; the 13 header bytes are the
+///   associated data, the counter is the nonce, and it is checked against a replay window.
+///
+/// A sealed message starts with its kind (`MSG_*`).
+namespace net
+
+/// Bumped when devices can no longer talk to each other. The Rust version was 1.
+pub const NET_PROTOCOL: u32 = 2
+/// Bound into every handshake.
+pub const PROLOGUE: str = "relay noise 1"
+
+pub const PKT_HS1: u8 = 1
+pub const PKT_HS2: u8 = 2
+pub const PKT_HS3: u8 = 3
+pub const PKT_DATA: u8 = 4
+pub const DATA_HEADER: u64 = 13
+/// Handshake 1 is padded so that answering it never sends more than it received.
+pub const HS1_PAD: u64 = 220
+
+/// Reliable control message: ack (u32), seq (u32), JSON `Ctrl`.
+pub const MSG_CTRL: u8 = 1
+/// Acknowledgement: next expected seq (u32), then a bit per later seq received (u64).
+pub const MSG_ACK: u8 = 2
+pub const MSG_PING: u8 = 3
+pub const MSG_PONG: u8 = 4
+/// Audio: stream (u32), seq (u32), timestamp in 48 kHz samples (u64), the encoded frame.
+pub const MSG_AUDIO: u8 = 5
+/// A piece of a video frame (`VIDEO_HEADER`).
+pub const MSG_VIDEO: u8 = 6
+/// The session ends: reason (u8, `CLOSE_*`).
+pub const MSG_CLOSE: u8 = 7
+
+pub const CLOSE_BYE: u8 = 0
+pub const CLOSE_FORGOTTEN: u8 = 1
+pub const CLOSE_DECLINED: u8 = 2
+pub const CLOSE_DUPLICATE: u8 = 3
+pub const CLOSE_REFUSED: u8 = 4
+
+/// The largest sealed message, so a datagram stays under a 1280-byte path.
+pub const MAX_PLAIN: u64 = 1200
+pub const AUDIO_HEADER: u64 = 17
+/// Kind, stream, seq, piece, pieces, flags, pts, width, height, frame length.
+pub const VIDEO_HEADER: u64 = 30
+pub const VIDEO_CHUNK: u64 = MAX_PLAIN - VIDEO_HEADER
+/// Frames above this are refused, as in the Rust version.
+pub const MAX_VIDEO_FRAME: u64 = 32 * 1024 * 1024
+
+/// What each side says about itself, inside the handshake.
+@derive(Eq, std.Json)
+pub struct Hello {
+    pub name: str
+    pub platform: proto.Platform = .Other
+    pub version: str = ""
+    pub protocol: u32 = 0
+}
+
+/// Control messages, carried reliably and in order.
+@derive(Eq, std.Json)
+pub enum Ctrl {
+    /// The receiving user allowed (or had already allowed) this device.
+    Accepted
+    Rejected { reason: str }
+    StreamStart { stream: u32, kind: proto.StreamKind, name: str, codec: str, rate: u32, channels: u16 }
+    StreamStop { stream: u32 }
+    /// Receiver feedback about a stream it is getting.
+    Report { stream: u32, loss_pct: f32, jitter_ms: f32 }
+    /// Video: ask the sender for a keyframe after loss.
+    Keyframe { stream: u32 }
+    Name { name: str }
+    /// Anything an application wants to say; `kind` names it.
+    App { kind: str, body: str }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum VideoCodec { H264, Hevc }
+
+/// One encoded video frame.
+@derive(Eq)
+pub struct VideoFrame {
+    pub stream: u32 = 0
+    pub seq: u32 = 0
+    pub pts_us: u64 = 0
+    pub key: bool = false
+    pub codec: VideoCodec = .H264
+    pub width: u16 = 0
+    pub height: u16 = 0
+    pub data: Vec<u8> = []
+}
+
+/// One encoded audio frame from a peer.
+@derive(Eq)
+pub struct AudioFrame {
+    pub peer: str
+    pub stream: u32
+    pub seq: u32
+    /// In 48 kHz samples.
+    pub ts: u64
+    pub payload: Vec<u8>
+}
+
+pub fn le16(b: [u8], at: u64) -> u16 { b[at].to_u16() | (b[at + 1].to_u16() << 8) }
+
+pub fn le32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+pub fn le64(b: [u8], at: u64) -> u64 { le32(b, at).to_u64() | (le32(b, at + 4).to_u64() << 32) }
+
+/// The header of a data datagram, also its associated data.
+pub fn data_header(receiver: u32, counter: u64, mut out: std.bytes.Bytes) {
+    out.push_byte(PKT_DATA)
+    out.push_u32_le(receiver)
+    out.push_u64_le(counter)
+}
+
+pub fn audio_message(stream: u32, seq: u32, ts: u64, payload: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte(MSG_AUDIO)
+    out.push_u32_le(stream)
+    out.push_u32_le(seq)
+    out.push_u64_le(ts)
+    out.push_bytes(payload)
+}
+
+/// Parses an audio message into a frame from `peer`.
+pub fn parse_audio(peer: str, m: [u8]) -> Option<AudioFrame> {
+    if m.len() < AUDIO_HEADER || m[0] != MSG_AUDIO { return .None }
+    .Some(AudioFrame { peer: peer.clone(), stream: le32(m, 1), seq: le32(m, 5), ts: le64(m, 9), payload: m[AUDIO_HEADER..].to_vec() })
+}
+
+/// How many pieces a frame of `len` bytes travels in.
+pub fn video_pieces(len: u64) -> u64 { if len == 0 { 1 } else { (len + VIDEO_CHUNK - 1) / VIDEO_CHUNK } }
+
+/// Piece `index` of `f`.
+pub fn video_message(f: VideoFrame, index: u64, mut out: std.bytes.Bytes) {
+    let count = video_pieces(f.data.len())
+    let from = index * VIDEO_CHUNK
+    let to = std.num.min(from + VIDEO_CHUNK, f.data.len())
+    out.push_byte(MSG_VIDEO)
+    out.push_u32_le(f.stream)
+    out.push_u32_le(f.seq)
+    out.push_u16_le(index.to_u16())
+    out.push_u16_le(count.to_u16())
+    let flags: u8 = if f.key { 1 } else { 0 }
+    out.push_byte(flags | if f.codec == .Hevc { 2 } else { 0 })
+    out.push_u64_le(f.pts_us)
+    out.push_u16_le(f.width)
+    out.push_u16_le(f.height)
+    out.push_u32_le(f.data.len().to_u32())
+    if to > from { out.push_bytes(f.data[from..to]) }
+}
+
+/// A piece of a video frame as it arrived.
+pub struct VideoPiece {
+    /// The frame, without its data.
+    pub frame: VideoFrame
+    pub index: u64
+    pub count: u64
+    pub total: u64
+    /// Where the piece's bytes start in the message.
+    pub at: u64
+}
+
+pub fn parse_video_piece(m: [u8]) -> Option<VideoPiece> {
+    if m.len() < VIDEO_HEADER || m[0] != MSG_VIDEO { return .None }
+    let index = le16(m, 9).to_u64()
+    let count = le16(m, 11).to_u64()
+    let flags = m[13]
+    let total = le32(m, 26).to_u64()
+    if count == 0 || index >= count || total > MAX_VIDEO_FRAME || video_pieces(total) != count { return .None }
+    // Every piece but the last is full.
+    let want = if index + 1 < count { VIDEO_CHUNK } else { total - index * VIDEO_CHUNK }
+    if m.len() - VIDEO_HEADER != want { return .None }
+    let frame = VideoFrame {
+        stream: le32(m, 1), seq: le32(m, 5), pts_us: le64(m, 14), key: flags & 1 != 0,
+        codec: if flags & 2 != 0 { .Hevc } else { .H264 }, width: le16(m, 22), height: le16(m, 24),
+    }
+    .Some(VideoPiece { frame, index, count, total, at: VIDEO_HEADER })
+}
+
+pub fn platform_now() -> proto.Platform {
+    match std.os.target() { .Windows => .Windows, .MacOs => .Macos, .Linux => .Linux, .Wasm => .Other }
+}
+
+pub fn platform_text(p: proto.Platform) -> str {
+    match p { .Windows => "windows", .Macos => "macos", .Linux => "linux", .Other => "other" }
+}
+
+pub fn parse_platform(s: str) -> proto.Platform {
+    if s == "windows" { .Windows } else if s == "macos" { .Macos } else if s == "linux" { .Linux } else { .Other }
+}

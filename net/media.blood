@@ -1,0 +1,163 @@
+/// Audio and video on a session: what this device sends and what arrives.
+namespace net
+
+/// Audio frames held for the engine before the oldest are dropped.
+priv const MOST_AUDIO_IN: u64 = 2000
+/// Video frames held for the engine before it is taken to have fallen behind.
+priv const MOST_VIDEO_IN: u64 = 16
+
+pub fn stream_start(s: StreamOut) -> Ctrl {
+    match s.kind {
+        .Audio => Ctrl.StreamStart { stream: s.stream, kind: .Audio, name: s.name.clone(), codec: "opus", rate: 48000, channels: 2 },
+        .Video => Ctrl.StreamStart { stream: s.stream, kind: .Video, name: s.name.clone(), codec: "h264", rate: 0, channels: 0 },
+    }
+}
+
+priv fn Core.send_at(c: Core, peer: str, stream: u32, kind: proto.StreamKind) -> Option<u64> {
+    for i in 0..c.sends.len() {
+        if c.sends[i].peer == peer && c.sends[i].stream == stream && c.sends[i].kind == kind { return .Some(i) }
+    }
+    .None
+}
+
+/// Starts sending `stream` of `kind` to `peer`, announcing it now or when the peer connects.
+pub fn Core.open_stream(mut c: Core, peer: str, stream: u32, kind: proto.StreamKind, name: str) {
+    if c.send_at(peer, stream, kind) is .Some(i) {
+        c.sends[i].name = name.clone()
+    } else {
+        c.sends.push(StreamOut { peer: peer.clone(), stream, kind, name: name.clone(), want_key: kind == .Video })
+    }
+    let .Some(i) = c.send_at(peer, stream, kind) else { return }
+    if c.live_session(peer) is .Some(j) {
+        let start = stream_start(c.sends[i])
+        c.sessions[j].send_ctrl(start)
+    }
+}
+
+pub fn Core.close_stream(mut c: Core, peer: str, stream: u32, kind: proto.StreamKind) {
+    let .Some(i) = c.send_at(peer, stream, kind) else { return }
+    let _ = try c.sends.remove(i)
+    if c.live_session(peer) is .Some(j) { c.sessions[j].send_ctrl(.StreamStop { stream }) }
+}
+
+/// Sends one encoded audio frame; false when the peer isn't connected.
+pub fn Core.send_audio(mut c: Core, peer: str, stream: u32, ts: u64, payload: [u8]) -> bool {
+    let .Some(j) = c.live_session(peer) else { return false }
+    if payload.len() + AUDIO_HEADER > MAX_PLAIN { return false }
+    let seq: u32 = match c.send_at(peer, stream, .Audio) {
+        .Some(i) => {
+            let s = c.sends[i].seq
+            c.sends[i].seq = s.wrapping_add(1)
+            s
+        }
+        .None => 0,
+    }
+    let m = std.bytes.Bytes.with_capacity(AUDIO_HEADER + payload.len())
+    audio_message(stream, seq, ts, payload, mut m)
+    c.send_on(j, m.view_of())
+    true
+}
+
+/// Sends one encoded video frame on `stream`, numbering it; false when the peer isn't connected.
+pub fn Core.send_video(mut c: Core, peer: str, stream: u32, move frame: VideoFrame) -> bool {
+    let .Some(j) = c.live_session(peer) else { return false }
+    if frame.data.len() > MAX_VIDEO_FRAME { return false }
+    let f = frame
+    f.stream = stream
+    f.seq = match c.send_at(peer, stream, .Video) {
+        .Some(i) => {
+            let s = c.sends[i].seq
+            c.sends[i].seq = s.wrapping_add(1)
+            if f.key { c.sends[i].want_key = false }
+            s
+        }
+        .None => 0,
+    }
+    let m = std.bytes.Bytes.with_capacity(MAX_PLAIN)
+    for i in 0..video_pieces(f.data.len()) {
+        m.clear()
+        video_message(f, i, mut m)
+        c.send_on(j, m.view_of())
+    }
+    true
+}
+
+/// True (once) when the receiver of a video stream needs a keyframe.
+pub fn Core.take_keyframe_request(mut c: Core, peer: str, stream: u32) -> bool {
+    let .Some(i) = c.send_at(peer, stream, .Video) else { return false }
+    let want = c.sends[i].want_key
+    c.sends[i].want_key = false
+    want
+}
+
+/// Asks `peer` for a fresh keyframe on the video stream it sends us.
+pub fn Core.request_keyframe(mut c: Core, peer: str, stream: u32) {
+    if c.live_session(peer) is .Some(j) { c.sessions[j].send_ctrl(.Keyframe { stream }) }
+}
+
+/// Starts showing a video stream afresh, as after its viewer was opened: from the next keyframe.
+pub fn Core.watch_video(mut c: Core, peer: str, stream: u32) {
+    let .Some(j) = c.live_session(peer) else { return }
+    c.sessions[j].video.retain { v => v.stream != stream }
+    c.sessions[j].send_ctrl(.Keyframe { stream })
+}
+
+/// What the engine knows about the audio it plays from `peer`, for the link's figures.
+pub fn Core.set_playback(mut c: Core, peer: str, buffer_ms: f32, glitches: u32) {
+    let .Some(p) = c.peer_at(peer) else { return }
+    c.peers[p].buffer_ms = buffer_ms
+    c.peers[p].glitches = glitches
+}
+
+pub fn Core.on_audio(mut c: Core, j: u64, m: [u8], now: u64) {
+    if !c.sessions[j].accepted { return }
+    let .Some(f) = parse_audio(c.sessions[j].peer, m) else { return }
+    let k = c.sessions[j].audio_at(f.stream)
+    if !c.sessions[j].audio[k].on_frame(f.seq, f.ts, now) { return }
+    if c.audio_in.len() >= MOST_AUDIO_IN { let _ = try c.audio_in.remove(0) }
+    c.audio_in.push(f)
+}
+
+pub fn Core.on_video(mut c: Core, j: u64, m: [u8], now: u64) {
+    if !c.sessions[j].accepted || m.len() < VIDEO_HEADER { return }
+    let stream = le32(m, 1)
+    let k = c.sessions[j].video_at(stream)
+    let out: Vec<VideoOut> = []
+    if c.sessions[j].video[k].pieces.push(m, now) is .Some(frame) { c.sessions[j].video[k].order.push(frame, now, mut out) }
+    c.video_out(j, stream, move out)
+}
+
+/// Hands ordered frames to the engine and passes keyframe requests to the sender.
+priv fn Core.video_out(mut c: Core, j: u64, stream: u32, move out: Vec<VideoOut>) {
+    let peer = c.sessions[j].peer.clone()
+    for o in move out {
+        match o {
+            .Frame(f) => {
+                if c.video_in.len() >= MOST_VIDEO_IN {
+                    // The decoder fell behind: skip to the next keyframe.
+                    c.video_in.retain { v => v.peer != peer || v.frame.stream != stream }
+                    let k = c.sessions[j].video_at(stream)
+                    c.sessions[j].video[k].order.reset()
+                    c.sessions[j].send_ctrl(.Keyframe { stream })
+                    return
+                }
+                c.video_in.push(VideoArrival { peer: peer.clone(), frame: f })
+            }
+            .RequestKeyframe => c.sessions[j].send_ctrl(.Keyframe { stream }),
+        }
+    }
+}
+
+/// Lets frames waiting on a gap go once the gap has waited long enough.
+pub fn Core.flush_video(mut c: Core, now: u64) {
+    for j in 0..c.sessions.len() {
+        if !c.sessions[j].accepted || c.sessions[j].dead { continue }
+        for k in 0..c.sessions[j].video.len() {
+            let stream = c.sessions[j].video[k].stream
+            let out: Vec<VideoOut> = []
+            c.sessions[j].video[k].pieces.expire(now)
+            c.sessions[j].video[k].order.flush(now, mut out)
+            c.video_out(j, stream, move out)
+        }
+    }
+}

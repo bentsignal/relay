@@ -1,0 +1,190 @@
+/// An established Noise session with one peer: sealing and opening data datagrams, replay
+/// protection, the reliable control channel, pings, and what is known about the link.
+namespace net
+
+/// Receive-side figures for one audio stream (RFC 3550 jitter, sequence gaps).
+pub struct AudioIn {
+    pub stream: u32 = 0
+    pub next_seq: Option<u32> = .None
+    pub received: u64 = 0
+    pub lost: u64 = 0
+    pub late: u64 = 0
+    /// In samples.
+    pub jitter: f64 = 0.0
+    pub last_transit: Option<f64> = .None
+}
+
+pub struct VideoIn {
+    pub stream: u32
+    pub pieces: Assembler = Assembler {}
+    pub order: Reorder = Reorder {}
+}
+
+pub struct Session {
+    /// Our index for it, which the peer puts on every datagram.
+    pub local: u32
+    /// The peer's index, which we put on ours.
+    pub remote: u32
+    pub peer: str
+    /// The peer's static public key.
+    pub key: [u8; 32]
+    pub addr: std.sys.SocketAddr
+    pub initiator: bool
+    priv send_key: [u8; 32]
+    priv recv_key: [u8; 32]
+    priv send_n: u64 = 0
+    pub replay: Replay = Replay {}
+    pub rel: Reliable = Reliable {}
+    /// Initiator: handshake 3, sent again until the responder answers.
+    pub hs3: Vec<u8> = []
+    /// The other side has sent us a data datagram.
+    pub confirmed: bool = false
+    /// Pairing is settled; streams may flow.
+    pub accepted: bool = false
+    pub created: u64
+    pub accepted_at: u64 = 0
+    pub last_recv: u64
+    pub last_ping: u64 = 0
+    pub last_hs3: u64 = 0
+    /// Closes with this reason at this time (after a refusal has had time to arrive).
+    pub close_at: Option<(u64, u8)> = .None
+    /// Ended; dropped at the end of the turn.
+    pub dead: bool = false
+    /// Smoothed round trip and its variation, in nanoseconds; `0` before the first pong.
+    pub srtt: u64 = 0
+    pub rttvar: u64 = 0
+    pub bytes_sent: u64 = 0
+    pub bytes_recv: u64 = 0
+    /// Figures at the last statistics tick.
+    pub mark_top: u64 = 0
+    pub mark_accepted: u64 = 0
+    pub mark_sent: u64 = 0
+    pub mark_recv: u64 = 0
+    pub mark_at: u64 = 0
+    pub audio: Vec<AudioIn> = []
+    pub video: Vec<VideoIn> = []
+}
+
+pub fn Session.new(local: u32, remote: u32, keys: NoiseKeys, key: [u8; 32], addr: std.sys.SocketAddr, initiator: bool, now: u64) -> Session {
+    Session {
+        local, remote, peer: id_of_key(key), key, addr, initiator,
+        send_key: keys.send, recv_key: keys.recv, created: now, last_recv: now, mark_at: now,
+    }
+}
+
+/// The initiator of this session's device ID, which decides between duplicate sessions.
+pub fn Session.initiator_id(s: Session, me: str) -> str { if s.initiator { me.clone() } else { s.peer.clone() } }
+
+/// A data datagram carrying `plain`.
+pub fn Session.seal(mut s: Session, plain: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(DATA_HEADER + plain.len() + TAG_LEN)
+    data_header(s.remote, s.send_n, mut out)
+    let header: [u8; 13] = [0; 13]
+    for i in 0..13 { header[i] = out.view_of()[i] }
+    noise_seal(s.send_key, s.send_n, header, plain, mut out)
+    s.send_n += 1
+    s.bytes_sent += out.len()
+    out.into_vec()
+}
+
+/// What a data datagram for this session carries, or nothing if it is forged, changed or replayed.
+pub fn Session.open(mut s: Session, d: [u8]) -> Option<Vec<u8>> {
+    if d.len() < DATA_HEADER + TAG_LEN + 1 || d[0] != PKT_DATA { return .None }
+    let n = le64(d, 5)
+    if !s.replay.fresh(n) { return .None }
+    let plain = std.bytes.Bytes.with_capacity(d.len())
+    let ok = (try noise_open(s.recv_key, n, d[0..DATA_HEADER], d[DATA_HEADER..], mut plain)).is_ok()
+    if !ok || !s.replay.mark(n) { return .None }
+    s.bytes_recv += d.len()
+    .Some(plain.into_vec())
+}
+
+/// Queues a control message.
+pub fn Session.send_ctrl(mut s: Session, c: Ctrl) {
+    s.rel.push(std.bytes.of_str(std.json.encode(c)))
+}
+
+/// The time to wait before sending a control message again.
+pub fn Session.rto(s: Session) -> u64 {
+    if s.srtt == 0 { 100_000_000 } else { std.num.clamp(s.srtt + 4 * s.rttvar, 20_000_000, 1_000_000_000) }
+}
+
+/// Datagrams for the control messages due now, and an acknowledgement when one is owed.
+pub fn Session.flush(mut s: Session, now: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for m in move s.rel.due(now, s.rto()) {
+        let (ack, _) = s.rel.ack()
+        let plain = std.bytes.Bytes.with_capacity(9 + m.body.len())
+        plain.push_byte(MSG_CTRL)
+        plain.push_u32_le(ack)
+        plain.push_u32_le(m.seq)
+        plain.push_bytes(m.body)
+        out.push(s.seal(plain.view_of()))
+    }
+    if s.rel.ack_due {
+        let (next, bits) = s.rel.ack()
+        let plain = std.bytes.Bytes.with_capacity(13)
+        plain.push_byte(MSG_ACK)
+        plain.push_u32_le(next)
+        plain.push_u64_le(bits)
+        out.push(s.seal(plain.view_of()))
+    }
+    out
+}
+
+/// A short unreliable message: a ping or pong with time `t`, or a close.
+pub fn Session.small(mut s: Session, kind: u8, t: u64) -> Vec<u8> {
+    let plain = std.bytes.Bytes.with_capacity(9)
+    plain.push_byte(kind)
+    if kind == MSG_CLOSE { plain.push_byte(t.to_u8()) } else { plain.push_u64_le(t) }
+    s.seal(plain.view_of())
+}
+
+/// Takes in a round-trip sample, RFC 6298 style.
+pub fn Session.on_rtt(mut s: Session, rtt: u64) {
+    if s.srtt == 0 {
+        s.srtt = rtt
+        s.rttvar = rtt / 2
+    } else {
+        let d = if rtt > s.srtt { rtt - s.srtt } else { s.srtt - rtt }
+        s.rttvar = (3 * s.rttvar + d) / 4
+        s.srtt = (7 * s.srtt + rtt) / 8
+    }
+}
+
+/// Folds in one audio frame's arrival; false when it came too late to play.
+pub fn AudioIn.on_frame(mut a: AudioIn, seq: u32, ts: u64, now: u64) -> bool {
+    // Arrival in 48 kHz samples.
+    let arrival = now.to_f64() * 48000.0 / 1_000_000_000.0
+    let transit = arrival - ts.to_f64()
+    if a.last_transit is .Some(last) {
+        let d = if transit > last { transit - last } else { last - transit }
+        a.jitter += (d - a.jitter) / 16.0
+    }
+    a.last_transit = .Some(transit)
+    if a.next_seq is .Some(expected) {
+        let ahead = seq.wrapping_sub(expected)
+        if ahead > 0x8000_0000 {
+            a.late += 1
+            return false
+        }
+        a.lost += ahead.to_u64()
+    }
+    a.next_seq = .Some(seq.wrapping_add(1))
+    a.received += 1
+    true
+}
+
+pub fn AudioIn.jitter_ms(a: AudioIn) -> f32 { (a.jitter / 48.0).to_f32() }
+
+pub fn Session.audio_at(mut s: Session, stream: u32) -> u64 {
+    for i in 0..s.audio.len() { if s.audio[i].stream == stream { return i } }
+    s.audio.push(AudioIn { stream })
+    s.audio.len() - 1
+}
+
+pub fn Session.video_at(mut s: Session, stream: u32) -> u64 {
+    for i in 0..s.video.len() { if s.video[i].stream == stream { return i } }
+    s.video.push(VideoIn { stream })
+    s.video.len() - 1
+}

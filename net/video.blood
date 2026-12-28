@@ -1,0 +1,140 @@
+/// Video frames split across datagrams. The receiver puts each frame back together, restores frame
+/// order, drops what was lost, and asks the sender for a keyframe when it has to.
+namespace net
+
+/// How long to wait for a missing frame before giving up on it.
+pub const GAP_WAIT: u64 = 60_000_000
+/// A frame that gets no new piece for this long is dropped.
+pub const PIECE_WAIT: u64 = 250_000_000
+priv const MOST_PARTS: u64 = 8
+priv const MOST_HELD: u64 = 64
+
+priv struct Assembly {
+    frame: VideoFrame
+    have: Vec<bool>
+    got: u64
+    last_at: u64
+}
+
+/// Puts frames back together from their pieces.
+pub struct Assembler {
+    priv parts: Vec<Assembly> = []
+    /// Frames given up on with pieces missing.
+    pub incomplete: u64 = 0
+}
+
+/// Takes in one piece (`m` is the whole message); answers the frame once its last piece is in.
+pub fn Assembler.push(mut a: Assembler, m: [u8], now: u64) -> Option<VideoFrame> {
+    let .Some(p) = parse_video_piece(m) else { return .None }
+    let piece = m[p.at..]
+    // A one-piece frame needs no bookkeeping.
+    if p.count == 1 {
+        let f = p.frame
+        f.data = piece.to_vec()
+        return .Some(f)
+    }
+    a.expire(now)
+    let found: Option<u64> = .None
+    for i in 0..a.parts.len() {
+        if a.parts[i].frame.seq == p.frame.seq && a.parts[i].frame.stream == p.frame.stream { found = .Some(i) }
+    }
+    let i = match found {
+        .Some(i) => i,
+        .None => {
+            if a.parts.len() >= MOST_PARTS {
+                let _ = try a.parts.remove(0)
+                a.incomplete += 1
+            }
+            let f = p.frame
+            f.data = Vec.zeroed_u8(p.total)
+            let have: Vec<bool> = []
+            for _ in 0..p.count { have.push(false) }
+            a.parts.push(Assembly { frame: f, have, got: 0, last_at: now })
+            a.parts.len() - 1
+        }
+    }
+    if a.parts[i].have.len() != p.count || a.parts[i].frame.data.len() != p.total { return .None }
+    if a.parts[i].have[p.index] { return .None }
+    a.parts[i].have[p.index] = true
+    a.parts[i].last_at = now
+    a.parts[i].got += 1
+    let from = p.index * VIDEO_CHUNK
+    for k in 0..piece.len() { a.parts[i].frame.data[from + k] = piece[k] }
+    if a.parts[i].got < p.count { return .None }
+    let .Ok(done) = try a.parts.remove(i) else { return .None }
+    .Some(done.frame)
+}
+
+/// Drops frames that have waited too long for their pieces.
+pub fn Assembler.expire(mut a: Assembler, now: u64) {
+    let before = a.parts.len()
+    a.parts.retain { p => now < p.last_at + PIECE_WAIT }
+    a.incomplete += before - a.parts.len()
+}
+
+priv struct Held {
+    frame: VideoFrame
+    at: u64
+}
+
+/// What the receiver does next.
+pub enum VideoOut {
+    Frame(VideoFrame)
+    RequestKeyframe
+}
+
+/// Restores frame order and decides which frames can be decoded.
+pub struct Reorder {
+    priv next: Option<u32> = .None
+    /// Waiting frames, in sequence order.
+    priv held: Vec<Held> = []
+    /// After a gap only a keyframe can restart the picture.
+    priv need_key: bool = true
+    pub dropped: u64 = 0
+}
+
+pub fn Reorder.push(mut r: Reorder, move f: VideoFrame, now: u64, mut out: Vec<VideoOut>) {
+    if r.next is .Some(next) && seq_before(f.seq, next) {
+        // A late duplicate, or already skipped.
+        r.dropped += 1
+        return
+    }
+    let at = r.held.len()
+    for i in 0..r.held.len() {
+        if r.held[i].frame.seq == f.seq { return }
+        if at == r.held.len() && seq_before(f.seq, r.held[i].frame.seq) { at = i }
+    }
+    let _ = try r.held.insert(at, Held { frame: f, at: now })
+    r.flush(now, mut out)
+}
+
+pub fn Reorder.flush(mut r: Reorder, now: u64, mut out: Vec<VideoOut>) {
+    while r.held.len() > 0 {
+        let seq = r.held[0].frame.seq
+        let expected = r.next ?? seq
+        if seq == expected {
+            let .Ok(h) = try r.held.remove(0) else { return }
+            r.next = .Some(seq.wrapping_add(1))
+            if r.need_key && !h.frame.key {
+                r.dropped += 1
+                continue
+            }
+            r.need_key = false
+            out.push(.Frame(h.frame))
+            continue
+        }
+        // A gap: wait a little for the missing frame, then skip ahead.
+        let oldest: u64 = r.held[0].at
+        for h in r.held { oldest = std.num.min(oldest, h.at) }
+        if now < oldest + GAP_WAIT && r.held.len() < MOST_HELD { return }
+        r.dropped += seq.wrapping_sub(expected).to_u64()
+        r.next = .Some(seq)
+        if !r.held[0].frame.key {
+            if !r.need_key { out.push(.RequestKeyframe) }
+            r.need_key = true
+        }
+    }
+}
+
+/// Starts over, as when the decoder fell behind: the next frame shown is a keyframe.
+pub fn Reorder.reset(mut r: Reorder) { r = Reorder {} }

@@ -1,0 +1,151 @@
+/// The reliable, ordered control channel over unreliable datagrams: numbered messages, cumulative
+/// and selective acknowledgements, retransmission with backoff. Pure: the caller says what time it is.
+namespace net
+
+/// Unacknowledged messages allowed in flight at once.
+pub const RELIABLE_WINDOW: u32 = 64
+/// Out-of-order messages held for delivery.
+priv const HOLD_MAX: u64 = 256
+
+priv struct Unacked {
+    seq: u32
+    body: Vec<u8>
+    /// When it was last sent; `0` with `tries == 0` means not yet.
+    sent_at: u64
+    tries: u32
+}
+
+pub struct Reliable {
+    priv next_seq: u32 = 0
+    priv unacked: Vec<Unacked> = []
+    priv expected: u32 = 0
+    priv held: Map<u32, Vec<u8>> = Map.new()
+    /// An acknowledgement should go out.
+    pub ack_due: bool = false
+    /// Messages sent again because no ack came.
+    pub resent: u64 = 0
+}
+
+/// One message to put on the wire now.
+pub struct Outbound {
+    pub seq: u32
+    pub body: Vec<u8>
+}
+
+/// Whether `a` comes before `b`, with wrap-around.
+pub fn seq_before(a: u32, b: u32) -> bool { a != b && b.wrapping_sub(a) < 0x8000_0000 }
+
+pub fn Reliable.new() -> Reliable { Reliable {} }
+
+/// Queues a message; `due` hands it out.
+pub fn Reliable.push(mut r: Reliable, move body: Vec<u8>) {
+    let seq = r.next_seq
+    r.next_seq = r.next_seq.wrapping_add(1)
+    r.unacked.push(Unacked { seq, body, sent_at: 0, tries: 0 })
+}
+
+pub fn Reliable.in_flight(r: Reliable) -> u64 { r.unacked.len() }
+
+/// The longest a message has gone unacknowledged, through its retries.
+pub fn Reliable.most_tries(r: Reliable) -> u32 {
+    let most: u32 = 0
+    for u in r.unacked { most = std.num.max(most, u.tries) }
+    most
+}
+
+/// Messages to send now: new ones within the window, and old ones whose wait (`rto`, doubled for
+/// each try, at most two seconds) is over.
+pub fn Reliable.due(mut r: Reliable, now: u64, rto: u64) -> Vec<Outbound> {
+    let out: Vec<Outbound> = []
+    let n = std.num.min(r.unacked.len(), RELIABLE_WINDOW.to_u64())
+    for i in 0..n {
+        let tries = r.unacked[i].tries
+        let wait = std.num.min(rto << std.num.min(tries, 6u32).to_u64(), 2_000_000_000)
+        if tries == 0 || now >= r.unacked[i].sent_at + wait {
+            if tries > 0 { r.resent += 1 }
+            r.unacked[i].sent_at = now
+            r.unacked[i].tries = tries + 1
+            out.push(Outbound { seq: r.unacked[i].seq, body: r.unacked[i].body.clone() })
+        }
+    }
+    out
+}
+
+/// Applies an acknowledgement: everything before `next` arrived, and `next + 1 + i` for each bit `i`.
+pub fn Reliable.on_ack(mut r: Reliable, next: u32, bits: u64) {
+    r.unacked.retain { u =>
+        if seq_before(u.seq, next) {
+            false
+        } else {
+            let d = u.seq.wrapping_sub(next)
+            !(d >= 1 && d <= 64 && (bits >> (d - 1).to_u64()) & 1 == 1)
+        }
+    }
+}
+
+/// Takes in message `seq`, answering what can now be delivered, in order.
+pub fn Reliable.on_message(mut r: Reliable, seq: u32, move body: Vec<u8>) -> Vec<Vec<u8>> {
+    r.ack_due = true
+    let out: Vec<Vec<u8>> = []
+    if seq_before(seq, r.expected) { return out }
+    if seq != r.expected {
+        if seq.wrapping_sub(r.expected) < 4096 && r.held.len() < HOLD_MAX && !r.held.contains(seq) { r.held.insert(seq, body) }
+        return out
+    }
+    out.push(body)
+    r.expected = r.expected.wrapping_add(1)
+    while r.held.remove(r.expected) is .Some(next) {
+        out.push(next)
+        r.expected = r.expected.wrapping_add(1)
+    }
+    out
+}
+
+/// The acknowledgement to send: the next seq expected, and a bit for each later one held.
+pub fn Reliable.ack(mut r: Reliable) -> (u32, u64) {
+    r.ack_due = false
+    let bits: u64 = 0
+    for i in 0..64u32 {
+        if r.held.contains(r.expected.wrapping_add(i + 1)) { bits = bits | (1u64 << i.to_u64()) }
+    }
+    (r.expected, bits)
+}
+
+/// The replay window over transport counters: 1024 counters back from the newest.
+pub const REPLAY_WINDOW: u64 = 1024
+
+pub struct Replay {
+    /// One past the newest counter accepted; `0` before any.
+    pub top: u64 = 0
+    priv bits: [u64; 16] = [0; 16]
+    /// Counters accepted.
+    pub accepted: u64 = 0
+}
+
+/// Whether `n` is new: inside the window and not seen yet. Changes nothing.
+pub fn Replay.fresh(w: Replay, n: u64) -> bool {
+    if n + REPLAY_WINDOW < w.top { return false }
+    if n >= w.top { return true }
+    let i = n % REPLAY_WINDOW
+    (w.bits[i / 64] >> (i % 64)) & 1 == 0
+}
+
+/// Records `n` as seen; call only after the message it numbers authenticated.
+pub fn Replay.mark(mut w: Replay, n: u64) -> bool {
+    if !w.fresh(n) { return false }
+    if n >= w.top {
+        if n + 1 - w.top >= REPLAY_WINDOW {
+            w.bits = [0; 16]
+        } else {
+            for c in w.top..n + 1 {
+                let i = c % REPLAY_WINDOW
+                w.bits[i / 64] = w.bits[i / 64] & ~(1u64 << (i % 64))
+            }
+        }
+        w.top = n + 1
+    }
+    let i = n % REPLAY_WINDOW
+    w.bits[i / 64] = w.bits[i / 64] | (1u64 << (i % 64))
+    w.accepted += 1
+    true
+}

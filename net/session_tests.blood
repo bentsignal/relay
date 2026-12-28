@@ -1,0 +1,91 @@
+namespace net
+
+/// Two ends of one session, from a real handshake between fixed keys.
+priv fn session_pair() -> (Session, Session) {
+    let d = Drbg.new([7; 32])
+    let a = Identity.from_secret(d.key())
+    let b = Identity.from_secret(d.key())
+    let prologue = std.bytes.of_str(PROLOGUE)
+    let i = NoiseHandshake.new(true, a.secret(), d.key(), prologue)
+    let r = NoiseHandshake.new(false, b.secret(), d.key(), prologue)
+    let empty: [u8; 0] = []
+    let scratch = std.bytes.Bytes.new()
+    let m1 = std.bytes.Bytes.new()
+    let _ = try i.write_message(empty, mut m1)
+    let _ = try r.read_message(m1.view_of(), mut scratch)
+    let m2 = std.bytes.Bytes.new()
+    let _ = try r.write_message(empty, mut m2)
+    let _ = try i.read_message(m2.view_of(), mut scratch)
+    let m3 = std.bytes.Bytes.new()
+    let _ = try i.write_message(empty, mut m3)
+    let _ = try r.read_message(m3.view_of(), mut scratch)
+    let addr = std.sys.SocketAddr.localhost(1)
+    let si = Session.new(11, 22, i.split(), i.remote_static(), addr, true, 0)
+    let sr = Session.new(22, 11, r.split(), r.remote_static(), addr, false, 0)
+    (si, sr)
+}
+
+test "sealed datagrams open on the other side, both ways" {
+    let (a, b) = session_pair()
+    assert a.peer != b.peer
+    assert a.peer.len() == ID_LEN
+    let d = a.seal(std.bytes.of_str("hello"))
+    assert le32(d, 1) == 22
+    let .Some(got) = b.open(d) else { assert false; return }
+    assert got == std.bytes.of_str("hello")
+    let back = b.seal(std.bytes.of_str("and back"))
+    assert a.open(back) is .Some(_)
+}
+
+test "a changed datagram is refused" {
+    let (a, b) = session_pair()
+    let d = a.seal(std.bytes.of_str("hello"))
+    for at in [0u64, 6, 14, 20] {
+        let bad = d.clone()
+        bad[at] = bad[at] ^ 0x40
+        assert b.open(bad) is .None
+    }
+    // The untouched one still opens: the failures left no mark.
+    assert b.open(d) is .Some(_)
+}
+
+test "a replayed datagram is refused" {
+    let (a, b) = session_pair()
+    let d0 = a.seal(std.bytes.of_str("zero"))
+    let d1 = a.seal(std.bytes.of_str("one"))
+    assert b.open(d1) is .Some(_)
+    assert b.open(d0) is .Some(_)
+    assert b.open(d1) is .None
+    assert b.open(d0) is .None
+}
+
+test "a datagram sealed for one direction does not open in the other" {
+    let (a, _b) = session_pair()
+    let d = a.seal(std.bytes.of_str("mine"))
+    assert a.open(d) is .None
+}
+
+test "control messages cross a session" {
+    let (a, b) = session_pair()
+    a.send_ctrl(.Name { name: "Studio" })
+    let ds = a.flush(1)
+    assert ds.len() == 1
+    let .Some(plain) = b.open(ds[0]) else { assert false; return }
+    assert plain[0] == MSG_CTRL
+    let delivered = b.rel.on_message(le32(plain, 5), plain[9..].to_vec())
+    assert delivered.len() == 1
+    let c = std.json.decode<Ctrl>(std.text.from_utf8_lossy(delivered[0]))?
+    assert c == Ctrl.Name { name: "Studio" }
+}
+
+test "audio jitter and gaps are counted" {
+    let a = AudioIn {}
+    assert a.on_frame(0, 0, 0)
+    assert a.on_frame(1, 240, 5_000_000)
+    // Frame 2 lost, 3 arrives on time.
+    assert a.on_frame(3, 720, 15_000_000)
+    assert a.lost == 1
+    assert !a.on_frame(2, 480, 16_000_000)
+    assert a.late == 1
+    assert a.received == 3
+}

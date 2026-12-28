@@ -1,0 +1,673 @@
+/// The protocol core: peers, handshakes, pairing and sessions. Pure: datagrams come in through
+/// `receive`, time passes through `tick`, and what to send collects in `out`. `Service` puts it on
+/// a socket; tests wire two together directly.
+namespace net
+
+pub const MS: u64 = 1_000_000
+pub const SEC: u64 = 1_000_000_000
+pub const PING_EVERY: u64 = 500 * MS
+/// A session that hears nothing for this long is lost.
+pub const IDLE_LIMIT: u64 = 4 * SEC
+pub const DIAL_TIMEOUT: u64 = 3 * SEC
+priv const HS1_RESEND: u64 = 400 * MS
+priv const HS3_RESEND: u64 = 300 * MS
+priv const CONFIRM_TIMEOUT: u64 = 5 * SEC
+priv const ANSWER_LIFE: u64 = 10 * SEC
+/// How long a dialer waits for the other user to decide.
+pub const REQUEST_TIMEOUT: u64 = 130 * SEC
+/// How long a request waits for this user.
+pub const DECIDE_TIMEOUT: u64 = 120 * SEC
+/// A device not heard from by discovery for this long is no longer on the network.
+pub const SEEN_FOR: u64 = 20 * SEC
+priv const MOST_ADDRS: u64 = 4
+priv const MOST_NAME: u64 = 64
+
+/// A datagram to send.
+pub struct Packet {
+    pub to: std.sys.SocketAddr
+    pub data: Vec<u8>
+}
+
+@derive(Eq)
+pub enum Event {
+    Paired { id: str, name: str, key: str }
+    /// Where a paired device was last reachable (persist for quick reconnects).
+    PeerAddrs { id: str, addrs: Vec<str> }
+    Unpaired { id: str }
+    /// Another device asks to connect; `accept` or `reject` it.
+    Request { id: str, name: str }
+    IncomingStream { peer: str, stream: u32, kind: proto.StreamKind, name: str }
+    StreamEnded { peer: str, stream: u32 }
+    /// The peer asks for a keyframe on a video stream this device sends.
+    Keyframe { peer: str, stream: u32 }
+    /// A `Ctrl.App` message.
+    Message { peer: str, kind: str, body: str }
+}
+
+pub struct PeerEntry {
+    pub id: str
+    pub name: str = "Relay"
+    pub platform: proto.Platform = .Other
+    pub version: str = ""
+    /// The pinned public key in hex; empty until known.
+    pub key: str = ""
+    pub addrs: Vec<std.sys.SocketAddr> = []
+    pub last_seen: Option<u64> = .None
+    pub paired: bool = false
+    pub state: proto.LinkState = .Available
+    /// The local index of the session in use; `0` for none.
+    pub session: u32 = 0
+    pub dialing: bool = false
+    pub lost_at: Option<u64> = .None
+    pub last_dial: Option<u64> = .None
+    pub incoming: Vec<proto.RemoteStream> = []
+    pub stats: proto.LinkStats = proto.LinkStats {}
+    /// Loss and jitter the peer reports per stream it gets from us.
+    pub reports: Vec<(u32, f32, f32)> = []
+    /// Reported by the engine about the streams it plays from this peer.
+    pub buffer_ms: f32 = 0.0
+    pub glitches: u32 = 0
+}
+
+/// A stream this device sends.
+pub struct StreamOut {
+    pub peer: str
+    pub stream: u32
+    pub kind: proto.StreamKind
+    pub name: str
+    pub seq: u32 = 0
+    /// Video: the receiver asked for a keyframe.
+    pub want_key: bool = false
+}
+
+pub struct VideoArrival {
+    pub peer: str
+    pub frame: VideoFrame
+}
+
+priv struct Dial {
+    /// The device meant; empty when dialing an address to learn who is there.
+    peer: str
+    local: u32
+    hs: NoiseHandshake
+    addrs: Vec<std.sys.SocketAddr>
+    msg1: Vec<u8>
+    started: u64
+    last_sent: u64
+}
+
+priv struct Answer {
+    local: u32
+    remote: u32
+    /// The initiator's ephemeral key, to know a repeated handshake 1.
+    e: [u8; 32]
+    hs: NoiseHandshake
+    msg2: Vec<u8>
+    started: u64
+}
+
+pub struct Core {
+    pub me: Identity
+    pub name: str
+    pub version: str
+    pub platform: proto.Platform = .Other
+    pub port: u16 = 0
+    pub enabled: bool = true
+    pub problem: Option<str> = .None
+    pub firewall_blocked: bool = false
+    priv rng: Drbg
+    pub peers: Vec<PeerEntry> = []
+    pub sessions: Vec<Session> = []
+    priv dials: Vec<Dial> = []
+    priv answers: Vec<Answer> = []
+    pub out: Vec<Packet> = []
+    pub events: Vec<Event> = []
+    /// Something in `network()` changed since the last look.
+    pub changed: bool = true
+    pub audio_in: Vec<AudioFrame> = []
+    pub video_in: Vec<VideoArrival> = []
+    pub sends: Vec<StreamOut> = []
+    pub last_slow: u64 = 0
+    pub last_video: u64 = 0
+}
+
+pub fn Core.new(move me: Identity, seed: [u8; 32], name: str, version: str) -> Core {
+    Core { me, name: clip_name(name), version: version.clone(), platform: platform_now(), rng: Drbg.new(seed) }
+}
+
+/// At most `MOST_NAME` bytes, cut on a character boundary.
+pub fn clip_name(s: str) -> str {
+    let t = s.trim()
+    if t.len() <= MOST_NAME { return t }
+    let cut: str = t[0..t.floor_char_boundary(MOST_NAME)]
+    cut.clone()
+}
+
+pub fn Core.hello(c: Core) -> Vec<u8> {
+    std.bytes.of_str(std.json.encode(Hello { name: c.name.clone(), platform: c.platform, version: c.version.clone(), protocol: NET_PROTOCOL }))
+}
+
+pub fn Core.peer_at(c: Core, id: str) -> Option<u64> {
+    for i in 0..c.peers.len() { if c.peers[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The peer's entry, made if it is new.
+pub fn Core.ensure_peer(mut c: Core, id: str) -> u64 {
+    if c.peer_at(id) is .Some(i) { return i }
+    c.peers.push(PeerEntry { id: id.clone() })
+    c.peers.len() - 1
+}
+
+/// The position of the live session with local index `local`.
+pub fn Core.session_at(c: Core, local: u32) -> Option<u64> {
+    if local == 0 { return .None }
+    for j in 0..c.sessions.len() { if c.sessions[j].local == local && !c.sessions[j].dead { return .Some(j) } }
+    .None
+}
+
+/// The peer's session in use, once pairing is settled.
+pub fn Core.live_session(c: Core, peer: str) -> Option<u64> {
+    let .Some(p) = c.peer_at(peer) else { return .None }
+    let .Some(j) = c.session_at(c.peers[p].session) else { return .None }
+    if c.sessions[j].accepted { .Some(j) } else { .None }
+}
+
+priv fn Core.new_index(mut c: Core) -> u32 {
+    loop {
+        let i = c.rng.next_u32()
+        if i == 0 { continue }
+        let used = false
+        for s in c.sessions { if s.local == i { used = true } }
+        for d in c.dials { if d.local == i { used = true } }
+        for a in c.answers { if a.local == i { used = true } }
+        if !used { break i }
+    }
+}
+
+/// Adds a device the user paired with before, from the engine's settings.
+pub fn Core.remember(mut c: Core, id: str, name: str, key: str, addrs: Vec<str>) {
+    let p = c.ensure_peer(id)
+    c.peers[p].name = name.clone()
+    c.peers[p].key = key.clone()
+    c.peers[p].paired = true
+    c.peers[p].state = .Offline
+    for a in addrs {
+        if (try std.sys.SocketAddr.parse(a)).ok() is .Some(addr) { c.peers[p].addrs.push(addr) }
+    }
+    c.changed = true
+}
+
+/// Puts `addr` first among where the peer can be reached.
+pub fn Core.note_addr(mut c: Core, p: u64, addr: std.sys.SocketAddr) {
+    if addr.port() == 0 || c.peers[p].addrs.contains(addr) { return }
+    let ip = addr.ip()
+    c.peers[p].addrs.retain { a => a.ip() != ip }
+    let _ = try c.peers[p].addrs.insert(0, addr)
+    c.peers[p].addrs.truncate(MOST_ADDRS)
+    c.changed = true
+}
+
+priv fn Core.apply_hello(mut c: Core, p: u64, h: Hello) {
+    c.peers[p].name = clip_name(h.name)
+    c.peers[p].platform = h.platform
+    c.peers[p].version = clip_name(h.version)
+    c.changed = true
+}
+
+/// Sends `plain` on session `j`.
+pub fn Core.send_on(mut c: Core, j: u64, plain: [u8]) {
+    let d = c.sessions[j].seal(plain)
+    c.out.push(Packet { to: c.sessions[j].addr, data: d })
+}
+
+pub fn Core.send_small(mut c: Core, j: u64, kind: u8, t: u64) {
+    let d = c.sessions[j].small(kind, t)
+    c.out.push(Packet { to: c.sessions[j].addr, data: d })
+}
+
+/// Takes in one datagram from `from`.
+pub fn Core.receive(mut c: Core, from: std.sys.SocketAddr, d: [u8], now: u64) {
+    if d.len() == 0 { return }
+    let kind = d[0]
+    if kind == PKT_DATA { c.on_data(from, d, now) }
+    else if kind == PKT_HS1 { c.on_hs1(from, d, now) }
+    else if kind == PKT_HS2 { c.on_hs2(from, d, now) }
+    else if kind == PKT_HS3 { c.on_hs3(from, d, now) }
+    c.sessions.retain { s => !s.dead }
+}
+
+priv fn decode_hello(b: [u8]) -> Hello {
+    let text = std.text.from_utf8_lossy(b)
+    (try std.json.decode<Hello>(text)).ok() ?? Hello { name: "Relay" }
+}
+
+priv fn Core.on_hs1(mut c: Core, from: std.sys.SocketAddr, d: [u8], now: u64) {
+    if !c.enabled || d.len() < 5 + 32 { return }
+    let remote = le32(d, 1)
+    let e = array32(d[5..37])
+    for a in c.answers {
+        if a.remote == remote && a.e == e {
+            c.out.push(Packet { to: from, data: a.msg2.clone() })
+            return
+        }
+    }
+    if c.answers.len() >= 32 { let _ = try c.answers.remove(0) }
+    let local = c.new_index()
+    let hs = NoiseHandshake.new(false, c.me.secret(), c.rng.key(), std.bytes.of_str(PROLOGUE))
+    let scratch = std.bytes.Bytes.new()
+    if (try hs.read_message(d[5..], mut scratch)).is_err() { return }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(PKT_HS2)
+    out.push_u32_le(local)
+    out.push_u32_le(remote)
+    if (try hs.write_message(c.hello(), mut out)).is_err() { return }
+    let msg2 = out.into_vec()
+    c.out.push(Packet { to: from, data: msg2.clone() })
+    c.answers.push(Answer { local, remote, e, hs, msg2, started: now })
+}
+
+priv fn Core.on_hs2(mut c: Core, from: std.sys.SocketAddr, d: [u8], now: u64) {
+    if d.len() < 9 { return }
+    let remote = le32(d, 1)
+    let local = le32(d, 5)
+    let k = c.dials.len()
+    for i in 0..c.dials.len() { if c.dials[i].local == local { k = i } }
+    if k == c.dials.len() { return }
+    let payload = std.bytes.Bytes.new()
+    if (try c.dials[k].hs.read_message(d[9..], mut payload)).is_err() { return }
+    let .Ok(dial) = try c.dials.remove(k) else { return }
+    let rs = dial.hs.remote_static()
+    let id = id_of_key(rs)
+    let hello = decode_hello(payload.view_of())
+    if id == c.me.id { return }
+    if dial.peer != "" && id != dial.peer {
+        c.dial_failed(dial.peer, "a different device answered", now)
+        return
+    }
+    let p = c.ensure_peer(id)
+    c.apply_hello(p, hello)
+    c.note_addr(p, from)
+    if c.peers[p].last_seen is .None { c.peers[p].last_seen = .Some(now) }
+    if c.peers[p].paired && c.peers[p].key != "" && c.peers[p].key != std.enc.hex_32(rs) {
+        c.dial_failed(id, "its key changed; forget it and pair again", now)
+        return
+    }
+    if hello.protocol != NET_PROTOCOL {
+        let who = if hello.protocol < NET_PROTOCOL { c.peers[p].name.clone() } else { "this device" }
+        c.peers[p].state = .Connecting
+        c.dial_failed(id, "Update Relay on $who to connect", now)
+        return
+    }
+    // Dialed by address a device already connected: nothing more to do.
+    if dial.peer == "" && c.live_session(id) is .Some(_) { return }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(PKT_HS3)
+    out.push_u32_le(remote)
+    let hs = dial.hs
+    if (try hs.write_message(c.hello(), mut out)).is_err() { return }
+    let keys = hs.split()
+    hs.wipe()
+    let s = Session.new(dial.local, remote, keys, rs, from, true, now)
+    s.hs3 = out.into_vec()
+    s.last_hs3 = now
+    c.out.push(Packet { to: from, data: s.hs3.clone() })
+    c.peers[p].dialing = false
+    c.sessions.push(s)
+    if c.adopt(c.sessions.len() - 1, now) {
+        c.peers[p].state = .Requesting
+        c.changed = true
+    }
+}
+
+priv fn Core.on_hs3(mut c: Core, from: std.sys.SocketAddr, d: [u8], now: u64) {
+    if d.len() < 5 { return }
+    let local = le32(d, 1)
+    let k = c.answers.len()
+    for i in 0..c.answers.len() { if c.answers[i].local == local { k = i } }
+    if k == c.answers.len() { return }
+    let payload = std.bytes.Bytes.new()
+    if (try c.answers[k].hs.read_message(d[5..], mut payload)).is_err() { return }
+    let .Ok(a) = try c.answers.remove(k) else { return }
+    let hs = a.hs
+    let rs = hs.remote_static()
+    let id = id_of_key(rs)
+    if id == c.me.id { return }
+    let keys = hs.split()
+    hs.wipe()
+    let hello = decode_hello(payload.view_of())
+    let s = Session.new(a.local, a.remote, keys, rs, from, false, now)
+    s.confirmed = true
+    let p = c.ensure_peer(id)
+    c.apply_hello(p, hello)
+    c.note_addr(p, from)
+    if c.peers[p].last_seen is .None { c.peers[p].last_seen = .Some(now) }
+    let refusal: str = if hello.protocol != NET_PROTOCOL {
+        "Relay versions differ; update both devices"
+    } else if c.peers[p].paired && c.peers[p].key != "" && c.peers[p].key != std.enc.hex_32(rs) {
+        "Its key changed; forget it and pair again"
+    } else { "" }
+    c.sessions.push(s)
+    let j = c.sessions.len() - 1
+    if refusal != "" {
+        let _ = c.end_session(j, CLOSE_REFUSED, true, now)
+        c.peers[p].state = .Refused(refusal)
+        c.changed = true
+        return
+    }
+    // The first data datagram tells the initiator its handshake 3 arrived.
+    c.send_small(j, MSG_PING, now)
+    c.sessions[j].last_ping = now
+    if !c.adopt(j, now) { return }
+    if c.peers[p].paired {
+        c.accept_session(j, now)
+    } else {
+        c.peers[p].state = .Incoming
+        c.events.push(.Request { id: id.clone(), name: c.peers[p].name.clone() })
+        c.changed = true
+    }
+}
+
+/// Makes session `j` its peer's session in use, or closes it in favor of the one there. Two
+/// sessions at once come from both sides dialing together: both keep the one the lower device ID
+/// started. An older settled session gives way, since its peer must have lost it.
+priv fn Core.adopt(mut c: Core, j: u64, now: u64) -> bool {
+    let p = c.ensure_peer(c.sessions[j].peer)
+    if c.session_at(c.peers[p].session) is .Some(o) && o != j {
+        let settled = c.sessions[o].accepted && now > c.sessions[o].accepted_at + 2 * SEC
+        let ni = c.sessions[j].initiator_id(c.me.id)
+        let oi = c.sessions[o].initiator_id(c.me.id)
+        if settled || ni <= oi {
+            c.end_session(o, CLOSE_DUPLICATE, true, now)
+        } else {
+            c.end_session(j, CLOSE_DUPLICATE, true, now)
+            return false
+        }
+    }
+    c.peers[p].session = c.sessions[j].local
+    true
+}
+
+/// Ends session `j`, telling the peer why when `tell`. Answers whether it was the one in use.
+pub fn Core.end_session(mut c: Core, j: u64, reason: u8, tell: bool, now: u64) -> bool {
+    if c.sessions[j].dead { return false }
+    if tell {
+        c.send_small(j, MSG_CLOSE, reason.to_u64())
+        c.send_small(j, MSG_CLOSE, reason.to_u64())
+    }
+    c.sessions[j].dead = true
+    c.sessions[j].hs3 = []
+    let .Some(p) = c.peer_at(c.sessions[j].peer) else { return false }
+    if c.peers[p].session != c.sessions[j].local { return false }
+    c.peers[p].session = 0
+    for s in c.peers[p].incoming { c.events.push(.StreamEnded { peer: c.peers[p].id.clone(), stream: s.id }) }
+    c.peers[p].incoming.clear()
+    c.changed = true
+    true
+}
+
+/// Settles pairing on session `j`: streams may flow.
+pub fn Core.accept_session(mut c: Core, j: u64, now: u64) {
+    if !c.sessions[j].initiator { c.sessions[j].send_ctrl(.Accepted) }
+    c.sessions[j].accepted = true
+    c.sessions[j].accepted_at = now
+    let .Some(p) = c.peer_at(c.sessions[j].peer) else { return }
+    let key = std.enc.hex_32(c.sessions[j].key)
+    if !c.peers[p].paired || c.peers[p].key != key {
+        c.peers[p].paired = true
+        c.peers[p].key = key.clone()
+        c.events.push(.Paired { id: c.peers[p].id.clone(), name: c.peers[p].name.clone(), key })
+    }
+    c.peers[p].state = .Live
+    c.peers[p].lost_at = .None
+    c.peers[p].stats = proto.LinkStats {}
+    c.peers[p].reports.clear()
+    let addrs: Vec<str> = []
+    for a in c.peers[p].addrs { addrs.push(a.text()) }
+    c.events.push(.PeerAddrs { id: c.peers[p].id.clone(), addrs })
+    // Announce every stream already meant for this peer.
+    let peer = c.peers[p].id.clone()
+    for i in 0..c.sends.len() {
+        if c.sends[i].peer == peer {
+            let start = stream_start(c.sends[i])
+            c.sessions[j].send_ctrl(start)
+        }
+    }
+    c.changed = true
+}
+
+priv fn Core.on_data(mut c: Core, from: std.sys.SocketAddr, d: [u8], now: u64) {
+    if d.len() < DATA_HEADER { return }
+    let .Some(j) = c.session_at(le32(d, 1)) else { return }
+    let .Some(plain) = c.sessions[j].open(d) else { return }
+    c.sessions[j].last_recv = now
+    if !c.sessions[j].confirmed {
+        c.sessions[j].confirmed = true
+        c.sessions[j].hs3 = []
+    }
+    // The peer moved (it authenticated, so follow it).
+    if c.sessions[j].addr != from {
+        c.sessions[j].addr = from
+        if c.peer_at(c.sessions[j].peer) is .Some(p) { c.note_addr(p, from) }
+    }
+    if plain.len() == 0 { return }
+    let kind = plain[0]
+    if kind == MSG_AUDIO {
+        c.on_audio(j, plain, now)
+    } else if kind == MSG_VIDEO {
+        c.on_video(j, plain, now)
+    } else if kind == MSG_CTRL && plain.len() >= 9 {
+        c.sessions[j].rel.on_ack(le32(plain, 1), 0)
+        for body in move c.sessions[j].rel.on_message(le32(plain, 5), plain[9..].to_vec()) {
+            let text = std.text.from_utf8_lossy(body)
+            if (try std.json.decode<Ctrl>(text)).ok() is .Some(msg) { c.on_ctrl(j, msg, now) }
+            if c.sessions[j].dead { return }
+        }
+    } else if kind == MSG_ACK && plain.len() >= 13 {
+        c.sessions[j].rel.on_ack(le32(plain, 1), le64(plain, 5))
+    } else if kind == MSG_PING && plain.len() >= 9 {
+        c.send_small(j, MSG_PONG, le64(plain, 1))
+    } else if kind == MSG_PONG && plain.len() >= 9 {
+        let t = le64(plain, 1)
+        if t <= now { c.sessions[j].on_rtt(now - t) }
+    } else if kind == MSG_CLOSE && plain.len() >= 2 {
+        c.on_close(j, plain[1], now)
+    }
+}
+
+priv fn Core.on_ctrl(mut c: Core, j: u64, msg: Ctrl, now: u64) {
+    let .Some(p) = c.peer_at(c.sessions[j].peer) else { return }
+    let peer = c.peers[p].id.clone()
+    match msg {
+        .Accepted => {
+            if c.sessions[j].initiator && !c.sessions[j].accepted { c.accept_session(j, now) }
+        }
+        .Rejected { .. } => {
+            if c.end_session(j, CLOSE_DECLINED, false, now) { c.peers[p].state = .Refused("Declined") }
+        }
+        .StreamStart { stream, kind, name, .. } => {
+            if !c.sessions[j].accepted { return }
+            c.peers[p].incoming.retain { s => s.id != stream }
+            c.peers[p].incoming.push(proto.RemoteStream { id: stream, kind, name: name.clone() })
+            c.events.push(.IncomingStream { peer, stream, kind, name: name.clone() })
+            c.changed = true
+        }
+        .StreamStop { stream } => {
+            c.peers[p].incoming.retain { s => s.id != stream }
+            c.events.push(.StreamEnded { peer, stream })
+            c.changed = true
+        }
+        .Report { stream, loss_pct, jitter_ms } => {
+            c.peers[p].reports.retain { r => r.0 != stream }
+            c.peers[p].reports.push((stream, loss_pct, jitter_ms))
+        }
+        .Keyframe { stream } => {
+            for i in 0..c.sends.len() { if c.sends[i].peer == peer && c.sends[i].stream == stream { c.sends[i].want_key = true } }
+            c.events.push(.Keyframe { peer, stream })
+        }
+        .Name { name } => {
+            c.peers[p].name = clip_name(name)
+            c.changed = true
+        }
+        .App { kind, body } => c.events.push(.Message { peer, kind: kind.clone(), body: body.clone() }),
+    }
+}
+
+priv fn Core.on_close(mut c: Core, j: u64, reason: u8, now: u64) {
+    let accepted = c.sessions[j].accepted
+    let initiator = c.sessions[j].initiator
+    let peer = c.sessions[j].peer.clone()
+    if !c.end_session(j, reason, false, now) { return }
+    let .Some(p) = c.peer_at(peer) else { return }
+    if reason == CLOSE_DUPLICATE {
+        c.peers[p].state = .Connecting
+    } else if !accepted {
+        if initiator {
+            c.peers[p].state = .Connecting
+            c.dial_failed(peer, if reason == CLOSE_DECLINED { "declined" } else if reason == CLOSE_REFUSED { "refused" } else { "closed" }, now)
+        } else {
+            c.peers[p].state = .Available
+        }
+    } else if reason == CLOSE_BYE {
+        c.peers[p].state = .Lost("${c.peers[p].name} closed Relay")
+        c.peers[p].lost_at = .Some(now)
+    } else if reason == CLOSE_REFUSED {
+        c.peers[p].state = .Refused("The other device refused the connection")
+    } else {
+        c.peers[p].state = .Available
+    }
+    c.changed = true
+}
+
+/// What a dial failure looks like to the user.
+pub fn short_reason(why: str) -> str {
+    if why.contains("timed out") { "Can't reach it (check its firewall)" }
+    else if why.contains("declined") { "Declined" }
+    else if why.starts_with("Update") { why.clone() }
+    else if why.contains("key changed") || why.contains("refused") { "It refused this device; forget it there and pair again" }
+    else { "Couldn't connect" }
+}
+
+/// Whether discovery heard from the peer lately.
+pub fn PeerEntry.recent(p: PeerEntry, now: u64) -> bool {
+    if p.last_seen is .Some(t) { now < t + SEEN_FOR } else { false }
+}
+
+pub fn Core.dial_failed(mut c: Core, id: str, why: str, now: u64) {
+    let .Some(p) = c.peer_at(id) else { return }
+    c.peers[p].dialing = false
+    if c.peers[p].session != 0 || !(c.peers[p].state is .Connecting | .Requesting) { return }
+    let seen = c.peers[p].recent(now)
+    c.peers[p].state = if !seen && c.peers[p].paired {
+        // Not on the network right now; it was only tried at its last address.
+        .Offline
+    } else if c.peers[p].paired && c.peers[p].lost_at is .Some(_) {
+        .Lost(short_reason(why))
+    } else {
+        .Refused(short_reason(why))
+    }
+    c.changed = true
+}
+
+/// Starts a handshake with `peer` at every address known for it.
+pub fn Core.connect(mut c: Core, peer: str, now: u64) {
+    let .Some(p) = c.peer_at(peer) else { return }
+    if !c.enabled || c.peers[p].dialing || c.peers[p].session != 0 { return }
+    let seen = c.peers[p].recent(now)
+    if !(c.peers[p].state is .Live | .Degraded { .. }) && (seen || !c.peers[p].paired) {
+        c.peers[p].state = .Connecting
+        c.changed = true
+    }
+    if c.peers[p].addrs.is_empty() {
+        c.dial_failed(peer, "no address known", now)
+        return
+    }
+    c.peers[p].dialing = true
+    c.peers[p].last_dial = .Some(now)
+    let addrs = c.peers[p].addrs.clone()
+    c.start_dial(peer, move addrs, now)
+}
+
+/// Dials an address without knowing which device is there (when discovery can't see it). Trust
+/// still needs the other side to allow it.
+pub fn Core.connect_addr(mut c: Core, addr: std.sys.SocketAddr, now: u64) {
+    if c.enabled { c.start_dial("", [addr], now) }
+}
+
+priv fn Core.start_dial(mut c: Core, peer: str, move addrs: Vec<std.sys.SocketAddr>, now: u64) {
+    let local = c.new_index()
+    let hs = NoiseHandshake.new(true, c.me.secret(), c.rng.key(), std.bytes.of_str(PROLOGUE))
+    let out = std.bytes.Bytes.new()
+    out.push_byte(PKT_HS1)
+    out.push_u32_le(local)
+    let pad: Vec<u8> = Vec.zeroed_u8(HS1_PAD)
+    if (try hs.write_message(pad, mut out)).is_err() { return }
+    let msg1 = out.into_vec()
+    for a in addrs { c.out.push(Packet { to: a, data: msg1.clone() }) }
+    c.dials.push(Dial { peer: peer.clone(), local, hs, addrs, msg1, started: now, last_sent: now })
+}
+
+/// The user allowed the device that asked to connect.
+pub fn Core.accept(mut c: Core, peer: str, now: u64) {
+    let .Some(p) = c.peer_at(peer) else { return }
+    let .Some(j) = c.session_at(c.peers[p].session) else { return }
+    if !c.sessions[j].accepted && !c.sessions[j].initiator { c.accept_session(j, now) }
+}
+
+/// The user said no to the device that asked to connect.
+pub fn Core.reject(mut c: Core, peer: str, now: u64) {
+    let .Some(p) = c.peer_at(peer) else { return }
+    let .Some(j) = c.session_at(c.peers[p].session) else { return }
+    if c.sessions[j].accepted || c.sessions[j].initiator { return }
+    c.sessions[j].send_ctrl(.Rejected { reason: "Declined" })
+    // Long enough for the refusal (and its resends) to get there.
+    c.sessions[j].close_at = .Some((now + 300 * MS, CLOSE_DECLINED))
+    c.peers[p].session = 0
+    c.peers[p].state = .Available
+    c.changed = true
+}
+
+/// Unpairs a device and drops its connection.
+pub fn Core.forget(mut c: Core, peer: str, now: u64) {
+    let .Some(p) = c.peer_at(peer) else { return }
+    c.peers[p].paired = false
+    c.peers[p].key = ""
+    if c.session_at(c.peers[p].session) is .Some(j) { let _ = c.end_session(j, CLOSE_FORGOTTEN, true, now) }
+    c.peers[p].session = 0
+    c.peers[p].state = .Available
+    c.events.push(.Unpaired { id: peer.clone() })
+    c.changed = true
+}
+
+/// Renames this device and tells connected peers.
+pub fn Core.set_name(mut c: Core, name: str) {
+    c.name = clip_name(name)
+    for j in 0..c.sessions.len() { if c.sessions[j].accepted { c.sessions[j].send_ctrl(.Name { name: c.name.clone() }) } }
+    c.changed = true
+}
+
+/// Says goodbye on every session, as when Relay quits.
+pub fn Core.close_all(mut c: Core, now: u64) {
+    for j in 0..c.sessions.len() {
+        if c.end_session(j, CLOSE_BYE, true, now) && c.peer_at(c.sessions[j].peer) is .Some(p) {
+            c.peers[p].state = if c.peers[p].paired { .Offline } else { .Available }
+        }
+    }
+    c.dials.clear()
+    c.answers.clear()
+    for i in 0..c.peers.len() { c.peers[i].dialing = false }
+    c.sessions.retain { s => !s.dead }
+}
+
+pub fn Core.set_enabled(mut c: Core, on: bool, now: u64) {
+    if !on && c.enabled { c.close_all(now) }
+    c.enabled = on
+    c.changed = true
+}
+
+/// Sends an application message to a connected peer.
+pub fn Core.send_message(mut c: Core, peer: str, kind: str, body: str) -> bool {
+    let .Some(j) = c.live_session(peer) else { return false }
+    c.sessions[j].send_ctrl(.App { kind: kind.clone(), body: body.clone() })
+    true
+}

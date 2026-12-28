@@ -1,0 +1,91 @@
+namespace net
+
+/// A small deterministic coin for simulated loss.
+@overflow(wrap)
+priv fn coin(mut state: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    state >> 33
+}
+
+priv fn body(i: u64) -> Vec<u8> { std.bytes.of_str("message $i") }
+
+test "messages arrive once and in order through loss and reordering" {
+    let a = Reliable.new()
+    let b = Reliable.new()
+    let total: u64 = 200
+    for i in 0..total { a.push(body(i)) }
+    let got: Vec<Vec<u8>> = []
+    let rng: u64 = 7
+    let now: u64 = 0
+    let rounds: u64 = 0
+    while (a.in_flight() > 0 || got.len() < total) && rounds < 5000 {
+        rounds += 1
+        now += 10_000_000
+        let batch = a.due(now, 50_000_000)
+        // Deliver in reverse order, dropping about a third.
+        let i = batch.len()
+        while i > 0 {
+            i -= 1
+            if coin(mut rng) % 3 != 0 {
+                let copy = batch[i].body.clone()
+                for m in move b.on_message(batch[i].seq, move copy) { got.push(m) }
+            }
+        }
+        if b.ack_due {
+            let (next, bits) = b.ack()
+            // Acks are lost too.
+            if coin(mut rng) % 4 != 0 { a.on_ack(next, bits) }
+        }
+    }
+    assert got.len() == total
+    for i in 0..total { assert got[i] == body(i) }
+    assert a.in_flight() == 0
+    assert a.resent > 0
+}
+
+test "an old or repeated message is not delivered again" {
+    let r = Reliable.new()
+    assert r.on_message(0, body(0)).len() == 1
+    assert r.on_message(0, body(0)).len() == 0
+    assert r.on_message(2, body(2)).len() == 0
+    assert r.on_message(2, body(2)).len() == 0
+    let (next, bits) = r.ack()
+    assert next == 1 && bits == 1
+    assert r.on_message(1, body(1)).len() == 2
+}
+
+test "selective acks spare what arrived" {
+    let a = Reliable.new()
+    for i in 0..5 { a.push(body(i)) }
+    let first = a.due(0, 50)
+    assert first.len() == 5
+    // 0 and 2 arrived, 1 did not.
+    a.on_ack(1, 1)
+    assert a.in_flight() == 3
+    let again = a.due(1000, 50)
+    assert again.len() == 3
+    assert again[0].seq == 1
+}
+
+test "sequence numbers compare across wrap-around" {
+    assert seq_before(0xffff_fff0, 3)
+    assert !seq_before(3, 0xffff_fff0)
+    assert !seq_before(5, 5)
+}
+
+test "the replay window refuses repeats and old counters" {
+    let w = Replay {}
+    assert w.mark(0)
+    assert !w.mark(0)
+    assert w.mark(5)
+    assert w.mark(3)
+    assert !w.mark(3)
+    assert w.mark(2000)
+    // 5 is now more than a window behind.
+    assert !w.fresh(5)
+    assert w.fresh(1500)
+    assert w.mark(1500)
+    assert !w.mark(1500)
+    assert w.fresh(1999)
+    assert !w.fresh(2000 - REPLAY_WINDOW - 1)
+}

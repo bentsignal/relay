@@ -1,0 +1,101 @@
+namespace net
+
+priv fn test_frame(seq: u32, key: bool) -> VideoFrame { VideoFrame { seq, key, data: [1, 2, 3] } }
+
+priv fn frame_seqs(out: Vec<VideoOut>) -> Vec<u32> {
+    let seqs: Vec<u32> = []
+    for o in out { if o is .Frame(f) { seqs.push(f.seq) } }
+    seqs
+}
+
+priv fn pieces_of(f: VideoFrame) -> Vec<Vec<u8>> {
+    let all: Vec<Vec<u8>> = []
+    for i in 0..video_pieces(f.data.len()) {
+        let m = std.bytes.Bytes.new()
+        video_message(f, i, mut m)
+        all.push(m.into_vec())
+    }
+    all
+}
+
+priv fn big_frame(seq: u32, len: u64) -> VideoFrame {
+    let data: Vec<u8> = []
+    for i in 0..len { data.push((i * 7 % 251).to_u8()) }
+    VideoFrame { stream: 3, seq, pts_us: 123456789, key: true, codec: .Hevc, width: 1920, height: 1080, data }
+}
+
+test "a large frame comes back together from its pieces in any order" {
+    let f = big_frame(9, 300_000)
+    let parts = pieces_of(f)
+    assert parts.len() == 300_000 / VIDEO_CHUNK + 1
+    for p in parts { assert p.len() <= MAX_PLAIN }
+    let a = Assembler {}
+    let got: Option<VideoFrame> = .None
+    // Odd pieces first, then even ones backwards.
+    let i: u64 = 1
+    while i < parts.len() {
+        assert a.push(parts[i], 0) is .None
+        i += 2
+    }
+    let j = parts.len()
+    while j > 0 {
+        j -= 1
+        if j % 2 == 0 && a.push(parts[j], 0) is .Some(g) { got = .Some(g) }
+    }
+    let .Some(g) = got else { assert false; return }
+    assert g == f
+}
+
+test "a repeated piece is not counted twice and a stale frame is dropped" {
+    let f = big_frame(1, 5000)
+    let parts = pieces_of(f)
+    let a = Assembler {}
+    assert a.push(parts[0], 0) is .None
+    assert a.push(parts[0], 0) is .None
+    // Long after the first piece, the frame is given up on.
+    assert a.push(parts[1], PIECE_WAIT + 1) is .None
+    assert a.incomplete == 1
+}
+
+test "a piece whose length disagrees with its header is refused" {
+    let f = big_frame(1, 5000)
+    let parts = pieces_of(f)
+    let bad = parts[0].clone()
+    bad.push(0)
+    assert parse_video_piece(bad) is .None
+    assert parse_video_piece(parts[0]) is .Some(_)
+}
+
+test "frames are put in order and wait for a keyframe" {
+    let r = Reorder {}
+    let out: Vec<VideoOut> = []
+    // No keyframe yet: dropped.
+    r.push(test_frame(1, false), 0, mut out)
+    assert out.len() == 0
+    r.push(test_frame(3, false), 0, mut out)
+    r.push(test_frame(2, true), 0, mut out)
+    assert frame_seqs(out) == [2, 3]
+    out.clear()
+    // 4 is missing.
+    r.push(test_frame(5, false), 0, mut out)
+    assert out.len() == 0
+    r.flush(GAP_WAIT + 10, mut out)
+    assert out.len() == 1
+    assert out[0] is .RequestKeyframe
+    out.clear()
+    r.push(test_frame(6, true), GAP_WAIT + 20, mut out)
+    assert frame_seqs(out) == [6]
+}
+
+test "a frame that arrives after it was skipped is dropped" {
+    let r = Reorder {}
+    let out: Vec<VideoOut> = []
+    r.push(test_frame(10, true), 0, mut out)
+    r.push(test_frame(12, true), 0, mut out)
+    r.flush(GAP_WAIT + 1, mut out)
+    assert frame_seqs(out) == [10, 12]
+    out.clear()
+    r.push(test_frame(11, false), GAP_WAIT + 2, mut out)
+    assert out.len() == 0
+    assert r.dropped == 2
+}

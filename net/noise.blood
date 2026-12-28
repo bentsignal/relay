@@ -1,0 +1,230 @@
+/// Noise_XX_25519_ChaChaPoly_SHA256 (the Noise Protocol Framework, revision 34): the handshake
+/// state, and the two transport keys it ends with.
+namespace net
+
+pub const NOISE_NAME: str = "Noise_XX_25519_ChaChaPoly_SHA256"
+/// Bytes a sealed message gains: the Poly1305 tag.
+pub const TAG_LEN: u64 = 16
+pub const KEY_LEN: u64 = 32
+
+@derive(Copy, Eq, Show)
+pub enum NoiseError {
+    /// A message shorter than the pattern needs.
+    Short
+    /// Authentication failed: the wrong key, or the bytes were changed.
+    BadTag
+    /// The other side's key was a low-order point.
+    BadKey
+    /// A message written or read out of turn.
+    OutOfTurn
+}
+
+/// The handshake in progress. XX: `-> e`, `<- e, ee, s, es`, `-> s, se`.
+pub struct NoiseHandshake {
+    priv initiator: bool
+    priv ck: [u8; 32]
+    priv h: [u8; 32]
+    priv k: [u8; 32]
+    priv has_k: bool
+    priv n: u64
+    priv s: [u8; 32]
+    priv s_pub: [u8; 32]
+    priv e: [u8; 32]
+    priv e_pub: [u8; 32]
+    priv rs: [u8; 32]
+    priv re: [u8; 32]
+    /// Messages handled so far (0 to 3).
+    priv step: u8
+}
+
+/// The keys a finished handshake leaves, from this side's point of view.
+@derive(Copy)
+pub struct NoiseKeys {
+    pub send: [u8; 32]
+    pub recv: [u8; 32]
+    /// The handshake hash, the same on both sides.
+    pub hash: [u8; 32]
+}
+
+/// The ChaCha20-Poly1305 nonce for counter `n`: four zero bytes, then `n` little-endian.
+pub fn noise_nonce(n: u64) -> [u8; 12] {
+    let out: [u8; 12] = [0; 12]
+    for i in 0..8 { out[4 + i] = (n >> (8 * i)).to_u8() }
+    out
+}
+
+/// Appends `plain` sealed under `key` with counter `n`.
+pub fn noise_seal(key: [u8; 32], n: u64, ad: [u8], plain: [u8], mut out: std.bytes.Bytes) {
+    let _ = try std.crypto.chacha20_poly1305_seal(key, noise_nonce(n), ad, plain, mut out)
+}
+
+/// Appends what `sealed` opens to, or fails `BadTag`.
+pub fn noise_open(key: [u8; 32], n: u64, ad: [u8], sealed: [u8], mut out: std.bytes.Bytes) fails { NoiseError } {
+    try { std.crypto.chacha20_poly1305_open(key, noise_nonce(n), ad, sealed, mut out)? } catch {
+        std.crypto.AeadOpenError.BadTag | std.crypto.AeadOpenError.InputTooLong => fail NoiseError.BadTag
+    }
+}
+
+/// HKDF as Noise defines it, two outputs.
+priv fn noise_hkdf(ck: [u8; 32], ikm: [u8]) -> ([u8; 32], [u8; 32]) {
+    let temp = std.crypto.hmac_sha256(ck, ikm)
+    let one: [u8; 1] = [1]
+    let o1 = std.crypto.hmac_sha256(temp, one)
+    let m = std.bytes.Bytes.with_capacity(33)
+    m.push_bytes(o1)
+    m.push_byte(2)
+    let o2 = std.crypto.hmac_sha256(temp, m)
+    (o1, o2)
+}
+
+priv fn noise_dh(private: [u8; 32], public: [u8; 32]) -> [u8; 32] fails { NoiseError } {
+    try { std.crypto.x25519_shared(private, public)? } catch { std.crypto.X25519Error.LowOrderPoint => fail NoiseError.BadKey }
+}
+
+priv fn array32(b: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = b[i] }
+    out
+}
+
+/// Starts a handshake with static key `s` and ephemeral key `e` (private halves).
+pub fn NoiseHandshake.new(initiator: bool, s: [u8; 32], e: [u8; 32], prologue: [u8]) -> NoiseHandshake {
+    // The name is exactly 32 bytes, so it is `h` as it stands.
+    let h = array32(std.bytes.of_str(NOISE_NAME))
+    let hs = NoiseHandshake {
+        initiator, ck: h, h, k: [0; 32], has_k: false, n: 0,
+        s, s_pub: std.crypto.x25519_public(s), e, e_pub: std.crypto.x25519_public(e),
+        rs: [0; 32], re: [0; 32], step: 0,
+    }
+    hs.mix_hash(prologue)
+    hs
+}
+
+pub fn NoiseHandshake.mix_hash(mut hs: NoiseHandshake, data: [u8]) {
+    let d = std.crypto.Sha256.new()
+    d.update(hs.h)
+    d.update(data)
+    hs.h = d.finish()
+}
+
+pub fn NoiseHandshake.mix_key(mut hs: NoiseHandshake, ikm: [u8]) {
+    let (ck, k) = noise_hkdf(hs.ck, ikm)
+    hs.ck = ck
+    hs.k = k
+    hs.has_k = true
+    hs.n = 0
+}
+
+pub fn NoiseHandshake.encrypt_and_hash(mut hs: NoiseHandshake, plain: [u8], mut out: std.bytes.Bytes) {
+    let at = out.len()
+    if hs.has_k {
+        noise_seal(hs.k, hs.n, hs.h, plain, mut out)
+        hs.n += 1
+    } else {
+        out.push_bytes(plain)
+    }
+    hs.mix_hash(out.view_of()[at..])
+}
+
+pub fn NoiseHandshake.decrypt_and_hash(mut hs: NoiseHandshake, ct: [u8], mut out: std.bytes.Bytes) fails { NoiseError } {
+    if hs.has_k {
+        noise_open(hs.k, hs.n, hs.h, ct, mut out)?
+        hs.n += 1
+    } else {
+        out.push_bytes(ct)
+    }
+    hs.mix_hash(ct)
+}
+
+/// True once all three messages are through.
+pub fn NoiseHandshake.is_done(hs: NoiseHandshake) -> bool { hs.step == 3 }
+
+/// Whether this side should write the next message.
+pub fn NoiseHandshake.writes_next(hs: NoiseHandshake) -> bool {
+    if hs.initiator { hs.step == 0 || hs.step == 2 } else { hs.step == 1 }
+}
+
+/// The other side's static public key, once its `s` message has been read.
+pub fn NoiseHandshake.remote_static(hs: NoiseHandshake) -> [u8; 32] { hs.rs }
+
+pub fn NoiseHandshake.static_public(hs: NoiseHandshake) -> [u8; 32] { hs.s_pub }
+
+/// Writes the next handshake message, `payload` inside it, onto `out`.
+pub fn NoiseHandshake.write_message(mut hs: NoiseHandshake, payload: [u8], mut out: std.bytes.Bytes) fails { NoiseError } {
+    if !hs.writes_next() { fail NoiseError.OutOfTurn }
+    match hs.step {
+        0 => {
+            // -> e
+            out.push_bytes(hs.e_pub)
+            hs.mix_hash(hs.e_pub)
+        }
+        1 => {
+            // <- e, ee, s, es
+            out.push_bytes(hs.e_pub)
+            hs.mix_hash(hs.e_pub)
+            hs.mix_key(noise_dh(hs.e, hs.re)?)
+            hs.encrypt_and_hash(hs.s_pub, mut out)
+            hs.mix_key(noise_dh(hs.s, hs.re)?)
+        }
+        _ => {
+            // -> s, se
+            hs.encrypt_and_hash(hs.s_pub, mut out)
+            hs.mix_key(noise_dh(hs.s, hs.re)?)
+        }
+    }
+    hs.encrypt_and_hash(payload, mut out)
+    hs.step += 1
+}
+
+/// Reads the next handshake message, appending its payload to `payload`.
+pub fn NoiseHandshake.read_message(mut hs: NoiseHandshake, msg: [u8], mut payload: std.bytes.Bytes) fails { NoiseError } {
+    if hs.writes_next() || hs.step >= 3 { fail NoiseError.OutOfTurn }
+    let at: u64 = 0
+    match hs.step {
+        0 => {
+            // -> e
+            if msg.len() < 32 { fail NoiseError.Short }
+            hs.re = array32(msg[0..32])
+            hs.mix_hash(hs.re)
+            at = 32
+        }
+        1 => {
+            // <- e, ee, s, es
+            if msg.len() < 32 + 48 + TAG_LEN { fail NoiseError.Short }
+            hs.re = array32(msg[0..32])
+            hs.mix_hash(hs.re)
+            hs.mix_key(noise_dh(hs.e, hs.re)?)
+            let rs = std.bytes.Bytes.with_capacity(32)
+            hs.decrypt_and_hash(msg[32..80], mut rs)?
+            hs.rs = array32(rs.view_of())
+            hs.mix_key(noise_dh(hs.e, hs.rs)?)
+            at = 80
+        }
+        _ => {
+            // -> s, se
+            if msg.len() < 48 + TAG_LEN { fail NoiseError.Short }
+            let rs = std.bytes.Bytes.with_capacity(32)
+            hs.decrypt_and_hash(msg[0..48], mut rs)?
+            hs.rs = array32(rs.view_of())
+            hs.mix_key(noise_dh(hs.e, hs.rs)?)
+            at = 48
+        }
+    }
+    hs.decrypt_and_hash(msg[at..], mut payload)?
+    hs.step += 1
+}
+
+/// The transport keys of a finished handshake.
+pub fn NoiseHandshake.split(hs: NoiseHandshake) -> NoiseKeys {
+    let empty: [u8; 0] = []
+    let (k1, k2) = noise_hkdf(hs.ck, empty)
+    if hs.initiator { NoiseKeys { send: k1, recv: k2, hash: hs.h } } else { NoiseKeys { send: k2, recv: k1, hash: hs.h } }
+}
+
+/// Wipes the private keys; call when the handshake is done or dropped.
+pub fn NoiseHandshake.wipe(mut hs: NoiseHandshake) {
+    std.mem.volatile_zero(mut hs.e)
+    std.mem.volatile_zero(mut hs.s)
+    std.mem.volatile_zero(mut hs.k)
+    std.mem.volatile_zero(mut hs.ck)
+}

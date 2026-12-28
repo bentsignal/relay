@@ -1,0 +1,267 @@
+/// Finds other Relay devices: mDNS (`_relay._udp.local`) plus a UDP beacon on port 47801 as a
+/// fallback for networks that filter multicast. The beacon goes to the broadcast addresses and to
+/// a multicast group of Relay's own, since sending a broadcast needs `SO_BROADCAST`, which
+/// `std.sys.Net` can't set (see `SocketOptions`). Pure, like `Core`: datagrams in, `Packet`s out.
+namespace net
+
+pub const SERVICE: str = "_relay._udp.local"
+pub const BEACON_PORT: u16 = 47801
+pub const MDNS_PORT: u16 = 5353
+pub const BEACON_EVERY: u64 = 2 * SEC
+pub const QUERY_EVERY: u64 = 5 * SEC
+
+/// The mDNS group, 224.0.0.251.
+pub fn mdns_group() -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_octets([224, 0, 0, 251]) }
+/// Relay's own beacon group, 239.255.71.80 (administratively scoped, so it stays on the LAN).
+pub fn beacon_group() -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_octets([239, 255, 71, 80]) }
+
+/// What the beacon says, as JSON. `relay` is the protocol, so the Rust version's beacons (1) are passed over.
+@derive(Eq, std.Json)
+pub struct Announce {
+    pub relay: u32
+    pub id: str
+    pub name: str
+    pub platform: str
+    pub version: str
+    pub port: u16
+}
+
+pub struct Discovery {
+    pub me: Announce
+    /// This machine's IPv4 addresses, for the broadcast targets and mDNS address records.
+    pub locals: Vec<std.sys.Ipv4Addr> = []
+    pub last_beacon: Option<u64> = .None
+    pub last_query: Option<u64> = .None
+    pub beacon_out: Vec<Packet> = []
+    pub mdns_out: Vec<Packet> = []
+    pub found: Vec<Seen> = []
+    pub beacon_on: bool = true
+    pub mdns_on: bool = true
+}
+
+pub fn Discovery.new(id: str, name: str, platform: proto.Platform, version: str, port: u16) -> Discovery {
+    Discovery { me: Announce { relay: NET_PROTOCOL, id: id.clone(), name: name.clone(), platform: platform_text(platform), version: version.clone(), port } }
+}
+
+/// Where beacons go: Relay's group, the broadcast address, and each interface's /24 broadcast.
+pub fn Discovery.targets(d: Discovery) -> Vec<std.sys.SocketAddr> {
+    let out: Vec<std.sys.SocketAddr> = [
+        std.sys.SocketAddr.v4(beacon_group(), BEACON_PORT),
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0xffff_ffff), BEACON_PORT),
+    ]
+    for ip in d.locals {
+        let o = ip.octets()
+        if o[0] == 127 { continue }
+        let b = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([o[0], o[1], o[2], 255]), BEACON_PORT)
+        if !out.contains(b) { out.push(b) }
+    }
+    out
+}
+
+pub fn Discovery.tick(mut d: Discovery, now: u64) {
+    let beacon_due = if d.last_beacon is .Some(t) { now >= t + BEACON_EVERY } else { true }
+    if d.beacon_on && beacon_due {
+        d.last_beacon = .Some(now)
+        let body = std.bytes.of_str(std.json.encode(d.me))
+        for t in d.targets() { d.beacon_out.push(Packet { to: t, data: body.clone() }) }
+    }
+    let query_due = if d.last_query is .Some(t) { now >= t + QUERY_EVERY } else { true }
+    if d.mdns_on && query_due {
+        d.last_query = .Some(now)
+        d.mdns_out.push(Packet { to: std.sys.SocketAddr.v4(mdns_group(), MDNS_PORT), data: mdns_query() })
+    }
+}
+
+pub fn Discovery.set_name(mut d: Discovery, name: str) {
+    d.me.name = name.clone()
+    // Tell the network at once.
+    d.last_beacon = .None
+    if d.mdns_on { d.mdns_out.push(Packet { to: std.sys.SocketAddr.v4(mdns_group(), MDNS_PORT), data: d.mdns_answer(0) }) }
+}
+
+/// Takes in a beacon datagram.
+pub fn Discovery.on_beacon(mut d: Discovery, from: std.sys.SocketAddr, data: [u8]) {
+    let text = std.text.from_utf8_lossy(data)
+    let .Some(a) = (try std.json.decode<Announce>(text)).ok() else { return }
+    if a.relay != NET_PROTOCOL || a.id == d.me.id || a.port == 0 { return }
+    d.found.push(Seen { id: a.id.clone(), name: a.name.clone(), platform: parse_platform(a.platform), version: a.version.clone(), addr: from.with_port(a.port) })
+}
+
+// ------------------------------------------------------------------ mDNS
+
+priv const TYPE_A: u16 = 1
+priv const TYPE_PTR: u16 = 12
+priv const TYPE_TXT: u16 = 16
+priv const TYPE_SRV: u16 = 33
+priv const TYPE_ANY: u16 = 255
+priv const TTL: u32 = 120
+
+priv fn push_u16_be(mut b: std.bytes.Bytes, v: u16) {
+    b.push_byte((v >> 8).to_u8())
+    b.push_byte(v.to_u8())
+}
+
+priv fn push_u32_be(mut b: std.bytes.Bytes, v: u32) {
+    push_u16_be(mut b, (v >> 16).to_u16())
+    push_u16_be(mut b, v.to_u16())
+}
+
+priv fn be16(b: [u8], at: u64) -> u16 { (b[at].to_u16() << 8) | b[at + 1].to_u16() }
+
+/// A dotted name as DNS labels, uncompressed.
+priv fn push_name(mut b: std.bytes.Bytes, name: str) {
+    for label in name.split(".") {
+        if label.len() == 0 { continue }
+        let n = std.num.min(label.len(), 63)
+        b.push_byte(n.to_u8())
+        b.push_bytes(std.bytes.of_str(label)[0..n])
+    }
+    b.push_byte(0)
+}
+
+/// Reads the name at `at`, following compression pointers. Answers the name and where the
+/// record goes on.
+pub fn read_name(m: [u8], at: u64) -> Option<(str, u64)> {
+    let name = ""
+    let pos = at
+    let next: Option<u64> = .None
+    for _ in 0..128 {
+        if pos >= m.len() { return .None }
+        let n = m[pos].to_u64()
+        if n == 0 {
+            return .Some((name, next ?? pos + 1))
+        }
+        if n & 0xc0 == 0xc0 {
+            if pos + 1 >= m.len() { return .None }
+            if next is .None { next = .Some(pos + 2) }
+            pos = ((n & 0x3f) << 8) | m[pos + 1].to_u64()
+            continue
+        }
+        if pos + 1 + n > m.len() { return .None }
+        if name.len() > 0 { name.push(".") }
+        name.push(std.text.from_utf8_lossy(m[pos + 1..pos + 1 + n]))
+        pos += 1 + n
+    }
+    .None
+}
+
+/// A query for Relay devices.
+pub fn mdns_query() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for v in [0u16, 0, 1, 0, 0, 0] { push_u16_be(mut b, v) }
+    push_name(mut b, SERVICE)
+    push_u16_be(mut b, TYPE_PTR)
+    push_u16_be(mut b, 1)
+    b.into_vec()
+}
+
+priv fn push_record(mut b: std.bytes.Bytes, name: str, kind: u16, flush: bool, data: [u8]) {
+    push_name(mut b, name)
+    push_u16_be(mut b, kind)
+    push_u16_be(mut b, if flush { 0x8001 } else { 1 })
+    push_u32_be(mut b, TTL)
+    push_u16_be(mut b, data.len().to_u16())
+    b.push_bytes(data)
+}
+
+/// This device's records: PTR, SRV, TXT and an address record per interface.
+pub fn Discovery.mdns_answer(d: Discovery, id: u16) -> Vec<u8> {
+    let instance = "${d.me.id}.$SERVICE"
+    let host = "relay-${d.me.id}.local"
+    let addrs: Vec<std.sys.Ipv4Addr> = []
+    for ip in d.locals { if ip.octets()[0] != 127 { addrs.push(ip) } }
+    let b = std.bytes.Bytes.new()
+    for v in [id, 0x8400, 0, (3 + addrs.len()).to_u16(), 0, 0] { push_u16_be(mut b, v) }
+    let ptr = std.bytes.Bytes.new()
+    push_name(mut ptr, instance)
+    push_record(mut b, SERVICE, TYPE_PTR, false, ptr.view_of())
+    let srv = std.bytes.Bytes.new()
+    for v in [0u16, 0, d.me.port] { push_u16_be(mut srv, v) }
+    push_name(mut srv, host)
+    push_record(mut b, instance, TYPE_SRV, true, srv.view_of())
+    let txt = std.bytes.Bytes.new()
+    for kv in ["id=${d.me.id}", "name=${d.me.name}", "platform=${d.me.platform}", "version=${d.me.version}", "proto=${d.me.relay}"] {
+        let bytes = std.bytes.of_str(kv)
+        let n = std.num.min(bytes.len(), 255)
+        txt.push_byte(n.to_u8())
+        txt.push_bytes(bytes[0..n])
+    }
+    push_record(mut b, instance, TYPE_TXT, true, txt.view_of())
+    for ip in addrs { push_record(mut b, host, TYPE_A, true, ip.octets()) }
+    b.into_vec()
+}
+
+/// Takes in an mDNS datagram: answers a query for Relay devices, and notes devices in answers.
+pub fn Discovery.on_mdns(mut d: Discovery, from: std.sys.SocketAddr, m: [u8]) {
+    if m.len() < 12 { return }
+    let id = be16(m, 0)
+    let flags = be16(m, 2)
+    let questions = be16(m, 4).to_u64()
+    let records = be16(m, 6).to_u64() + be16(m, 8).to_u64() + be16(m, 10).to_u64()
+    let at: u64 = 12
+    let asked = false
+    for _ in 0..questions {
+        let .Some((name, next)) = read_name(m, at) else { return }
+        if next + 4 > m.len() { return }
+        let kind = be16(m, next)
+        if name.lower() == SERVICE && (kind == TYPE_PTR || kind == TYPE_ANY) { asked = true }
+        at = next + 4
+    }
+    if flags & 0x8000 == 0 {
+        if asked && d.mdns_on {
+            // A one-shot query from another port wants a direct answer.
+            let to = if from.port() == MDNS_PORT { std.sys.SocketAddr.v4(mdns_group(), MDNS_PORT) } else { from }
+            d.mdns_out.push(Packet { to, data: d.mdns_answer(if from.port() == MDNS_PORT { 0 } else { id }) })
+        }
+        return
+    }
+    // An answer: gather each instance's port and TXT pairs.
+    let ports: Vec<(str, u16)> = []
+    let texts: Vec<(str, Vec<str>)> = []
+    for _ in 0..records {
+        let .Some((name, next)) = read_name(m, at) else { break }
+        if next + 10 > m.len() { break }
+        let kind = be16(m, next)
+        let len = be16(m, next + 8).to_u64()
+        let data = next + 10
+        if data + len > m.len() { break }
+        let lower = name.lower()
+        if lower.ends_with(".$SERVICE") {
+            if kind == TYPE_SRV && len >= 6 { ports.push((lower.clone(), be16(m, data + 4))) }
+            if kind == TYPE_TXT {
+                let pairs: Vec<str> = []
+                let k = data
+                while k < data + len {
+                    let n = m[k].to_u64()
+                    if k + 1 + n > data + len { break }
+                    pairs.push(std.text.from_utf8_lossy(m[k + 1..k + 1 + n]))
+                    k += 1 + n
+                }
+                texts.push((lower.clone(), pairs))
+            }
+        }
+        at = data + len
+    }
+    for t in texts {
+        let found_id = txt_value(t.1, "id")
+        if found_id == "" || found_id == d.me.id || txt_value(t.1, "proto") != "${NET_PROTOCOL}" { continue }
+        for p in ports {
+            if p.0 == t.0 && p.1 != 0 {
+                d.found.push(Seen {
+                    id: found_id.clone(), name: txt_value(t.1, "name"), platform: parse_platform(txt_value(t.1, "platform")),
+                    version: txt_value(t.1, "version"), addr: from.with_port(p.1),
+                })
+            }
+        }
+    }
+}
+
+priv fn txt_value(pairs: Vec<str>, key: str) -> str {
+    for p in pairs {
+        if p.starts_with("$key=") {
+            let v: str = p[key.len() + 1..]
+            return v.clone()
+        }
+    }
+    ""
+}

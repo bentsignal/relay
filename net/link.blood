@@ -1,0 +1,222 @@
+/// Time passing: resends, pings, timeouts, reconnecting paired devices, link health, and the
+/// picture of the network the engine shows.
+namespace net
+
+/// Something discovery heard.
+@derive(Eq)
+pub struct Seen {
+    pub id: str
+    pub name: str
+    pub platform: proto.Platform = .Other
+    pub version: str = ""
+    pub addr: std.sys.SocketAddr
+}
+
+/// Folds in a device discovery found.
+pub fn Core.saw(mut c: Core, s: Seen, now: u64) {
+    if s.id == c.me.id || s.id.len() != ID_LEN { return }
+    let p = c.ensure_peer(s.id)
+    if c.peers[p].last_seen is .None { c.changed = true }
+    c.peers[p].last_seen = .Some(now)
+    let name = clip_name(s.name)
+    if c.peers[p].session == 0 && c.peers[p].name != name {
+        c.peers[p].name = name
+        c.changed = true
+    }
+    c.peers[p].platform = s.platform
+    c.peers[p].version = clip_name(s.version)
+    c.note_addr(p, s.addr)
+    if c.peers[p].state == .Offline {
+        c.peers[p].state = .Available
+        c.changed = true
+    }
+}
+
+/// Runs whatever is due at `now`. Call it often (every few milliseconds).
+pub fn Core.tick(mut c: Core, now: u64) {
+    let k: u64 = 0
+    while k < c.dials.len() {
+        if now >= c.dials[k].started + DIAL_TIMEOUT {
+            let .Ok(d) = try c.dials.remove(k) else { break }
+            if d.peer != "" { c.dial_failed(d.peer, "timed out", now) }
+            continue
+        }
+        if now >= c.dials[k].last_sent + HS1_RESEND {
+            c.dials[k].last_sent = now
+            for a in c.dials[k].addrs { c.out.push(Packet { to: a, data: c.dials[k].msg1.clone() }) }
+        }
+        k += 1
+    }
+    c.answers.retain { a => now < a.started + ANSWER_LIFE }
+    for j in 0..c.sessions.len() { c.tick_session(j, now) }
+    c.sessions.retain { s => !s.dead }
+    if now >= c.last_video + 30 * MS {
+        c.last_video = now
+        c.flush_video(now)
+    }
+    if now >= c.last_slow + SEC {
+        c.last_slow = now
+        c.housekeeping(now)
+    }
+}
+
+priv fn Core.tick_session(mut c: Core, j: u64, now: u64) {
+    if c.sessions[j].dead { return }
+    let peer = c.sessions[j].peer.clone()
+    if c.sessions[j].initiator && !c.sessions[j].confirmed {
+        if now >= c.sessions[j].created + CONFIRM_TIMEOUT {
+            if c.end_session(j, CLOSE_BYE, false, now) && c.peer_at(peer) is .Some(p) { c.peers[p].state = .Connecting }
+            c.dial_failed(peer, "timed out", now)
+        } else if now >= c.sessions[j].last_hs3 + HS3_RESEND {
+            c.sessions[j].last_hs3 = now
+            c.out.push(Packet { to: c.sessions[j].addr, data: c.sessions[j].hs3.clone() })
+        }
+        return
+    }
+    if c.sessions[j].close_at is .Some((t, reason)) && now >= t {
+        let _ = c.end_session(j, reason, true, now)
+        return
+    }
+    if now >= c.sessions[j].last_recv + IDLE_LIMIT {
+        let accepted = c.sessions[j].accepted
+        let initiator = c.sessions[j].initiator
+        if !c.end_session(j, CLOSE_BYE, false, now) { return }
+        let .Some(p) = c.peer_at(peer) else { return }
+        if accepted {
+            c.peers[p].state = .Lost("Stopped responding")
+            c.peers[p].lost_at = .Some(now)
+        } else if initiator {
+            c.peers[p].state = .Connecting
+            c.dial_failed(peer, "timed out", now)
+        } else {
+            c.peers[p].state = .Available
+        }
+        c.changed = true
+        return
+    }
+    if now >= c.sessions[j].last_ping + PING_EVERY {
+        c.sessions[j].last_ping = now
+        c.send_small(j, MSG_PING, now)
+    }
+    for d in move c.sessions[j].flush(now) { c.out.push(Packet { to: c.sessions[j].addr, data: d }) }
+    if !c.sessions[j].accepted {
+        if c.sessions[j].initiator && now >= c.sessions[j].created + REQUEST_TIMEOUT {
+            if c.end_session(j, CLOSE_BYE, true, now) && c.peer_at(peer) is .Some(p) { c.peers[p].state = .Refused("No answer") }
+        } else if !c.sessions[j].initiator && c.sessions[j].close_at is .None && now >= c.sessions[j].created + DECIDE_TIMEOUT {
+            c.reject(peer, now)
+        }
+    }
+}
+
+/// Once a second: devices leaving the network, paired devices reconnecting, link figures.
+priv fn Core.housekeeping(mut c: Core, now: u64) {
+    let to_dial: Vec<str> = []
+    for i in 0..c.peers.len() {
+        let recent = c.peers[i].recent(now)
+        let connected = c.peers[i].session != 0
+        if !connected && !recent && c.peers[i].last_seen is .Some(_) {
+            if c.peers[i].paired {
+                if !(c.peers[i].state is .Offline | .Lost { .. }) {
+                    c.peers[i].state = .Offline
+                    c.changed = true
+                }
+            } else {
+                c.peers[i].last_seen = .None
+                c.changed = true
+            }
+        }
+        // Paired devices reconnect on their own, also at their last known address when discovery
+        // can't see them. The lower ID dials; the other steps in if that hasn't happened for a while.
+        // Both ends dialing also gets through firewalls that only admit replies.
+        let reachable = recent || !c.peers[i].addrs.is_empty()
+        let wait = if recent { 2 * SEC } else { 5 * SEC }
+        let due = if c.peers[i].last_dial is .Some(t) { now > t + wait } else { true }
+        if c.enabled && c.peers[i].paired && !connected && !c.peers[i].dialing && reachable && due && !(c.peers[i].state is .Refused { .. }) {
+            let waited = if c.peers[i].lost_at is .Some(t) { now > t + 6 * SEC } else { true }
+            if c.me.id < c.peers[i].id || waited || !recent {
+                c.peers[i].last_dial = .Some(now)
+                to_dial.push(c.peers[i].id.clone())
+            }
+        }
+    }
+    for id in to_dial { c.connect(id, now) }
+    for j in 0..c.sessions.len() { if c.sessions[j].accepted && !c.sessions[j].dead { c.link_figures(j, now) } }
+}
+
+/// Works out one live link's figures, tells the peer about the audio it sends us, and marks the
+/// link degraded or live.
+priv fn Core.link_figures(mut c: Core, j: u64, now: u64) {
+    let .Some(p) = c.peer_at(c.sessions[j].peer) else { return }
+    if c.peers[p].session != c.sessions[j].local { return }
+    let dt = std.num.max(now - c.sessions[j].mark_at, MS).to_f64() / SEC.to_f64()
+    let st = c.peers[p].stats
+    st.rtt_ms = (c.sessions[j].srtt.to_f64() / MS.to_f64()).to_f32()
+    st.send_kbps = ((c.sessions[j].bytes_sent - c.sessions[j].mark_sent).to_f64() * 8.0 / 1000.0 / dt).to_f32()
+    st.recv_kbps = ((c.sessions[j].bytes_recv - c.sessions[j].mark_recv).to_f64() * 8.0 / 1000.0 / dt).to_f32()
+    // Loss on the way here: counters skipped since the last look.
+    let expected = c.sessions[j].replay.top - c.sessions[j].mark_top
+    let got = c.sessions[j].replay.accepted - c.sessions[j].mark_accepted
+    let loss: f32 = if expected > got { ((expected - got).to_f64() * 100.0 / expected.to_f64()).to_f32() } else { 0.0 }
+    c.sessions[j].mark_top = c.sessions[j].replay.top
+    c.sessions[j].mark_accepted = c.sessions[j].replay.accepted
+    c.sessions[j].mark_sent = c.sessions[j].bytes_sent
+    c.sessions[j].mark_recv = c.sessions[j].bytes_recv
+    c.sessions[j].mark_at = now
+    let jitter: f32 = 0.0
+    for k in 0..c.sessions[j].audio.len() {
+        let a = c.sessions[j].audio[k].stream
+        let total = std.num.max(c.sessions[j].audio[k].received + c.sessions[j].audio[k].lost, 1)
+        let stream_loss = (c.sessions[j].audio[k].lost.to_f64() * 100.0 / total.to_f64()).to_f32()
+        let stream_jitter = c.sessions[j].audio[k].jitter_ms()
+        loss = std.num.max(loss, stream_loss)
+        jitter = std.num.max(jitter, stream_jitter)
+        c.sessions[j].send_ctrl(.Report { stream: a, loss_pct: stream_loss, jitter_ms: stream_jitter })
+        c.sessions[j].audio[k].received = 0
+        c.sessions[j].audio[k].lost = 0
+    }
+    for r in c.peers[p].reports {
+        loss = std.num.max(loss, r.1)
+        jitter = std.num.max(jitter, r.2)
+    }
+    st.loss_pct = st.loss_pct * 0.5 + loss * 0.5
+    st.jitter_ms = jitter
+    st.buffer_ms = c.peers[p].buffer_ms
+    st.glitches = c.peers[p].glitches
+    c.peers[p].stats = st
+    let next: proto.LinkState = if st.loss_pct > 3.0 {
+        .Degraded("Losing audio (${std.f32.round(st.loss_pct).to_u64()}% packet loss)")
+    } else if st.rtt_ms > 80.0 {
+        .Degraded("Slow link (${std.f32.round(st.rtt_ms).to_u64()} ms)")
+    } else { .Live }
+    if c.peers[p].state is .Live | .Degraded { .. } { c.peers[p].state = next }
+    c.changed = true
+}
+
+pub fn PeerEntry.to_proto(p: PeerEntry) -> proto.Peer {
+    let addresses: Vec<str> = []
+    for a in p.addrs { addresses.push(a.text()) }
+    proto.Peer {
+        id: p.id.clone(), name: p.name.clone(), platform: p.platform, version: p.version.clone(), paired: p.paired,
+        state: p.state.clone(), addresses, stats: p.stats, incoming: p.incoming.clone(),
+    }
+}
+
+/// The network as the engine shows it: paired devices first, then by name.
+pub fn Core.network(c: Core) -> proto.Network {
+    let peers: Vec<proto.Peer> = []
+    for p in c.peers {
+        if p.paired || p.last_seen is .Some(_) || p.session != 0 { peers.push(p.to_proto()) }
+    }
+    peers.sort_by { a, b =>
+        if a.paired != b.paired { if a.paired { Ordering.Less } else { Ordering.Greater } } else { std.bytes.cmp(a.name, b.name) }
+    }
+    proto.Network {
+        this_id: c.me.id.clone(), this_name: c.name.clone(), enabled: c.enabled, problem: c.problem.clone(),
+        port: c.port, peers, firewall_blocked: c.firewall_blocked,
+    }
+}
+
+pub fn Core.link_state(c: Core, peer: str) -> Option<proto.LinkState> {
+    let .Some(p) = c.peer_at(peer) else { return .None }
+    .Some(c.peers[p].state.clone())
+}

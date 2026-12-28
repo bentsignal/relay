@@ -1,0 +1,98 @@
+/// A device's lasting identity: a static X25519 key kept in the data folder. Its ID is the start
+/// of the hex SHA-256 of the public key, 16 characters like the Rust version's.
+namespace net
+
+/// Hex characters in a device ID (8 bytes of the hash).
+pub const ID_LEN: u64 = 16
+/// The key's file in the data folder. Not the Rust version's `identity.key`, which stays put.
+pub const KEY_FILE: str = "noise.key"
+
+pub struct Identity {
+    pub id: str
+    pub public: [u8; 32]
+    priv secret: [u8; 32]
+}
+
+/// The device ID of a public key.
+pub fn id_of_key(public: [u8; 32]) -> str {
+    let digest = std.crypto.sha256(public)
+    std.enc.hex_str(digest[0..8])
+}
+
+pub fn Identity.from_secret(secret: [u8; 32]) -> Identity {
+    let public = std.crypto.x25519_public(secret)
+    Identity { id: id_of_key(public), public, secret }
+}
+
+pub fn Identity.secret(i: Identity) -> [u8; 32] { i.secret }
+
+priv fn random_io(n: u64) -> Vec<u8> needs { std.sys.Random } fails { std.sys.IoError } {
+    try { std.sys.Random.bytes(n)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "random") }
+}
+
+/// 32 bytes from the system's random source.
+pub fn random32() -> [u8; 32] needs { std.sys.Random } fails { std.sys.IoError } {
+    let v = random_io(32)?
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = v[i] }
+    out
+}
+
+/// Reads the key in `dir`, or makes one and saves it there.
+pub fn Identity.load_or_create(dir: str) -> Identity needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let path = std.path.join(dir, KEY_FILE)
+    // A missing file means a new device. Any other read failure fails, so a key is never
+    // replaced (and every pairing lost) because of a passing error.
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => "",
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path },
+    }
+    if text.len() > 0 {
+        let key: [u8; 32] = [0; 32]
+        let n = try { std.enc.hex_decode(text.trim(), mut key)? } catch { std.Malformed { .. } => 0 }
+        if n != 32 { fail std.sys.IoError { kind: .Invalid, path } }
+        return Identity.from_secret(key)
+    }
+    let secret = random32()?
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(path, "${std.enc.hex_32(secret)}\n")?
+    Identity.from_secret(secret)
+}
+
+/// A ChaCha20 keystream used as the random source for ephemeral keys and session numbers, seeded
+/// once from the system so the protocol core needs no services.
+pub struct Drbg {
+    priv key: [u8; 32]
+    priv block: u64
+    priv buf: [u8; 64]
+    priv used: u64 = 64
+}
+
+pub fn Drbg.new(seed: [u8; 32]) -> Drbg { Drbg { key: seed, block: 0, buf: [0; 64] } }
+
+priv fn drbg_byte(mut d: Drbg) -> u8 {
+    if d.used >= 64 {
+        let nonce: [u8; 12] = [0; 12]
+        for i in 0..4 { nonce[4 + i] = (d.block >> (32 + 8 * i)).to_u8() }
+        std.crypto.chacha20_block(d.key, d.block.to_u32(), nonce, mut d.buf)
+        d.block += 1
+        d.used = 0
+    }
+    let b = d.buf[d.used]
+    d.buf[d.used] = 0
+    d.used += 1
+    b
+}
+
+pub fn Drbg.key(mut d: Drbg) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = drbg_byte(mut d) }
+    out
+}
+
+pub fn Drbg.next_u32(mut d: Drbg) -> u32 {
+    let v: u32 = 0
+    for _ in 0..4 { v = (v << 8) | drbg_byte(mut d).to_u32() }
+    v
+}

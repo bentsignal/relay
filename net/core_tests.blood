@@ -1,0 +1,236 @@
+namespace net
+
+priv fn addr_a() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(41000) }
+priv fn addr_b() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(42000) }
+
+priv fn core_of(seed: u8, name: str) -> Core {
+    let d = Drbg.new([seed; 32])
+    let me = Identity.from_secret(d.key())
+    Core.new(move me, d.key(), name, "1.0")
+}
+
+/// A simulated network between two cores.
+priv struct Wire {
+    now: u64 = 0
+    /// Drop one datagram in `loss` (0: none).
+    loss: u64 = 0
+    rng: u64 = 99
+    cut: bool = false
+}
+
+@overflow(wrap)
+priv fn wire_coin(mut w: Wire) -> u64 {
+    w.rng = w.rng * 6364136223846793005 + 1442695040888963407
+    w.rng >> 33
+}
+
+/// Delivers what each side sent, ticking both, for `ms` milliseconds of simulated time.
+priv fn run_for(mut w: Wire, mut a: Core, mut b: Core, ms: u64) {
+    for _ in 0..ms {
+        w.now += MS
+        a.tick(w.now)
+        b.tick(w.now)
+        for _ in 0..4 {
+            let from_a = std.mem.take(mut a.out)
+            let from_b = std.mem.take(mut b.out)
+            if from_a.is_empty() && from_b.is_empty() { break }
+            for p in from_a {
+                let lost = w.cut || (w.loss > 0 && wire_coin(mut w) % w.loss == 0)
+                if !lost && p.to == addr_b() { b.receive(addr_a(), p.data, w.now) }
+            }
+            for p in from_b {
+                let lost = w.cut || (w.loss > 0 && wire_coin(mut w) % w.loss == 0)
+                if !lost && p.to == addr_a() { a.receive(addr_b(), p.data, w.now) }
+            }
+        }
+    }
+}
+
+priv fn state_of(c: Core, peer: str) -> proto.LinkState { c.link_state(peer) ?? .Offline }
+
+priv fn has_request(c: Core) -> bool {
+    for e in c.events { if e is .Request { .. } { return true } }
+    false
+}
+
+priv fn paired_event(c: Core, peer: str) -> bool {
+    for e in c.events { if e is .Paired { id, .. } && id == peer { return true } }
+    false
+}
+
+/// A sees B on the network and asks to connect.
+priv fn ask(mut w: Wire, mut a: Core, mut b: Core) {
+    a.saw(Seen { id: b.me.id.clone(), name: "Bee", addr: addr_b() }, w.now)
+    a.connect(b.me.id, w.now)
+    run_for(mut w, mut a, mut b, 50)
+}
+
+priv fn paired_pair(mut w: Wire) -> (Core, Core) {
+    let a = core_of(1, "Ay")
+    let b = core_of(2, "Bee")
+    ask(mut w, mut a, mut b)
+    b.accept(a.me.id, w.now)
+    run_for(mut w, mut a, mut b, 50)
+    (a, b)
+}
+
+test "pairing asks the other user, then both ends are live" {
+    let w = Wire {}
+    let a = core_of(1, "Ay")
+    let b = core_of(2, "Bee")
+    ask(mut w, mut a, mut b)
+    assert state_of(a, b.me.id) == .Requesting
+    assert state_of(b, a.me.id) == .Incoming
+    assert has_request(b)
+    // B learned A's name from the handshake.
+    assert b.peers[b.peer_at(a.me.id) ?? 0].name == "Ay"
+    b.accept(a.me.id, w.now)
+    run_for(mut w, mut a, mut b, 50)
+    assert state_of(a, b.me.id) == .Live
+    assert state_of(b, a.me.id) == .Live
+    assert paired_event(a, b.me.id) && paired_event(b, a.me.id)
+    // Each pinned the other's key.
+    let pa = a.peers[a.peer_at(b.me.id) ?? 0]
+    assert pa.paired && pa.key == std.enc.hex_32(b.me.public)
+    let net = a.network()
+    assert net.peers.len() == 1 && net.peers[0].paired
+}
+
+test "a refusal reaches the device that asked" {
+    let w = Wire {}
+    let a = core_of(1, "Ay")
+    let b = core_of(2, "Bee")
+    ask(mut w, mut a, mut b)
+    b.reject(a.me.id, w.now)
+    run_for(mut w, mut a, mut b, 500)
+    assert state_of(a, b.me.id) == .Refused("Declined")
+    assert state_of(b, a.me.id) == .Available
+    assert a.sessions.len() == 0 && b.sessions.len() == 0
+}
+
+test "control messages arrive in order through heavy loss" {
+    let w = Wire {}
+    let (a, b) = paired_pair(mut w)
+    w.loss = 3
+    for i in 0..40 { assert a.send_message(b.me.id, "count", "$i") }
+    run_for(mut w, mut a, mut b, 3000)
+    let got: Vec<str> = []
+    for e in b.events { if e is .Message { kind, body, .. } && kind == "count" { got.push(body.clone()) } }
+    assert got.len() == 40
+    for i in 0..40 { assert got[i] == "$i" }
+}
+
+test "audio frames arrive with their stream, sequence and time" {
+    let w = Wire {}
+    let (a, b) = paired_pair(mut w)
+    a.open_stream(b.me.id, 4, .Audio, "Mic")
+    run_for(mut w, mut a, mut b, 20)
+    let announced = false
+    for e in b.events { if e is .IncomingStream { stream, kind, .. } && stream == 4 && kind == .Audio { announced = true } }
+    assert announced
+    for i in 0..10u64 { assert a.send_audio(b.me.id, 4, i * 240, [i.to_u8(), 1, 2]) }
+    run_for(mut w, mut a, mut b, 5)
+    assert b.audio_in.len() == 10
+    assert b.audio_in[3].seq == 3 && b.audio_in[3].ts == 720 && b.audio_in[3].payload == [3, 1, 2]
+    assert b.audio_in[0].peer == a.me.id
+}
+
+test "a large video frame arrives whole, and a lost piece asks for a keyframe" {
+    let w = Wire {}
+    let (a, b) = paired_pair(mut w)
+    a.open_stream(b.me.id, 9, .Video, "Screen")
+    run_for(mut w, mut a, mut b, 20)
+    // The receiver starts by asking for a keyframe.
+    assert a.take_keyframe_request(b.me.id, 9)
+    let data: Vec<u8> = []
+    for i in 0..200_000u64 { data.push((i % 253).to_u8()) }
+    assert a.send_video(b.me.id, 9, VideoFrame { key: true, width: 1280, height: 720, data: data.clone() })
+    run_for(mut w, mut a, mut b, 5)
+    assert b.video_in.len() == 1
+    assert b.video_in[0].frame.data == data && b.video_in[0].frame.key && b.video_in[0].frame.width == 1280
+    // The next frame loses a piece; the one after can't be shown until a keyframe comes.
+    w.cut = true
+    assert a.send_video(b.me.id, 9, VideoFrame { data: [1, 2, 3] })
+    run_for(mut w, mut a, mut b, 1)
+    w.cut = false
+    assert a.send_video(b.me.id, 9, VideoFrame { data: [4, 5, 6] })
+    run_for(mut w, mut a, mut b, 300)
+    assert b.video_in.len() == 1
+    assert a.take_keyframe_request(b.me.id, 9)
+}
+
+test "a silent link is lost, and both ends reconnect on their own" {
+    let w = Wire {}
+    let (a, b) = paired_pair(mut w)
+    w.cut = true
+    run_for(mut w, mut a, mut b, 4500)
+    assert state_of(a, b.me.id) == .Lost("Stopped responding")
+    assert state_of(b, a.me.id) == .Lost("Stopped responding")
+    w.cut = false
+    run_for(mut w, mut a, mut b, 12000)
+    assert state_of(a, b.me.id) == .Live
+    assert state_of(b, a.me.id) == .Live
+    assert a.sessions.len() == 1 && b.sessions.len() == 1
+}
+
+test "forgetting a device drops it, and its next request asks again" {
+    let w = Wire {}
+    let (a, b) = paired_pair(mut w)
+    a.forget(b.me.id, w.now)
+    run_for(mut w, mut a, mut b, 100)
+    assert state_of(a, b.me.id) == .Available
+    assert state_of(b, a.me.id) == .Available
+    a.events.clear()
+    // B still has A paired and dials again; A asks its user.
+    run_for(mut w, mut a, mut b, 3000)
+    assert state_of(a, b.me.id) == .Incoming
+    assert has_request(a)
+}
+
+test "dialing together ends with one session" {
+    let w = Wire {}
+    let (a, b) = paired_pair(mut w)
+    w.cut = true
+    run_for(mut w, mut a, mut b, 4500)
+    w.cut = false
+    // Both dial in the same millisecond.
+    a.connect(b.me.id, w.now)
+    b.connect(a.me.id, w.now)
+    run_for(mut w, mut a, mut b, 3000)
+    assert state_of(a, b.me.id) == .Live && state_of(b, a.me.id) == .Live
+    assert a.sessions.len() == 1 && b.sessions.len() == 1
+    assert a.sessions[0].local == b.sessions[0].remote
+}
+
+test "a device whose key changed is refused" {
+    let w = Wire {}
+    let a = core_of(1, "Ay")
+    let b = core_of(2, "Bee")
+    // B paired with A long ago, but under a different key.
+    b.remember(a.me.id, "Ay", std.enc.hex_32([5; 32]), [])
+    ask(mut w, mut a, mut b)
+    run_for(mut w, mut a, mut b, 100)
+    assert state_of(b, a.me.id) is .Refused { .. }
+    assert !(state_of(a, b.me.id) is .Live)
+    assert b.sessions.len() == 0
+}
+
+test "dialing an address learns who is there" {
+    let w = Wire {}
+    let a = core_of(1, "Ay")
+    let b = core_of(2, "Bee")
+    a.connect_addr(addr_b(), w.now)
+    run_for(mut w, mut a, mut b, 50)
+    assert state_of(a, b.me.id) == .Requesting
+    assert state_of(b, a.me.id) == .Incoming
+}
+
+test "an unanswered dial says the device can't be reached" {
+    let w = Wire {}
+    let a = core_of(1, "Ay")
+    let b = core_of(2, "Bee")
+    w.cut = true
+    ask(mut w, mut a, mut b)
+    run_for(mut w, mut a, mut b, 3500)
+    assert state_of(a, b.me.id) == .Refused("Can't reach it (check its firewall)")
+}

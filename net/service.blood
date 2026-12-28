@@ -1,0 +1,439 @@
+/// The network service the engine runs: one UDP socket that listens and dials (plus discovery's),
+/// an I/O loop for its own thread, and calls for the engine's control loop that never wait on the
+/// network. Typical use:
+///
+///     let net = net.Service.open(config)?
+///     scope {
+///         let io = fork { net.run() }
+///         // ... the control loop calls net.take_events(), net.network(), net.send_audio(...) ...
+///         net.stop()
+///         io.join_ok()
+///     }
+///     net.close()
+namespace net
+
+pub const DEFAULT_PORT: u16 = 47800
+/// The I/O loop wakes at least this often to run timers.
+priv const IO_WAIT: u64 = 5 * MS
+/// Video goes out in bursts of this many datagrams, one burst a millisecond (about 37 MB/s), so a
+/// keyframe doesn't overflow the receiver's socket buffer. (Windows wakes a waiting thread only every
+/// ~15 ms unless the process asks for finer timers, which makes it about 2.5 MB/s at worst.)
+priv const PACE_BURST: u64 = 32
+/// Video waiting beyond this many datagrams is dropped (the receiver asks for a keyframe).
+priv const PACE_MOST: u64 = 16384
+
+/// Which socket `SocketOptions.prepare` is preparing.
+@derive(Copy, Eq)
+pub enum SocketUse {
+    /// The session socket: wants big buffers (`SO_RCVBUF`, `SO_SNDBUF`).
+    Main
+    /// The beacon socket, port 47801: wants `SO_REUSEADDR` and `SO_BROADCAST`.
+    Beacon
+    /// The mDNS socket, port 5353, which the system's own responder may hold: wants `SO_REUSEADDR`.
+    Mdns
+}
+
+/// Socket options `std.sys.Net` can't set. `net` stays free of C, so the engine, which can reach
+/// `std.os.set_option`, may provide a layer that sets them. Without one, broadcasts are refused
+/// by the system (the multicast beacon and mDNS still work), and mDNS falls back to one-shot
+/// queries when port 5353 is taken.
+pub shareable service SocketOptions default SocketOptions.Plain {
+    /// Called on each socket before it is bound; answers whether the options took.
+    fn prepare(fd: std.os.Fd, use: SocketUse) -> bool;
+}
+
+pub layer SocketOptions.Plain: SocketOptions {
+    fn prepare(_fd: std.os.Fd, _use: SocketUse) -> bool { false }
+}
+
+/// A device paired before, as the engine keeps it in its settings.
+@derive(Eq, std.Json)
+pub struct Remembered {
+    pub id: str
+    pub name: str
+    /// The pinned public key, hex. Empty pins the ID alone (the key is pinned when it next connects).
+    pub key: str = ""
+    pub addrs: Vec<str> = []
+}
+
+pub struct Config {
+    /// Where the identity key lives.
+    pub data_dir: str
+    pub name: str
+    pub version: str
+    pub port: u16 = DEFAULT_PORT
+    pub paired: Vec<Remembered> = []
+    /// Off for tests: no beacon and no mDNS.
+    pub discovery: bool = true
+}
+
+priv struct State {
+    core: Core
+    disc: Discovery
+    quit: bool = false
+    last_locals: Option<u64> = .None
+    /// Video datagrams waiting to go out, from `paced_at` on.
+    paced: Vec<Packet> = []
+    paced_at: u64 = 0
+}
+
+/// The next burst of paced video.
+priv fn State.next_burst(mut st: State) -> Vec<Packet> {
+    let out: Vec<Packet> = []
+    while st.paced_at < st.paced.len() && out.len() < PACE_BURST {
+        let p = st.paced[st.paced_at]
+        out.push(Packet { to: p.to, data: p.data.clone() })
+        st.paced_at += 1
+    }
+    if st.paced_at == st.paced.len() {
+        st.paced.clear()
+        st.paced_at = 0
+    }
+    out
+}
+
+pub struct Service {
+    priv sock: std.os.Fd
+    /// Bound to the beacon port when `beacon_ok`, else a spare socket.
+    priv beacon: std.os.Fd
+    priv mdns: std.os.Fd
+    priv beacon_ok: bool
+    priv mdns_ok: bool
+    priv state: std.sync.Mutex<State>
+}
+
+/// A non-blocking UDP socket bound to `port` on every interface.
+priv fn open_udp(port: u16, use: SocketUse) -> std.os.Fd needs { std.sys.Net, SocketOptions } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Datagram)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let _ = SocketOptions.prepare(fd, use)
+    std.sys.Net.bind(fd, std.sys.SocketAddr.unspecified(port))?
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+/// A discovery socket on `port` joined to `group`, or a spare one when that port can't be had.
+priv fn open_listener(port: u16, group: std.sys.Ipv4Addr, use: SocketUse, on: bool) -> (std.os.Fd, bool) needs { std.sys.Net, SocketOptions } fails { std.sys.IoError } {
+    if on {
+        match move (try open_udp(port, use)) {
+            .Ok(fd) => {
+                let _ = try std.sys.Net.join_multicast_v4(fd, group, std.sys.Ipv4Addr.UNSPECIFIED)
+                return (fd, true)
+            }
+            .Err(_) => {}
+        }
+    }
+    (std.sys.Net.socket(.V4, .Datagram)?, false)
+}
+
+/// Loads the identity and binds the sockets. Falls back to any free port when `cfg.port` is busy.
+pub fn Service.open(cfg: Config) -> Service needs { std.sys.Net, std.sys.Fs, std.sys.Random, SocketOptions } fails { std.sys.IoError } {
+    let me = Identity.load_or_create(cfg.data_dir)?
+    let seed = random32()?
+    let problems: Vec<str> = []
+    let busy: Option<str> = .None
+    let sock = match move (try open_udp(cfg.port, .Main)) {
+        .Ok(fd) => fd,
+        .Err(_) => {
+            busy = .Some("Port ${cfg.port} is busy; using another")
+            open_udp(0, .Main)?
+        }
+    }
+    errdefer std.sys.Net.close_quiet(move sock)
+    let port = std.sys.Net.local_port(sock)?
+    let (beacon, beacon_ok) = open_listener(BEACON_PORT, beacon_group(), .Beacon, cfg.discovery)?
+    errdefer std.sys.Net.close_quiet(move beacon)
+    let (mdns, mdns_ok) = open_listener(MDNS_PORT, mdns_group(), .Mdns, cfg.discovery)?
+    if cfg.discovery && !beacon_ok { problems.push("Beacon port $BEACON_PORT unavailable") }
+    if cfg.discovery && !mdns_ok { problems.push("mDNS port $MDNS_PORT unavailable") }
+    let id = me.id.clone()
+    let core = Core.new(move me, seed, cfg.name, cfg.version)
+    core.port = port
+    core.problem = if problems.len() >= 2 { .Some("Can't search the network for devices") } else { busy }
+    for r in cfg.paired { core.remember(r.id, r.name, r.key, r.addrs) }
+    let disc = Discovery.new(id, cfg.name, core.platform, cfg.version, port)
+    disc.beacon_on = cfg.discovery
+    disc.mdns_on = cfg.discovery
+    Service { sock, beacon, mdns, beacon_ok, mdns_ok, state: std.sync.Mutex.new(State { core, disc }) }
+}
+
+/// Closes the sockets. Call after `run` has returned.
+pub fn Service.close(move s: Service) needs { std.sys.Net } {
+    let Service { sock, beacon, mdns, state, .. } = move s
+    std.sys.Net.close_quiet(move sock)
+    std.sys.Net.close_quiet(move beacon)
+    std.sys.Net.close_quiet(move mdns)
+    let _ = state.into_inner()
+}
+
+/// Sends datagrams on `fd`, waiting briefly when its buffer is full.
+priv fn send_all(fd: std.os.Fd, move out: Vec<Packet>) needs { std.sys.Net, std.sys.Clock } {
+    for p in out {
+        for _ in 0..50 {
+            let full = try { let _ = std.sys.Net.send_to(fd, p.to, p.data)?; false } catch {
+                std.sys.IoError { kind, .. } => kind is .WouldBlock
+            }
+            if !full { break }
+            std.sys.Clock.sleep(std.time.nanos(200000))
+        }
+    }
+}
+
+/// Everything waiting on one socket, up to `most` datagrams.
+priv fn drain(fd: std.os.Fd, mut buf: std.bytes.Bytes, most: u64) -> Vec<(std.sys.SocketAddr, Vec<u8>)> needs { std.sys.Net } {
+    let got: Vec<(std.sys.SocketAddr, Vec<u8>)> = []
+    for _ in 0..most {
+        buf.clear()
+        let r = try std.sys.Net.recv_from(fd, mut buf, 65536)
+        match r {
+            .Ok(info) => got.push((info.addr, buf.view_of().to_vec())),
+            // Nothing more for now (or a datagram too big, or an ICMP report): stop.
+            .Err(_) => break,
+        }
+    }
+    got
+}
+
+/// Runs the I/O loop until `stop`: reads datagrams, runs timers, sends what is due. Give it its
+/// own task.
+pub fn Service.run(s: Service) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    match move (try std.sys.Poll.open()) {
+        .Ok(p) => {
+            let readable = std.sys.Interest.of(.Readable)
+            let _ = try std.sys.Poll.register_fd(mut p, s.sock.borrow(), std.sys.Token { raw: 1u64 }, readable)
+            if s.beacon_ok { let _ = try std.sys.Poll.register_fd(mut p, s.beacon.borrow(), std.sys.Token { raw: 2u64 }, readable) }
+            if s.mdns_ok { let _ = try std.sys.Poll.register_fd(mut p, s.mdns.borrow(), std.sys.Token { raw: 3u64 }, readable) }
+            let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+            let pacing = false
+            loop {
+                ready.clear()
+                let _ = try std.sys.Poll.wait(mut p, mut ready, .Some(if pacing { MS } else { IO_WAIT }))
+                let (quit, more) = s.step(mut buf)
+                if quit { break }
+                pacing = more
+            }
+            let _ = try std.sys.Poll.close(mut p)
+        }
+        // No poller: wake every millisecond instead.
+        .Err(_) => loop {
+            std.sys.Clock.sleep(std.time.millis(1))
+            let (quit, _) = s.step(mut buf)
+            if quit { break }
+        },
+    }
+}
+
+/// One turn of the I/O loop: whether it has said goodbye and should stop, and whether video is
+/// still waiting to go out.
+priv fn Service.step(s: Service, mut buf: std.bytes.Bytes) -> (bool, bool) needs { std.sys.Net, std.sys.Clock } {
+    let main = drain(s.sock, mut buf, 512)
+    let beacons = if s.beacon_ok { drain(s.beacon, mut buf, 64) } else { [] }
+    let mdns = if s.mdns_ok { drain(s.mdns, mut buf, 64) } else { [] }
+    let refresh = s.state.with { mut st =>
+        let due = if st.last_locals is .Some(t) { std.sys.Clock.now() >= t + 30 * SEC } else { true }
+        if due { st.last_locals = .Some(std.sys.Clock.now()) }
+        due
+    }
+    let locals: Option<Vec<std.sys.Ipv4Addr>> = if refresh { (try std.sys.Net.local_addrs()).ok() } else { .None }
+    let (quit, out, video, beacon_out, mdns_out) = s.state.with { mut st =>
+        let now = std.sys.Clock.now()
+        for d in main {
+            if d.0.port() == MDNS_PORT { st.disc.on_mdns(d.0, d.1) }
+            else if d.1.len() > 0 && d.1[0] == '{' { st.disc.on_beacon(d.0, d.1) }
+            else { st.core.receive(d.0, d.1, now) }
+        }
+        for d in beacons { st.disc.on_beacon(d.0, d.1) }
+        for d in mdns { st.disc.on_mdns(d.0, d.1) }
+        if locals is .Some(l) { st.disc.locals = l.clone() }
+        if st.core.enabled { st.disc.tick(now) }
+        for seen in move std.mem.take(mut st.disc.found) { st.core.saw(seen, now) }
+        st.core.tick(now)
+        if st.quit { st.core.close_all(now) }
+        let video = if st.quit { [] } else { st.next_burst() }
+        (st.quit, std.mem.take(mut st.core.out), video, std.mem.take(mut st.disc.beacon_out), std.mem.take(mut st.disc.mdns_out))
+    }
+    send_all(s.sock, move out)
+    send_all(s.sock, move video)
+    // Beacons go out of the session socket, so they work when the beacon port is taken.
+    send_all(s.sock, move beacon_out)
+    if s.mdns_ok { send_all(s.mdns, move mdns_out) } else { send_all(s.sock, move mdns_out) }
+    let more = s.state.with { mut st => st.paced_at < st.paced.len() }
+    (quit, more)
+}
+
+/// Asks `run` to say goodbye to every peer and return.
+pub fn Service.stop(s: Service) { s.state.with { mut st => st.quit = true } }
+
+priv fn Service.now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+/// Sends whatever the core queued, from the calling thread.
+priv fn Service.flush(s: Service) needs { std.sys.Net, std.sys.Clock } {
+    let out = s.state.with { mut st => std.mem.take(mut st.core.out) }
+    send_all(s.sock, move out)
+}
+
+pub fn Service.id(s: Service) -> str { s.state.with { mut st => st.core.me.id.clone() } }
+
+pub fn Service.port(s: Service) -> u16 { s.state.with { mut st => st.core.port } }
+
+/// The network as the window shows it.
+pub fn Service.network(s: Service) -> proto.Network { s.state.with { mut st => st.core.network() } }
+
+pub fn Service.link_state(s: Service, peer: str) -> Option<proto.LinkState> { s.state.with { mut st => st.core.link_state(peer) } }
+
+/// What happened since the last call. `Changed` is in the list when `network()` has news.
+pub fn Service.take_events(s: Service) -> Vec<NetEvent> {
+    s.state.with { mut st =>
+        let out: Vec<NetEvent> = []
+        for e in move std.mem.take(mut st.core.events) { out.push(.Core(e)) }
+        if st.core.changed {
+            st.core.changed = false
+            out.push(.Changed)
+        }
+        out
+    }
+}
+
+pub fn Service.take_audio(s: Service) -> Vec<AudioFrame> { s.state.with { mut st => std.mem.take(mut st.core.audio_in) } }
+
+pub fn Service.take_video(s: Service) -> Vec<VideoArrival> { s.state.with { mut st => std.mem.take(mut st.core.video_in) } }
+
+pub fn Service.set_name(s: Service, name: str) needs { std.sys.Net, std.sys.Clock } {
+    s.state.with { mut st =>
+        st.core.set_name(name)
+        st.disc.set_name(st.core.name)
+    }
+    s.flush()
+}
+
+pub fn Service.set_enabled(s: Service, on: bool) needs { std.sys.Net, std.sys.Clock } {
+    let now = Service.now()
+    s.state.with { mut st => st.core.set_enabled(on, now) }
+    s.flush()
+}
+
+/// Windows Firewall has no rule for Relay (the engine finds out; the window offers a fix).
+pub fn Service.set_firewall_blocked(s: Service, on: bool) {
+    s.state.with { mut st =>
+        st.core.firewall_blocked = on
+        st.core.changed = true
+    }
+}
+
+/// The user asked to connect to (and pair with) a device.
+pub fn Service.connect(s: Service, peer: str) needs { std.sys.Net, std.sys.Clock } {
+    let now = Service.now()
+    s.state.with { mut st => st.core.connect(peer, now) }
+    s.flush()
+}
+
+/// Connects to `addr` ("192.168.1.20:47800") when discovery can't see the device.
+pub fn Service.connect_addr(s: Service, addr: str) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let .Some(a) = (try std.sys.SocketAddr.parse(addr)).ok() else { return false }
+    let now = Service.now()
+    s.state.with { mut st => st.core.connect_addr(a, now) }
+    s.flush()
+    true
+}
+
+pub fn Service.accept(s: Service, peer: str) needs { std.sys.Net, std.sys.Clock } {
+    let now = Service.now()
+    s.state.with { mut st => st.core.accept(peer, now) }
+    s.flush()
+}
+
+pub fn Service.reject(s: Service, peer: str) needs { std.sys.Net, std.sys.Clock } {
+    let now = Service.now()
+    s.state.with { mut st => st.core.reject(peer, now) }
+    s.flush()
+}
+
+pub fn Service.forget(s: Service, peer: str) needs { std.sys.Net, std.sys.Clock } {
+    let now = Service.now()
+    s.state.with { mut st => st.core.forget(peer, now) }
+    s.flush()
+}
+
+/// Starts sending audio `stream` to `peer` (announced now, or when it connects).
+pub fn Service.open_audio(s: Service, peer: str, stream: u32, name: str) needs { std.sys.Net, std.sys.Clock } {
+    s.state.with { mut st => st.core.open_stream(peer, stream, .Audio, name) }
+    s.flush()
+}
+
+pub fn Service.close_audio(s: Service, peer: str, stream: u32) needs { std.sys.Net, std.sys.Clock } {
+    s.state.with { mut st => st.core.close_stream(peer, stream, .Audio) }
+    s.flush()
+}
+
+/// Sends one encoded audio frame (`ts` in 48 kHz samples); false when the peer isn't connected.
+pub fn Service.send_audio(s: Service, peer: str, stream: u32, ts: u64, payload: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let sent = s.state.with { mut st => st.core.send_audio(peer, stream, ts, payload) }
+    s.flush()
+    sent
+}
+
+pub fn Service.open_video(s: Service, peer: str, stream: u32, name: str) needs { std.sys.Net, std.sys.Clock } {
+    s.state.with { mut st => st.core.open_stream(peer, stream, .Video, name) }
+    s.flush()
+}
+
+pub fn Service.close_video(s: Service, peer: str, stream: u32) needs { std.sys.Net, std.sys.Clock } {
+    s.state.with { mut st => st.core.close_stream(peer, stream, .Video) }
+    s.flush()
+}
+
+/// Sends one encoded video frame on `stream` (numbered here); false when the peer isn't connected.
+pub fn Service.send_video(s: Service, peer: str, stream: u32, move frame: VideoFrame) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let sent = s.state.with { mut st =>
+        // Leave what the frame queued to the I/O loop's pacing; anything queued before goes now.
+        let before = st.core.out.len()
+        let sent = st.core.send_video(peer, stream, move frame)
+        let all = std.mem.take(mut st.core.out)
+        let room = st.paced.len() - st.paced_at + all.len() - before <= PACE_MOST
+        let k = 0u64
+        for p in move all {
+            if k < before { st.core.out.push(p) } else if room { st.paced.push(p) }
+            k += 1
+        }
+        sent
+    }
+    s.flush()
+    sent
+}
+
+/// True (once) when the receiver of video `stream` needs a keyframe.
+pub fn Service.take_keyframe_request(s: Service, peer: str, stream: u32) -> bool {
+    s.state.with { mut st => st.core.take_keyframe_request(peer, stream) }
+}
+
+pub fn Service.request_keyframe(s: Service, peer: str, stream: u32) needs { std.sys.Net, std.sys.Clock } {
+    s.state.with { mut st => st.core.request_keyframe(peer, stream) }
+    s.flush()
+}
+
+/// Starts showing a video stream afresh (its viewer was opened): from the next keyframe.
+pub fn Service.watch_video(s: Service, peer: str, stream: u32) needs { std.sys.Net, std.sys.Clock } {
+    s.state.with { mut st => st.core.watch_video(peer, stream) }
+    s.flush()
+}
+
+/// Sends an application message over the reliable channel; false when the peer isn't connected.
+pub fn Service.send_message(s: Service, peer: str, kind: str, body: str) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let sent = s.state.with { mut st => st.core.send_message(peer, kind, body) }
+    s.flush()
+    sent
+}
+
+/// The playback buffer and glitch count of the audio from `peer`, for its link figures.
+pub fn Service.set_playback(s: Service, peer: str, buffer_ms: f32, glitches: u32) {
+    s.state.with { mut st => st.core.set_playback(peer, buffer_ms, glitches) }
+}
+
+/// What `take_events` hands the engine.
+@derive(Eq)
+pub enum NetEvent {
+    /// The network snapshot changed; read `network()`.
+    Changed
+    Core(Event)
+}

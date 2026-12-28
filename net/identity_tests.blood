@@ -1,0 +1,17 @@
+namespace net
+
+test "the identity key is kept, and a damaged key file fails instead of being replaced" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("relay_net_id")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td)
+        let first = Identity.load_or_create(dir)?
+        let again = Identity.load_or_create(dir)?
+        assert first.id == again.id && first.public == again.public
+        assert first.id.len() == ID_LEN && first.id == id_of_key(first.public)
+        let path = std.path.join(dir, KEY_FILE)
+        std.sys.write_text(path, "not a key\n")?
+        assert (try Identity.load_or_create(dir)).is_err()
+        assert std.sys.Fs.read_text(path)? == "not a key\n"
+    }
+}

@@ -1,0 +1,173 @@
+namespace net
+
+/// What one side saw during the live test.
+priv struct Seen2 {
+    events: Vec<NetEvent> = []
+    audio: Vec<AudioFrame> = []
+    video: Vec<VideoArrival> = []
+}
+
+priv fn gather(s: Service, mut into: Seen2) {
+    for e in move s.take_events() { into.events.push(e) }
+    for f in move s.take_audio() { into.audio.push(f) }
+    for v in move s.take_video() { into.video.push(v) }
+}
+
+priv fn messages_in(seen: Seen2) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in seen.events {
+        if e is .Core(.Message { body, .. }) { out.push(body.clone()) }
+    }
+    out
+}
+
+priv fn requested(seen: Seen2, id: str) -> bool {
+    for e in seen.events {
+        if e is .Core(.Request { id: who, .. }) && who == id { return true }
+    }
+    false
+}
+
+priv fn paired_with(seen: Seen2, id: str) -> bool {
+    for e in seen.events {
+        if e is .Core(.Paired { id: who, .. }) && who == id { return true }
+    }
+    false
+}
+
+priv fn is_live(s: Service, id: str) -> bool { s.link_state(id) == .Some(.Live) }
+
+priv fn video_bytes(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { v.push(((i * 7 + i / 251) % 256).to_u8()) }
+    v
+}
+
+/// What the live test found, checked after the services are closed.
+priv struct LiveResult {
+    request: bool = false
+    live: bool = false
+    paired: bool = false
+    messages: Vec<str> = []
+    audio: u64 = 0
+    audio_in_order: bool = true
+    video_ok: bool = false
+    video_tries: u64 = 0
+    video_got: u64 = 0
+    video_len: u64 = 0
+    network_names: Vec<str> = []
+}
+
+/// Waits up to `ms` for `done`, gathering what both sides receive.
+priv fn wait_for(a: Service, b: Service, mut sa: Seen2, mut sb: Seen2, ms: u64, done: (Service, Service, Seen2, Seen2) -> bool) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + ms * MS
+    loop {
+        gather(a, mut sa)
+        gather(b, mut sb)
+        if done(a, b, sa, sb) { return true }
+        if std.sys.Clock.now() > until { return false }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+priv fn drive(a: Service, b: Service) -> LiveResult needs { std.sys.Net, std.sys.Clock } {
+    let r = LiveResult {}
+    let sa = Seen2 {}
+    let sb = Seen2 {}
+    let ida = a.id()
+    let idb = b.id()
+    if !a.connect_addr("127.0.0.1:${b.port()}") { return r }
+    r.request = wait_for(a, b, mut sa, mut sb, 3000, { _a, _b, _sa, sb => requested(sb, ida) })
+    if !r.request { return r }
+    b.accept(ida)
+    r.live = wait_for(a, b, mut sa, mut sb, 3000, { a, b, _sa, _sb => is_live(a, idb) && is_live(b, ida) })
+    r.paired = paired_with(sa, idb) && paired_with(sb, ida)
+    if !r.live { return r }
+
+    // Control messages, in order.
+    for i in 0..30 { let _ = a.send_message(idb, "chat", "hello $i") }
+    let _ = wait_for(a, b, mut sa, mut sb, 2000, { _a, _b, _sa, sb => messages_in(sb).len() >= 30 })
+    r.messages = messages_in(sb)
+
+    // Audio datagrams, paced like 20 ms frames (sped up).
+    a.open_audio(idb, 1, "Mic")
+    for i in 0..100u64 {
+        let payload: [u8; 80] = [i.to_u8(); 80]
+        let _ = a.send_audio(idb, 1, i * 960, payload)
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    let _ = wait_for(a, b, mut sa, mut sb, 1000, { _a, _b, _sa, sb => sb.audio.len() >= 100 })
+    r.audio = sb.audio.len()
+    for k in 0..sb.audio.len() {
+        let f = sb.audio[k]
+        if f.payload.len() != 80 || f.payload[0] != ((f.ts / 960) % 256).to_u8() { r.audio_in_order = false }
+        if k > 0 && f.seq <= sb.audio[k - 1].seq { r.audio_in_order = false }
+    }
+
+    // One large video keyframe; sent again if the receiver asks for a keyframe.
+    a.open_video(idb, 2, "Screen")
+    let data = video_bytes(400000)
+    for _ in 0..4 {
+        r.video_tries += 1
+        let frame = VideoFrame { key: true, codec: .H264, width: 1920, height: 1080, pts_us: 1000 * r.video_tries, data: data.clone() }
+        let _ = a.send_video(idb, 2, move frame)
+        let ok = wait_for(a, b, mut sa, mut sb, 1500, { _a, _b, _sa, sb => sb.video.len() > 0 })
+        if ok { break }
+    }
+    r.video_got = sb.video.len()
+    for v in sb.video {
+        r.video_len = v.frame.data.len()
+        if v.peer == ida && v.frame.key && v.frame.width == 1920 && v.frame.data == data { r.video_ok = true }
+    }
+    for p in a.network().peers { r.network_names.push(p.name.clone()) }
+    r
+}
+
+test "two services on loopback pair and carry messages, audio and a large video frame" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SocketOptions.Plain } {
+        let da = std.r#test.TempDir.with_prefix("relay_net_a")?
+        defer std.r#test.TempDir.close_quiet(move da)
+        let db = std.r#test.TempDir.with_prefix("relay_net_b")?
+        defer std.r#test.TempDir.close_quiet(move db)
+        let ca = Config { data_dir: std.r#test.TempDir.path(da), name: "Alpha", version: "1.0", port: 0, discovery: false }
+        let cb = Config { data_dir: std.r#test.TempDir.path(db), name: "Beta", version: "1.0", port: 0, discovery: false }
+        let a = Service.open(ca)?
+        let opened = try Service.open(cb)
+        let .Ok(b) = move opened else {
+            a.close()
+            assert false
+            return
+        }
+        let r = LiveResult {}
+        scope {
+            let ta = fork { a.run() }
+            let tb = fork { b.run() }
+            r = drive(a, b)
+            a.stop()
+            b.stop()
+            ta.join_ok()
+            tb.join_ok()
+        }
+        let ports_differ = a.port() != b.port()
+        // The identity is kept: opening again gives the same ID.
+        let ida = a.id()
+        a.close()
+        b.close()
+        std.sys.Stdio.eprintln("live: video sent ${r.video_tries} time(s), got ${r.video_got} len ${r.video_len}, audio ${r.audio}/100")
+        assert ports_differ
+        assert r.request
+        assert r.live
+        assert r.paired
+        assert r.messages.len() == 30
+        for i in 0..30 { assert r.messages[i] == "hello $i" }
+        // Loopback may drop a datagram under load, but not many.
+        assert r.audio >= 95
+        assert r.audio_in_order
+        assert r.video_ok
+        assert r.network_names == ["Beta"]
+        let again = Service.open(Config { data_dir: std.r#test.TempDir.path(da), name: "Alpha", version: "1.0", port: 0, discovery: false })?
+        let same = again.id() == ida
+        again.close()
+        assert same
+    }
+}

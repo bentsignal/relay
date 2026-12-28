@@ -1,0 +1,100 @@
+namespace net
+
+priv fn unhex(s: str) -> Vec<u8> { std.enc.hex_decode_vec(s) ?? [] }
+
+priv fn unhex32(s: str) -> [u8; 32] {
+    let v = unhex(s)
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = v[i] }
+    out
+}
+
+// The cacophony vector for Noise_XX_25519_ChaChaPoly_SHA256 (as shipped with snow).
+priv const V_PROLOGUE: str = "4a6f686e2047616c74"
+priv const V_INIT_S: str = "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1"
+priv const V_INIT_E: str = "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a"
+priv const V_RESP_S: str = "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893"
+priv const V_RESP_E: str = "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b"
+priv const V_HASH: str = "c8e5f64e846193be2a834104c2a009868d6c9f3bd3c186299888b488b2f1f58e"
+
+priv fn vector_payloads() -> Vec<str> {
+    ["4c756477696720766f6e204d69736573", "4d757272617920526f746862617264", "462e20412e20486179656b",
+     "4361726c204d656e676572", "4a65616e2d426170746973746520536179", "457567656e2042f6686d20766f6e2042617765726b"]
+}
+
+priv fn vector_ciphertexts() -> Vec<str> {
+    ["ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573",
+     "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f14480884381cbad1f276e038c48378ffce2b65285e08d6b68aaa3629a5a8639392490e5b9bd5269c2f1e4f488ed8831161f19b7815528f8982ffe09be9b5c412f8a0db50f8814c7194e83f23dbd8d162c9326ad",
+     "c7195ffacac1307ff99046f219750fc47693e23c3cb08b89c2af808b444850a80ae475b9df0f169ae80a89be0865b57f58c9fea0d4ec82a286427402f113e4b6ae769a1d95941d49b25030",
+     "96763ed773f8e47bb3712f0e29b3060ffc956ffc146cee53d5e1df",
+     "3e40f15f6f3a46ae446b253bf8b1d9ffb6ed9b174d272328ff91a7e2e5c79c07f5",
+     "eb3f3515110702e047a6c9da4478b6ead94873c11c0f2d710ddb3f09fce024b3a58502ae3f"]
+}
+
+test "the XX handshake matches the cacophony vector" {
+    let p = vector_payloads()
+    let c = vector_ciphertexts()
+    let prologue = unhex(V_PROLOGUE)
+    let i = NoiseHandshake.new(true, unhex32(V_INIT_S), unhex32(V_INIT_E), prologue)
+    let r = NoiseHandshake.new(false, unhex32(V_RESP_S), unhex32(V_RESP_E), prologue)
+    // Three handshake messages, alternating.
+    for m in 0..3 {
+        let out = std.bytes.Bytes.new()
+        let got = std.bytes.Bytes.new()
+        if m % 2 == 0 {
+            i.write_message(unhex(p[m]), mut out)?
+            r.read_message(out.view_of(), mut got)?
+        } else {
+            r.write_message(unhex(p[m]), mut out)?
+            i.read_message(out.view_of(), mut got)?
+        }
+        assert std.enc.hex_str(out.view_of()) == c[m]
+        assert std.enc.hex_str(got.view_of()) == p[m]
+    }
+    assert i.is_done() && r.is_done()
+    let ki = i.split()
+    let kr = r.split()
+    assert std.enc.hex_32(ki.hash) == V_HASH
+    assert std.enc.hex_32(kr.hash) == V_HASH
+    assert i.remote_static() == std.crypto.x25519_public(unhex32(V_RESP_S))
+    assert r.remote_static() == std.crypto.x25519_public(unhex32(V_INIT_S))
+    // Transport messages keep alternating, the responder first; counters start at zero each way.
+    let empty: [u8; 0] = []
+    let t3 = std.bytes.Bytes.new()
+    noise_seal(kr.send, 0, empty, unhex(p[3]), mut t3)
+    assert std.enc.hex_str(t3.view_of()) == c[3]
+    let t4 = std.bytes.Bytes.new()
+    noise_seal(ki.send, 0, empty, unhex(p[4]), mut t4)
+    assert std.enc.hex_str(t4.view_of()) == c[4]
+    let t5 = std.bytes.Bytes.new()
+    noise_seal(kr.send, 1, empty, unhex(p[5]), mut t5)
+    assert std.enc.hex_str(t5.view_of()) == c[5]
+    let back = std.bytes.Bytes.new()
+    noise_open(ki.recv, 1, empty, t5.view_of(), mut back)?
+    assert std.enc.hex_str(back.view_of()) == p[5]
+}
+
+test "a handshake message changed in flight is refused" {
+    let prologue = unhex(V_PROLOGUE)
+    let i = NoiseHandshake.new(true, unhex32(V_INIT_S), unhex32(V_INIT_E), prologue)
+    let r = NoiseHandshake.new(false, unhex32(V_RESP_S), unhex32(V_RESP_E), prologue)
+    let empty: [u8; 0] = []
+    let m1 = std.bytes.Bytes.new()
+    i.write_message(empty, mut m1)?
+    let got = std.bytes.Bytes.new()
+    r.read_message(m1.view_of(), mut got)?
+    let m2 = std.bytes.Bytes.new()
+    r.write_message(empty, mut m2)?
+    let bad = m2.view_of().to_vec()
+    bad[40] = bad[40] ^ 1
+    let refused = try { i.read_message(bad, mut got)?; false } catch { NoiseError.BadTag => true, NoiseError.Short => false, NoiseError.BadKey => false, NoiseError.OutOfTurn => false }
+    assert refused
+}
+
+test "the wrong side writing is refused" {
+    let empty: [u8; 0] = []
+    let r = NoiseHandshake.new(false, unhex32(V_RESP_S), unhex32(V_RESP_E), empty)
+    let out = std.bytes.Bytes.new()
+    let refused = try { r.write_message(empty, mut out)?; false } catch { NoiseError.OutOfTurn => true, NoiseError.Short => false, NoiseError.BadKey => false, NoiseError.BadTag => false }
+    assert refused
+}
