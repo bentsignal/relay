@@ -1,0 +1,239 @@
+/// The effects panel: a parametric EQ with its response drawn, then gate, compressor, limiter and
+/// noise suppression.
+namespace app
+
+pub const F_MIN: f32 = 20.0
+pub const F_MAX: f32 = 20000.0
+/// The EQ picture shows ±18 dB.
+pub const G_RANGE: f32 = 18.0
+pub const FX_H: f32 = 250.0
+priv const RIGHT_W: f32 = 330.0
+/// The curve is drawn as this many lines.
+priv const STEPS: u64 = 160
+
+/// Where a frequency is across the picture, 0..1, on a log scale.
+pub fn freq_to_x(f: f32) -> f32 { std.f32.ln(std.f32.max(f, F_MIN) / F_MIN) / std.f32.ln(F_MAX / F_MIN) }
+
+pub fn x_to_freq(x: f32) -> f32 { F_MIN * std.f32.pow(F_MAX / F_MIN, std.f32.clamp(x, 0.0, 1.0)) }
+
+/// Where a gain is down the picture, 0..1.
+pub fn gain_to_y(g: f32) -> f32 { 0.5 - g / (2.0 * G_RANGE) }
+
+/// Passes and notches have no gain to show; their handles sit on the 0 dB line.
+pub fn has_gain(k: dsp.FilterKind) -> bool { k is .Peak | .LowShelf | .HighShelf }
+
+pub fn band_y(b: dsp.EqBand) -> f32 { gain_to_y(if has_gain(b.kind) { b.gain_db } else { 0.0 }) }
+
+/// The combined response at `f`, for the curve.
+pub fn response_db(fx: proto.Effects, f: f32) -> f32 {
+    if !fx.eq_enabled { return 0.0 }
+    std.f32.clamp(dsp.Equalizer.response_db(fx.eq, f, 48000.0), 0.0 - G_RANGE, G_RANGE)
+}
+
+/// The band whose handle is within `reach` points of `x`, `y` in a picture `w` by `h`.
+pub fn nearest_band(bands: [dsp.EqBand], x: f32, y: f32, w: f32, h: f32, reach: f32) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_d = reach * reach
+    for i in 0..bands.len() {
+        let dx = freq_to_x(bands[i].freq) * w - x
+        let dy = band_y(bands[i]) * h - y
+        let d = dx * dx + dy * dy
+        if d <= best_d { best_d = d; best = .Some(i) }
+    }
+    best
+}
+
+/// The lowest and highest a slider goes.
+pub fn fx_range(p: Param) -> (f32, f32) {
+    match p {
+        .GateThreshold => (-80.0, 0.0)
+        .CompThreshold => (-60.0, 0.0)
+        .CompRatio => (1.0, 20.0)
+        .CompMakeup => (0.0, 24.0)
+        .LimiterCeiling => (-12.0, 0.0)
+        _ => (0.0, 1.0)
+    }
+}
+
+pub fn fx_get(fx: proto.Effects, p: Param) -> f32 {
+    match p {
+        .GateThreshold => fx.gate.threshold_db
+        .CompThreshold => fx.compressor.threshold_db
+        .CompRatio => fx.compressor.ratio
+        .CompMakeup => fx.compressor.makeup_db
+        .LimiterCeiling => fx.limiter.ceiling_db
+        _ => 0.0
+    }
+}
+
+pub fn fx_set(mut fx: proto.Effects, p: Param, value: f32) {
+    let (lo, hi) = fx_range(p)
+    let v = std.f32.clamp(value, lo, hi)
+    match p {
+        .GateThreshold => fx.gate.threshold_db = v
+        .CompThreshold => fx.compressor.threshold_db = v
+        .CompRatio => fx.compressor.ratio = v
+        .CompMakeup => fx.compressor.makeup_db = v
+        .LimiterCeiling => fx.limiter.ceiling_db = v
+        _ => {}
+    }
+}
+
+/// Moves what `d` holds by `dx`, `dy` points.
+pub fn fx_drag(mut fx: proto.Effects, d: Drag, dx: f32, dy: f32) {
+    match d.param {
+        .Band { i } => {
+            if i >= fx.eq.len() { return }
+            fx.eq[i].freq = std.f32.round(x_to_freq(d.a + dx / d.w))
+            if has_gain(fx.eq[i].kind) {
+                fx.eq[i].gain_db = std.f32.clamp(tenth(d.b - dy / d.h * 2.0 * G_RANGE), 0.0 - G_RANGE, G_RANGE)
+            }
+            fx.eq[i].enabled = true
+            fx.eq_enabled = true
+        }
+        .Gain => {}
+        p => {
+            let (lo, hi) = fx_range(p)
+            fx_set(mut fx, p, d.a + dx / d.w * (hi - lo))
+        }
+    }
+}
+
+pub fn fx_active(fx: proto.Effects) -> bool {
+    fx.eq_enabled || fx.gate.enabled || fx.compressor.enabled || fx.limiter.enabled || fx.denoise
+}
+
+// ---- Drawing -------------------------------------------------------------------------------------
+
+/// The panel under the mixer, `w` wide.
+pub fn fx_panel(s: State, t: Target, w: f32, mut v: ui.View<Msg>) {
+    let th = s.theme
+    let .Some(fx) = s.effects_of(t) else { return }
+    let name = s.name_of(t)
+    let left_w = std.f32.max(w - 28.0 - 20.0 - RIGHT_W, 160.0)
+    let plot_h = FX_H - 28.0 - 28.0 - 16.0 - 16.0
+    let panel = v.style(ui.Style { bg: .Some(th.panel) })
+    v.col("fx", ui.Box { h: .Fixed(FX_H), style: panel }) { mut v =>
+        rule(mut v, "edge", th)
+        v.row("body", ui.Box { h: .Fill, gap: 20.0, pad: ui.Insets.all(14.0) }) { mut v =>
+            v.col("eq", ui.Box { w: .Fixed(left_w), h: .Fill, gap: 8.0 }) { mut v =>
+                v.row("head", ui.Box { h: .Fixed(28.0), align: .Center, gap: 10.0 }) { mut v =>
+                    say(mut v, "name", name, 13.0, ui.FACE_SEMIBOLD, th.text)
+                    switch_row(mut v, "eq-on", "EQ", fx.eq_enabled, th, .Switch { target: t, what: .Eq })
+                    v.space()
+                    button(mut v, "done", "Done", th, .CloseFx)
+                }
+                plot(s, t, fx, left_w, plot_h, mut v)
+                say_fit(mut v, "bands", bands_text(fx.eq), left_w, 11.0, ui.FACE_REGULAR, th.muted)
+            }
+            v.col("dyn", ui.Box { w: .Fixed(RIGHT_W), gap: 6.0 }) { mut v =>
+                let strip = t is .Strip { .. }
+                if strip {
+                    switch_row(mut v, "dn", "Noise suppression", fx.denoise, th, .Switch { target: t, what: .Denoise })
+                    switch_row(mut v, "gate", "Gate", fx.gate.enabled, th, .Switch { target: t, what: .Gate })
+                    slider(s, t, fx, .GateThreshold, "Threshold", "dB", fx.gate.enabled, mut v)
+                }
+                switch_row(mut v, "comp", "Compressor", fx.compressor.enabled, th, .Switch { target: t, what: .Compressor })
+                slider(s, t, fx, .CompThreshold, "Threshold", "dB", fx.compressor.enabled, mut v)
+                slider(s, t, fx, .CompRatio, "Ratio", "", fx.compressor.enabled, mut v)
+                slider(s, t, fx, .CompMakeup, "Makeup", "dB", fx.compressor.enabled, mut v)
+                switch_row(mut v, "lim", "Limiter", fx.limiter.enabled, th, .Switch { target: t, what: .Limiter })
+                slider(s, t, fx, .LimiterCeiling, "Ceiling", "dB", fx.limiter.enabled, mut v)
+            }
+        }
+    }
+}
+
+/// A section's name with its switch.
+priv fn switch_row(mut v: ui.View<Msg>, key: str, title: str, on: bool, t: Theme, move msg: Msg) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center, gap: 10.0 }) { mut v =>
+        say(mut v, "title", title, 12.0, ui.FACE_SEMIBOLD, t.text)
+        v.space()
+        toggle(mut v, "on", title, on, t, msg)
+    }
+}
+
+/// The EQ's response, its grid and a handle for each band.
+priv fn plot(s: State, t: Target, fx: proto.Effects, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let th = s.theme
+    let curve = if fx.eq_enabled { th.accent } else { th.faint }
+    let dragging = s.drag.is_some()
+    let well = v.style(ui.Style { radius: 8.0, bg: .Some(th.track), clip_children: true })
+    v.stack("plot", ui.Box { w: .Fixed(w), h: .Fixed(h), style: well }) { mut v =>
+        v.canvas_static("curve", ui.Size { w, h }) { mut c =>
+            let grid = ui.canvas.StrokeStyle { ink: th.border, width: 1.0 }
+            c.line(pt(0.0, h * 0.5), pt(w, h * 0.5), grid)
+            let faint = ui.canvas.StrokeStyle { ink: th.border.with_alpha(0.6), width: 1.0 }
+            for f in [100.0f32, 1000.0, 10000.0] { let x = freq_to_x(f) * w; c.line(pt(x, 0.0), pt(x, h), faint) }
+            let pen = ui.canvas.StrokeStyle { ink: curve, width: 2.0 }
+            let last = pt(0.0, gain_to_y(response_db(fx, F_MIN)) * h)
+            for i in 1..STEPS + 1 {
+                let x = i.to_f32() / STEPS.to_f32()
+                let next = pt(x * w, gain_to_y(response_db(fx, x_to_freq(x))) * h)
+                c.line(last, next, pen)
+                last = next
+            }
+        }
+        for i in 0..fx.eq.len() {
+            let b = fx.eq[i]
+            let on = b.enabled && fx.eq_enabled
+            let x = freq_to_x(b.freq) * w - 7.0
+            let y = band_y(b) * h - 7.0
+            v.col_ix(i, ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.decorative()
+                v.rect("handle", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(th.card), border_w: 2.0, border: .Some(if on { th.accent } else { th.faint }) }) })
+            }
+        }
+        // One place takes the presses, the drags and the wheel for every handle.
+        v.rect("hit", ui.Box { h: .Fill })
+        v.on_input({ move e =>
+            match e.kind {
+                .Down { clicks, .. } => .Send(.EqPress { target: t, x: e.x, y: e.y, w: e.rect.w, h: e.rect.h, clicks })
+                .Move => if dragging { .Send(.DragTo { x: e.x, y: e.y, fine: e.mods.shift }) } else { .Pass }
+                .Up { .. } | .Cancel => .Send(.Release)
+                .Wheel { dy, .. } => .Send(.EqWheel { target: t, x: e.x, y: e.y, w: e.rect.w, h: e.rect.h, lines: 0.0 - dy / WHEEL_LINE })
+                _ => .Pass
+            }
+        })
+    }
+}
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x, y } }
+
+/// A labelled slider, dimmed while its section is off.
+/// Points of drag that sweep a slider end to end, as in the Rust window.
+priv const SLIDER_SPAN: f32 = 160.0
+
+priv fn slider(s: State, t: Target, fx: proto.Effects, param: Param, label: str, unit: str, on: bool, mut v: ui.View<Msg>) {
+    let th = s.theme
+    let value = fx_get(fx, param)
+    let (lo, hi) = fx_range(param)
+    let frac = std.f32.clamp((value - lo) / (hi - lo), 0.0, 1.0)
+    let text = if param == .CompRatio { "${fixed(value, 1)}:1" } else { "${fixed(value, 1)} ${unit}" }
+    let dragging = s.drag.is_some()
+    let track_w = RIGHT_W - 70.0 - 64.0 - 16.0
+    v.row(label_key(param), ui.Box { h: .Fixed(16.0), align: .Center, gap: 8.0, style: v.style(ui.Style { opacity: if on { 1.0 } else { 0.45 } }) }) { mut v =>
+        v.row("label", ui.Box { w: .Fixed(70.0) }) { mut v => say(mut v, "text", label, 11.0, ui.FACE_REGULAR, th.muted) }
+        v.stack("track", ui.Box { w: .Fixed(track_w), h: .Fixed(16.0) }) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 6.0, track_w, 4.0), radius: 2.0, fill: th.track })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 6.0, track_w * frac, 4.0), radius: 2.0, fill: th.accent })
+            v.col("knob", ui.Box { h: .Fill, pad: ui.Insets { left: std.f32.clamp(track_w * frac - 6.0, 0.0, track_w - 12.0), top: 2.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.decorative()
+                v.rect("face", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(th.text) }) })
+            }
+        }
+        v.on_input({ move e =>
+            match e.kind {
+                .Down { .. } => .Send(.Grab { target: t, param, x: e.x, y: e.y, w: SLIDER_SPAN, h: e.rect.h })
+                .Move => if dragging { .Send(.DragTo { x: e.x, y: e.y, fine: e.mods.shift }) } else { .Pass }
+                .Up { .. } | .Cancel => .Send(.Release)
+                _ => .Pass
+            }
+        })
+        v.row("value", ui.Box { w: .Fixed(64.0), justify: .End }) { mut v => say(mut v, "text", text, 11.0, ui.FACE_REGULAR, th.text) }
+    }
+}
+
+priv fn label_key(p: Param) -> str {
+    match p { .GateThreshold => "gate-th", .CompThreshold => "comp-th", .CompRatio => "comp-ratio", .CompMakeup => "comp-makeup", .LimiterCeiling => "lim-ceiling", _ => "other" }
+}

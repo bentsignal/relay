@@ -1,0 +1,62 @@
+namespace app
+
+priv fn sample() -> State {
+    let s = State {}
+    s.take_state(proto.EngineState { mixer: proto.MixerConfig {
+        strips: [proto.Strip { id: 1, name: "Mic", source: .None, routes: [1] }]
+        buses: [proto.Bus { id: 1, name: "A", sink: .None }, proto.Bus { id: 2, name: "B", sink: .None }]
+    } })
+    s
+}
+
+test "commands change the window's copy at once" {
+    let s = sample()
+    s.apply(.SetRoute { strip: 1, bus: 2, on: true })
+    assert s.engine.mixer.strips[0].routes == [1, 2]
+    s.apply(.SetRoute { strip: 1, bus: 1, on: false })
+    assert s.engine.mixer.strips[0].routes == [2]
+    s.apply(.SetBusMute { id: 2, mute: true })
+    s.apply(.SetStripGain { id: 1, gain_db: -3.0 })
+    s.apply(.SetChannel { channel: .Dev })
+    assert s.engine.mixer.buses[1].mute && s.gain_of(.Strip { id: 1 }) == -3.0 && s.engine.update.channel == .Dev
+}
+
+test "a state from the engine leaves alone what is being dragged" {
+    let s = sample()
+    s.apply(.SetStripGain { id: 1, gain_db: 6.0 })
+    s.drag = .Some(Drag { target: .Strip { id: 1 }, param: .Gain, x0: 0.0, y0: 0.0, a: 0.0, b: 0.0, w: 1.0, h: 1.0 })
+    s.take_state(proto.EngineState { mixer: proto.MixerConfig { strips: [proto.Strip { id: 1, name: "Mic", source: .None, gain_db: -10.0, mute: true }] } })
+    assert s.gain_of(.Strip { id: 1 }) == 6.0 && s.engine.mixer.strips[0].mute
+}
+
+test "meters jump up and fall at 24 dB a second" {
+    let s = sample()
+    s.take_meters(proto.Meters { strips: [proto.Metered { id: 1, level: proto.Level { peak_l: 1.0, peak_r: 0.5, rms_l: 0.25, reduction_db: 3.0 } }] })
+    s.take_meters(proto.Meters { strips: [proto.Metered { id: 1, level: proto.Level { peak_l: 0.1 } }] })
+    assert s.disp_of(.Strip { id: 1 }).l == 1.0
+    assert s.tick(SECOND / 2)
+    let d = s.disp_of(.Strip { id: 1 })
+    assert std.f32.abs(dsp.gain_to_db(d.l) + 12.0) < 0.01 && d.red == 0.0
+}
+
+test "the mixer moves by whole cards and stays on them" {
+    let s = sample()
+    assert s.cards() == 5
+    s.first = 3
+    s.take_state(proto.EngineState {})
+    assert s.first == 0
+}
+
+test "every demo state reads" {
+    provide { std.sys.Host } { check_demos() }
+}
+
+priv fn check_demos() needs { std.sys.Fs } {
+    for f in ["app/demo/first-run.json", "app/demo/busy.json", "app/demo/problems.json"] {
+        let e = read_demo(f)
+        assert e.is_some()
+    }
+    let .Some(busy) = read_demo("app/demo/busy.json") else { return }
+    assert busy.mixer.strips.len() == 5 && busy.network.peers.len() == 9 && busy.video.sending.len() == 1
+    assert busy.mixer.strips[0].effects.compressor.ratio == 4.0 && busy.mixer.strips[0].effects.compressor.knee_db == 6.0
+}

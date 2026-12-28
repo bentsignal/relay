@@ -44,42 +44,90 @@ pub fn engine_path() -> str needs { win.Os } {
 
 priv fn run() -> u8 needs { win.Os, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Env, std.tasks.Tasks, ui.WindowHost } {
     let p = Post { mail: std.sync.Mutex.new(Mail {}) }
-    let address = ipc.address_file()
-    let engine = engine_path()
+    let demo = demo_path()
     let code: u8 = 0
-    scope(max_concurrency = 2) {
-        let carrier = fork { carry(p, address, engine) }
-        code = window(p)
-        p.mail.with { mut b => b.quit = true }
-        carrier.join_ok()
+    if demo.len() > 0 {
+        // Nothing to connect to.
+        code = window(p, demo)
+    } else {
+        let address = ipc.address_file()
+        let engine = engine_path()
+        scope(max_concurrency = 2) {
+            let carrier = fork { carry(p, address, engine) }
+            code = window(p, "")
+            p.mail.with { mut b => b.quit = true }
+            carrier.join_ok()
+        }
     }
     let Post { mail } = move p
     let _ = mail.into_inner()
     code
 }
 
+/// Light or dark, as Windows is set for apps, unless `RELAY_THEME` says `light` or `dark`.
+pub fn system_theme() -> Theme needs { win.Os, std.sys.Env } {
+    let forced = std.sys.Env.var_non_empty("RELAY_THEME") ?? ""
+    if forced == "light" { return Theme.light() }
+    if forced == "dark" { return Theme.dark() }
+    let data: Vec<u16> = [0, 0]
+    let bytes: u32 = 4
+    let key = win.wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize")
+    let name = win.wide("AppsUseLightTheme")
+    // HKEY_CURRENT_USER, RRF_RT_REG_DWORD.
+    if win.Api.reg_get(0x8000_0001, key.view_of(), name.view_of(), 0x10, 0, mut data.view_of_mut(), mut bytes) != 0 { return Theme.dark() }
+    if data[0] != 0 { Theme.light() } else { Theme.dark() }
+}
+
+/// Gives the title bar the window's colours.
+priv fn paint_title(hwnd: u64, t: Theme) needs { win.Os } {
+    // DWMWA_USE_IMMERSIVE_DARK_MODE
+    let dark: u32 = if t.light { 0 } else { 1 }
+    let _ = win.Api.window_attribute(hwnd, 20, mut dark, 4)
+    win.set_title_colour(hwnd, t.bg_hex)
+}
+
 /// Shows the window until it is closed. Relay keeps running in the notification area.
-priv fn window(p: Post) -> u8 needs { win.Os, std.Unsafe, ui.WindowHost } {
+priv fn window(p: Post, demo: str) -> u8 needs { win.Os, std.Unsafe, std.sys.Fs, std.sys.Env, ui.WindowHost } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
-    let s = State {}
-    p.send(.Meters { on: true })
+    let now = win.now()
+    let s = State { started: now, now, theme: system_theme() }
+    if demo.len() > 0 { s.start_demo(demo) } else { p.send(.Meters { on: true }) }
+    let log = ""
+    let looked = now
     while !s.quitting {
         // Often enough for the levels, which arrive about 30 times a second.
         r.set_idle_wait_ms(16)
-        let on = r.next(mut s, { _, mut sh => sh.window_with(ui.app.MAIN, TITLE, WINDOW) }, { _, s, mut v => draw(s, mut v) }, { mut s, move msg, mut _cmds =>
-            s.messages.push(msg)
+        let on = r.next(mut s, { _, mut sh => sh.window_with(ui.app.MAIN, TITLE, WINDOW) }, { _, s, mut v => draw(s, mut v) }, { mut s, move msg, mut cmds =>
+            // Here, so that the field is there when the window is drawn for the focus.
+            if msg is .StartRename { what } { s.begin_rename(what); cmds.focus(name_field()) } else { s.messages.push(msg) }
         })
         if !on { break }
         if s.hwnd == 0 {
             s.hwnd = win.window_titled("BloodUiWindowClass", TITLE)
             if s.hwnd != 0 {
                 win.set_window_icon(s.hwnd)
+                paint_title(s.hwnd, s.theme)
                 let _ = win.Api.set_foreground(s.hwnd)
             }
         }
-        for m in std.mem.take(mut s.messages) { s.on(p, m); s.dirty = true }
-        if s.take_mail(p) { s.dirty = true }
+        for m in move std.mem.take(mut s.messages) { s.on(p, m); s.dirty = true }
+        let t = win.now()
+        if s.demo {
+            demo_log(p, mut log)
+            s.demo_levels()
+        } else if s.take_mail(p) { s.dirty = true }
+        if s.tick(t) { s.dirty = true }
+        // Follows Windows when it changes between light and dark.
+        if t - looked > 2 * SECOND {
+            looked = t
+            let theme = system_theme()
+            if theme.light != s.theme.light {
+                s.theme = theme
+                if s.hwnd != 0 { paint_title(s.hwnd, theme) }
+                s.dirty = true
+            }
+        }
         if s.dirty { r.invalidate(ui.app.MAIN); s.dirty = false }
     }
     0

@@ -1,0 +1,75 @@
+/// A developer switch for trying the window without an engine. `RELAY_DEMO_STATE=<file>` shows
+/// the `proto.EngineState` in that JSON file, with levels that move. `RELAY_DEMO_VIEW` opens parts
+/// of the window, comma separated: `settings`, `fx:strip:<id>`, `fx:bus:<id>`, `menu:add-strip`,
+/// `menu:add-bus`, `menu:strip:<id>`, `menu:bus:<id>`, `menu:share:<peer>`, `peer:<id>`,
+/// `rename:device`, `rename:strip:<id>`, `notice:<text>`, `error:<text>` and `scroll:<cards>`.
+/// `RELAY_DEMO_LOG=<file>` collects the commands the window sends, one JSON line each.
+namespace app
+
+pub fn demo_path() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("RELAY_DEMO_STATE") ?? "" }
+
+pub fn read_demo(path: str) -> Option<proto.EngineState> needs { std.sys.Fs } {
+    try { .Some(std.json.decode<proto.EngineState>(std.sys.Fs.read_text(path)?)?) }
+    catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None, std.json.Bad { .. } => .None }
+}
+
+/// Shows the demo state and opens what `RELAY_DEMO_VIEW` asks for.
+pub fn State.start_demo(mut s: State, path: str) needs { std.sys.Fs, std.sys.Env } {
+    s.demo = true
+    s.connected = true
+    s.ever = true
+    if read_demo(path) is .Some(e) { s.take_state(e.clone()) } else { s.tell("Can't read the demo state in ${path}", true) }
+    let view = std.sys.Env.var_non_empty("RELAY_DEMO_VIEW") ?? ""
+    for part in view.split(",") { s.open_demo(part.trim()) }
+}
+
+priv fn State.open_demo(mut s: State, part: str) {
+    let bits = part.split(":")
+    if bits.len() == 0 { return }
+    let what = bits[0].clone()
+    let arg = if bits.len() > 1 { bits[1].clone() } else { "" }
+    let id = if bits.len() > 2 { (std.num.parse_u64(bits[2]) ?? 0).to_u32() } else { (std.num.parse_u64(arg) ?? 0).to_u32() }
+    let rest = if part.len() > what.len() + 1 { part[what.len() + 1..].clone() } else { "" }
+    if what == "settings" { s.page = .Settings }
+    else if what == "fx" { s.fx = .Some(if arg == "bus" { Target.Bus { id } } else { Target.Strip { id } }) }
+    else if what == "peer" { s.expanded = rest }
+    else if what == "notice" { s.tell(rest, false) }
+    else if what == "error" { s.tell(rest, true) }
+    else if what == "scroll" { s.first = std.num.parse_u64(arg) ?? 0 }
+    else if what == "rename" { s.begin_rename(if arg == "strip" { Naming.Strip { id } } else if arg == "bus" { Naming.Bus { id } } else { Naming.Device }) }
+    else if what == "menu" {
+        let kind = if arg == "add-strip" { MenuKind.AddStrip } else if arg == "add-bus" { MenuKind.AddBus } else if arg == "strip" { MenuKind.StripSource { id } } else if arg == "bus" { MenuKind.BusSink { id } } else { MenuKind.ShareVideo { peer: if bits.len() > 2 { bits[2].clone() } else { "" } } }
+        s.menu = .Some(Menu { kind, x: 180.0, y: 130.0 })
+    }
+}
+
+/// Levels that rise and fall, so the meters can be seen. Muted strips and buses are silent.
+pub fn State.demo_levels(mut s: State) {
+    let at = s.now.to_f32() / SECOND.to_f32()
+    let m = proto.Meters {}
+    let strips = s.engine.mixer.strips
+    for i in 0..strips.len() {
+        let k = i.to_f32()
+        let peak = if strips[i].mute { 0.0 } else { 0.35 + 0.3 * std.f32.sin(at * (1.3 + k * 0.4) + k) }
+        let red = if strips[i].effects.compressor.enabled { 4.0 + 3.0 * std.f32.sin(at * 2.0) } else { 0.0 }
+        m.strips.push(proto.Metered { id: strips[i].id, level: proto.Level { peak_l: peak, peak_r: peak * 0.85, rms_l: peak * 0.45, rms_r: peak * 0.4, reduction_db: red } })
+    }
+    let buses = s.engine.mixer.buses
+    for i in 0..buses.len() {
+        let k = i.to_f32()
+        let peak = if buses[i].mute { 0.0 } else { 0.55 + 0.4 * std.f32.sin(at * (0.9 + k * 0.3) + k * 2.0) }
+        let red = if buses[i].effects.limiter.enabled { 1.5 + std.f32.sin(at * 3.0) } else { 0.0 }
+        m.buses.push(proto.Metered { id: buses[i].id, level: proto.Level { peak_l: peak, peak_r: peak * 0.9, rms_l: peak * 0.5, rms_r: peak * 0.45, reduction_db: red } })
+    }
+    s.take_meters(m)
+}
+
+/// Writes what the window sent to the demo log, and forgets it.
+pub fn demo_log(p: Post, mut log: str) needs { std.sys.Fs, std.sys.Env } {
+    let out = p.mail.with { mut b => std.mem.take(mut b.outbox) }
+    if out.is_empty() { return }
+    let .Some(path) = std.sys.Env.var_non_empty("RELAY_DEMO_LOG") else { return }
+    for m in out { log.push(std.json.encode(m)); log.push("\n") }
+    // A developer log: when it can't be written there is nobody to tell.
+    try { std.sys.write_text(path, log)? } catch { std.sys.IoError { .. } => {} }
+}

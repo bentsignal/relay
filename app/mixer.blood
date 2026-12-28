@@ -1,0 +1,263 @@
+/// The mixer: a card for each input strip and output bus, with its meter and fader, mute, effects,
+/// routes, and what it is connected to.
+namespace app
+
+pub const HEADER_H: f32 = 48.0
+pub const PEERS_W: f32 = 280.0
+pub const BANNER_H: f32 = 56.0
+priv const CARD_W: f32 = 116.0
+priv const CARD_GAP: f32 = 8.0
+priv const ADD_W: f32 = 44.0
+/// Narrowest a group gets, so its title fits.
+priv const GROUP_MIN: f32 = 80.0
+priv const EDGE: f32 = 16.0
+/// One line of wheel travel in the toolkit's points. A notch is 24 points here, and three lines
+/// (Windows' default) in the Rust window, whose steps were per line.
+pub const WHEEL_LINE: f32 = 8.0
+/// Points of drag that sweep a fader end to end, as in the Rust window.
+priv const FADER_SPAN: f32 = 220.0
+/// Inside a card, less its padding.
+priv const INNER_W: f32 = 96.0
+
+/// Everything left of the devices panel, `w` wide and `h` tall.
+pub fn mixer_page(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let t = s.theme
+    v.col("left", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        if !s.has_state {
+            v.col("waiting", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                say(mut v, "text", if s.conn() == .Lost { "Relay's engine isn't running." } else { "Starting…" }, 13.0, ui.FACE_REGULAR, t.muted)
+            }
+            return
+        }
+        let banner = banner(s, mut v)
+        let fx_h = if s.fx.is_some() { FX_H } else { 0.0 }
+        let room = h - (if banner { BANNER_H } else { 0.0 }) - fx_h
+        cards(s, w, room, mut v)
+        if s.fx is .Some(target) { fx_panel(s, target, w, mut v) }
+    }
+}
+
+/// The line about Relay's own devices, while they need something. True when it is shown.
+priv fn banner(s: State, mut v: ui.View<Msg>) -> bool {
+    let t = s.theme
+    let (color, text, action) = match s.engine.virtual_audio.state {
+        .NeedsInstall => (t.warn, "Relay's audio and camera devices need a one-time install.", 1u8)
+        .Installing => (t.accent, "Installing Relay's audio devices…", 0u8)
+        .Error { why } => (t.bad, why.clone(), 2u8)
+        _ => return false
+    }
+    v.col("banner", ui.Box { h: .Fixed(BANNER_H), pad: ui.Insets { left: EDGE, top: 12.0, right: EDGE, bottom: 0.0 } }) { mut v =>
+        let st = v.style(ui.Style { radius: 8.0, bg: .Some(tint(color, 0.12)), border_w: 1.0, border: .Some(tint(color, 0.35)) })
+        v.row("box", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v =>
+            dot(mut v, "dot", color, 8.0)
+            say(mut v, "text", text, 12.0, ui.FACE_REGULAR, t.text)
+            v.space()
+            if action == 1 { primary_button(mut v, "install", "Install", t, .Cmd { command: .InstallVirtualAudio }) }
+            if action == 2 { button(mut v, "retry", "Retry", t, .Cmd { command: .InstallVirtualAudio }) }
+        }
+    }
+    true
+}
+
+/// How tall a card's fader is, when the card is `card_h` tall and feeds `routes` buses.
+pub fn fader_h(card_h: f32, strip: bool, routes: u64) -> f32 {
+    // Padding, gaps, and the title, source, status, value and buttons.
+    let fixed: f32 = 20.0 + 4.0 * 5.0 + 18.0 + 16.0 + 13.0 + 15.0 + 20.0
+    let route_h: f32 = if strip { 8.0 + 1.0 + routes.to_f32() * 23.0 } else { 0.0 }
+    std.f32.max(card_h - fixed - route_h, 80.0)
+}
+
+/// The cards, in a row that moves sideways when they don't fit.
+priv fn cards(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let mix = s.engine.mixer
+    let n_in = mix.strips.len()
+    let card_h = std.f32.max(h - EDGE * 2.0 - 22.0, 160.0)
+    let total = (n_in + mix.buses.len()).to_f32() * (CARD_W + CARD_GAP) + 2.0 * ADD_W + EDGE + 1.0 + EDGE
+    let over = total > w - EDGE * 2.0
+    let bar_h: f32 = if over { 10.0 } else { 0.0 }
+    let first = if over { s.first } else { 0 }
+    v.row("cards", ui.Box { h: .Fixed(h - bar_h), gap: EDGE, pad: ui.Insets.all(EDGE), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        let show_in = first <= n_in
+        if show_in {
+            let in_w = std.f32.max((n_in - first).to_f32() * (CARD_W + CARD_GAP) + ADD_W, GROUP_MIN)
+            v.col("inputs", ui.Box { w: .Fixed(in_w), gap: 8.0 }) { mut v =>
+                section_title(mut v, "title", "INPUTS", t)
+                v.row("list", ui.Box { w: .Fixed(in_w), h: .Fixed(card_h), gap: CARD_GAP }) { mut v =>
+                    for i in first..n_in { v.col_ix(i, ui.Box { w: .Fixed(CARD_W) }) { mut v => strip_card(s, mix.strips[i], card_h, mut v) } }
+                    add_card(mut v, "add", .AddStrip, card_h, t)
+                }
+            }
+            v.rect("divider", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(t.border) }) })
+        }
+        let skip = if show_in { 0 } else { first - n_in - 1 }
+        let out_w = std.f32.max((mix.buses.len() - skip).to_f32() * (CARD_W + CARD_GAP) + ADD_W, GROUP_MIN)
+        v.col("outputs", ui.Box { w: .Fixed(out_w), gap: 8.0 }) { mut v =>
+            section_title(mut v, "title", "OUTPUTS", t)
+            v.row("list", ui.Box { w: .Fixed(out_w), h: .Fixed(card_h), gap: CARD_GAP }) { mut v =>
+                for i in skip..mix.buses.len() { v.col_ix(i, ui.Box { w: .Fixed(CARD_W) }) { mut v => bus_card(s, mix.buses[i], card_h, mut v) } }
+                add_card(mut v, "add", .AddBus, card_h, t)
+            }
+        }
+    }
+    if !over { return }
+    v.on_input({ move e =>
+        match e.kind {
+            .Wheel { dx, dy, .. } => {
+                let d = if std.f32.abs(dx) > std.f32.abs(dy) { dx } else { dy }
+                if std.f32.abs(d) < 0.5 { .Take } else { .Send(.Shift { by: if d > 0.0 { 1 } else { -1 } }) }
+            }
+            _ => .Pass
+        }
+    })
+    // A bar under the cards shows where they are; dragging it moves them.
+    let n = s.cards().to_f32()
+    let shown = std.f32.clamp((w - EDGE * 2.0) / (CARD_W + CARD_GAP) / n, 0.05, 1.0)
+    let track_w = w - EDGE * 2.0
+    v.col("bar", ui.Box { h: .Fixed(bar_h), pad: ui.Insets { left: EDGE, top: 0.0, right: EDGE, bottom: 4.0 } }) { mut v =>
+        v.stack("track", ui.Box { h: .Fixed(6.0) }) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, track_w, 6.0), radius: 3.0, fill: t.raised })
+            let at = std.f32.min(first.to_f32() / n, 1.0 - shown) * track_w
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at, 0.0, shown * track_w, 6.0), radius: 3.0, fill: t.faint })
+            v.rect("hit", ui.Box { h: .Fill })
+        }
+        v.on_drag({ e => if e.kind is .Cancel { .None } else { .Some(.ShiftTo { at: e.ratio_x() }) } })
+    }
+}
+
+/// A card's frame, outlined in the accent while its effects are open.
+priv fn card_style(t: Theme, selected: bool) -> ui.Style {
+    ui.Style { radius: 10.0, bg: .Some(t.card), border_w: 1.0, border: .Some(if selected { t.accent } else { t.border }) }
+}
+
+/// What a card is fed from or feeds; pressing it opens the menu of choices.
+priv fn picker(mut v: ui.View<Msg>, label: str, kind: MenuKind, t: Theme) {
+    v.row("pick", ui.Box { h: .Fixed(16.0), align: .Center, style: v.style(ui.Style { radius: 4.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(t.card_hover) }) }) { mut v =>
+        say_fit(mut v, "text", "${label} ▾", INNER_W, 11.0, ui.FACE_REGULAR, t.muted)
+    }
+    v.on_input({ move e =>
+        match e.kind {
+            .Down { .. } => .Send(.OpenMenu { kind: kind.clone(), x: e.rect.x + e.x, y: e.rect.y + e.y + 6.0 })
+            _ => .Pass
+        }
+    })
+}
+
+priv fn status_line(mut v: ui.View<Msg>, status: proto.PortStatus, t: Theme) {
+    v.row("status", ui.Box { h: .Fixed(13.0), align: .Center, gap: 5.0 }) { mut v =>
+        if port_status(t, status) is .Some(c) {
+            dot(mut v, "dot", c.0, 6.0)
+            say_fit(mut v, "text", c.1, INNER_W - 11.0, 10.0, ui.FACE_REGULAR, c.0)
+        }
+    }
+}
+
+priv fn strip_card(s: State, x: proto.Strip, card_h: f32, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let target = Target.Strip { id: x.id }
+    let open = s.fx == .Some(target)
+    let buses = s.engine.mixer.buses
+    v.col("card", ui.Box { w: .Fixed(CARD_W), h: .Fixed(card_h), gap: 4.0, pad: ui.Insets.all(10.0), style: v.style(card_style(t, open)) }) { mut v =>
+        v.row("title", ui.Box { h: .Fixed(18.0), align: .Center }) { mut v => say_fit(mut v, "text", x.name, INNER_W, 13.0, ui.FACE_SEMIBOLD, t.text) }
+        picker(mut v, source_label(x.source), .StripSource { id: x.id }, t)
+        status_line(mut v, x.status, t)
+        meter_and_fader(s, target, x.gain_db, fader_h(card_h, true, buses.len()), mut v)
+        v.row("value", ui.Box { h: .Fixed(15.0), justify: .Center }) { mut v => say(mut v, "text", fmt_db(x.gain_db), 11.0, ui.FACE_REGULAR, t.muted) }
+        v.row("keys", ui.Box { h: .Fixed(20.0), gap: 4.0, justify: .Center }) { mut v =>
+            chip(mut v, "mute", "Mute", x.mute, 0.0, t, .Mute { target })
+            chip(mut v, "fx", "FX", open || fx_active(x.effects), 0.0, t, .Fx { target })
+        }
+        v.col("rule", ui.Box { pad: ui.Insets.xy(0.0, 2.0) }) { mut v => rule(mut v, "line", t) }
+        v.col("routes", ui.Box { gap: 3.0 }) { mut v =>
+            for i in 0..buses.len() {
+                let b = buses[i]
+                v.row_ix(i, ui.Box {}) { mut v => chip(mut v, "route", b.name, x.routes.contains(b.id), INNER_W, t, .Route { strip: x.id, bus: b.id }) }
+            }
+        }
+    }
+}
+
+priv fn bus_card(s: State, b: proto.Bus, card_h: f32, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let target = Target.Bus { id: b.id }
+    let open = s.fx == .Some(target)
+    v.col("card", ui.Box { w: .Fixed(CARD_W), h: .Fixed(card_h), gap: 4.0, pad: ui.Insets.all(10.0), style: v.style(card_style(t, open)) }) { mut v =>
+        v.row("title", ui.Box { h: .Fixed(18.0), align: .Center }) { mut v => say_fit(mut v, "text", b.name, INNER_W, 13.0, ui.FACE_SEMIBOLD, t.text) }
+        picker(mut v, sink_label(b.sink, s.engine.network.peers), .BusSink { id: b.id }, t)
+        status_line(mut v, b.status, t)
+        meter_and_fader(s, target, b.gain_db, fader_h(card_h, false, 0), mut v)
+        v.row("value", ui.Box { h: .Fixed(15.0), justify: .Center }) { mut v => say(mut v, "text", fmt_db(b.gain_db), 11.0, ui.FACE_REGULAR, t.muted) }
+        v.row("keys", ui.Box { h: .Fixed(20.0), gap: 4.0, justify: .Center }) { mut v =>
+            chip(mut v, "mute", "Mute", b.mute, 0.0, t, .Mute { target })
+            chip(mut v, "fx", "FX", open || fx_active(b.effects), 0.0, t, .Fx { target })
+        }
+    }
+}
+
+/// A dashed-looking card with a `+`, which opens the menu of what can be added.
+priv fn add_card(mut v: ui.View<Msg>, key: str, kind: MenuKind, card_h: f32, t: Theme) {
+    let st = v.style(ui.Style { radius: 10.0, border_w: 1.0, border: .Some(t.border), bg: .Some(ui.Color.clear()), hover_bg: .Some(t.card_hover), hover_border: .Some(t.muted) })
+    v.col(key, ui.Box { w: .Fixed(ADD_W), h: .Fixed(card_h), align: .Center, justify: .Center, style: st }) { mut v =>
+        say(mut v, "plus", "+", 18.0, ui.FACE_REGULAR, t.faint)
+    }
+    v.on_input({ move e =>
+        match e.kind {
+            .Down { .. } => .Send(.OpenMenu { kind: kind.clone(), x: e.rect.x + e.x, y: e.rect.y + e.y + 6.0 })
+            _ => .Pass
+        }
+    })
+}
+
+/// The meters, peak and RMS for each side with gain reduction beside them, and the fader.
+priv fn meter_and_fader(s: State, target: Target, gain_db: f32, h: f32, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let d = s.disp_of(target)
+    let bar_h = h - 16.0
+    let dragging = s.drag.is_some()
+    v.row("fader", ui.Box { h: .Fixed(h), gap: 6.0, justify: .Center, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+        v.row("meters", ui.Box { w: .Hug, h: .Fill, gap: 2.0 }) { mut v =>
+            level_bar(mut v, "l", d.l, d.rms_l, bar_h, t)
+            level_bar(mut v, "r", d.r, d.rms_r, bar_h, t)
+            reduction_bar(mut v, d.red, bar_h, t)
+        }
+        let pos = db_to_pos(gain_db)
+        v.stack("track", ui.Box { w: .Fixed(28.0), h: .Fill }) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(12.0, 0.0, 4.0, bar_h), radius: 2.0, fill: t.track })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(12.0, bar_h * (1.0 - pos), 4.0, bar_h * pos), radius: 2.0, fill: tint(t.accent, 0.55) })
+            v.col("knob", ui.Box { h: .Fill, pad: ui.Insets { left: 2.0, top: bar_h * (1.0 - pos) - 7.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.decorative()
+                v.rect("face", ui.Box { w: .Fixed(24.0), h: .Fixed(14.0), style: v.style(ui.Style { radius: 4.0, bg: .Some(t.text), border_w: 1.0, border: .Some(t.border), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.35 }) })
+            }
+        }
+        v.on_input({ move e =>
+            match e.kind {
+                .Down { clicks, .. } => if clicks >= 2 { .Send(.ResetGain { target }) } else { .Send(.Grab { target, param: .Gain, x: e.x, y: e.y, w: e.rect.w, h: FADER_SPAN }) }
+                .Move => if dragging { .Send(.DragTo { x: e.x, y: e.y, fine: e.mods.shift }) } else { .Pass }
+                .Up { .. } | .Cancel => .Send(.Release)
+                .Wheel { dy, .. } => .Send(.Wheel { target, lines: 0.0 - dy / WHEEL_LINE })
+                _ => .Pass
+            }
+        })
+    }
+}
+
+/// One side's level: the peak faintly, the RMS in full.
+priv fn level_bar(mut v: ui.View<Msg>, key: str, peak: f32, rms: f32, h: f32, t: Theme) {
+    v.stack(key, ui.Box { w: .Fixed(5.0), h: .Fixed(h) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 5.0, h), radius: 2.0, fill: t.track })
+        let ph = level_pos(peak) * h
+        if ph >= 1.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, h - ph, 5.0, ph), radius: 2.0, fill: tint(level_color(t, peak), 0.45) }) }
+        let rh = level_pos(rms) * h
+        if rh >= 1.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, h - rh, 5.0, rh), radius: 2.0, fill: level_color(t, rms) }) }
+        v.decorative()
+    }
+}
+
+/// How far the dynamics turn it down, hanging from the top: the full height is 24 dB.
+priv fn reduction_bar(mut v: ui.View<Msg>, red: f32, h: f32, t: Theme) {
+    v.stack("gr", ui.Box { w: .Fixed(3.0), h: .Fixed(h) }) { mut v =>
+        let gh = std.f32.clamp(red / 24.0, 0.0, 1.0) * h
+        if gh >= 1.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 3.0, gh), radius: 1.5, fill: t.warn }) }
+        v.decorative()
+    }
+}

@@ -1,24 +1,291 @@
-/// What the window knows and what the user can do in it.
+/// What the window knows and what the user can do in it. Every action becomes the
+/// `proto.Command` the Rust window sent; gain, mute, routes, effects and the update channel
+/// change here at once, before the engine answers.
 namespace app
 
-@derive(Copy, Eq) pub enum Msg { QuitRelay }
+/// A strip or a bus: what a fader, meter or effects panel belongs to.
+@derive(Copy, Eq) pub enum Target { Strip { id: u32 }, Bus { id: u32 } }
+
+pub fn Target.id(t: Target) -> u32 { match t { .Strip { id } | .Bus { id } => id } }
+
+/// What a drag changes.
+@derive(Copy, Eq) pub enum Param { Gain, Band { i: u64 }, GateThreshold, CompThreshold, CompRatio, CompMakeup, LimiterCeiling }
+
+@derive(Copy, Eq) pub enum Page { Mixer, Settings }
+
+/// The parts of an effects chain that switch on and off.
+@derive(Copy, Eq) pub enum FxSwitch { Eq, Denoise, Gate, Compressor, Limiter }
+
+@derive(Eq) pub enum MenuKind { StripSource { id: u32 }, BusSink { id: u32 }, AddStrip, AddBus, ShareVideo { peer: str } }
+
+/// A menu, open below the point `x`, `y`.
+pub struct Menu { pub kind: MenuKind, pub x: f32, pub y: f32 }
+
+/// A drag in progress: where it started, the values it started from, and the size of what was
+/// pressed, which scales the movement.
+@derive(Copy)
+pub struct Drag {
+    pub target: Target
+    pub param: Param
+    pub x0: f32
+    pub y0: f32
+    pub a: f32
+    pub b: f32
+    pub w: f32
+    pub h: f32
+}
+
+@derive(Copy, Eq) pub enum Naming { Strip { id: u32 }, Bus { id: u32 }, Device }
+
+/// A new name being typed.
+pub struct Rename { pub what: Naming, pub text: str }
+
+/// What a meter shows: peaks and RMS that fall slowly, and gain reduction.
+@derive(Copy)
+pub struct Disp {
+    pub l: f32 = 0.0
+    pub r: f32 = 0.0
+    pub rms_l: f32 = 0.0
+    pub rms_r: f32 = 0.0
+    pub red: f32 = 0.0
+}
+
+@derive(Copy) pub struct Meter { pub target: Target, pub d: Disp }
+
+pub enum Msg {
+    /// Sends a command to the engine as it is.
+    Cmd { command: proto.Command }
+    Go { page: Page }
+    Restart
+    OpenMenu { kind: MenuKind, x: f32, y: f32 }
+    CloseMenu
+    /// Opens the effects of a strip or bus, or closes them.
+    Fx { target: Target }
+    CloseFx
+    Switch { target: Target, what: FxSwitch }
+    Mute { target: Target }
+    Route { strip: u32, bus: u32 }
+    /// A fader, slider or EQ band was pressed at `x`, `y` in a control `w` by `h`.
+    Grab { target: Target, param: Param, x: f32, y: f32, w: f32, h: f32 }
+    DragTo { x: f32, y: f32, fine: bool }
+    Release
+    /// The wheel over a fader, in lines up.
+    Wheel { target: Target, lines: f32 }
+    ResetGain { target: Target }
+    /// The EQ picture was pressed or wheeled at `x`, `y`; it is `w` by `h`.
+    EqPress { target: Target, x: f32, y: f32, w: f32, h: f32, clicks: u32 }
+    EqWheel { target: Target, x: f32, y: f32, w: f32, h: f32, lines: f32 }
+    /// Shows a peer's details, or hides them.
+    Expand { peer: str }
+    StartRename { what: Naming }
+    NameText { text: str }
+    NameDone
+    NameCancel
+    Channel { channel: proto.Channel }
+    /// Moves the mixer sideways by whole cards.
+    Shift { by: i64 }
+    ShiftTo { at: f32 }
+    DismissNotice
+    QuitRelay
+}
+
+/// 100 ns ticks, as `win.now` counts.
+pub const SECOND: i64 = 10_000_000
 
 pub struct State {
     pub engine: proto.EngineState = proto.EngineState {}
-    pub meters: proto.Meters = proto.Meters {}
+    /// The engine has sent its state at least once.
+    pub has_state: bool = false
+    pub meters: Vec<Meter> = []
     pub connected: bool = false
-    /// The engine isn't answering; the window is starting it again.
-    pub lost: bool = false
+    /// Connected at least once since the engine was last started.
+    pub ever: bool = false
+    pub started: i64 = 0
+    pub now: i64 = 0
+    pub page: Page = .Mixer
+    pub fx: Option<Target> = .None
+    pub menu: Option<Menu> = .None
+    pub drag: Option<Drag> = .None
+    /// The peer whose details show, or "".
+    pub expanded: str = ""
+    pub naming: Option<Rename> = .None
     pub notice: str = ""
     pub notice_error: bool = false
+    pub notice_at: i64 = 0
+    /// The first card the mixer shows, when there are more than fit.
+    pub first: u64 = 0
+    pub theme: Theme = Theme.dark()
+    /// Showing a state from a file, with no engine.
+    pub demo: bool = false
     pub quitting: bool = false
     pub messages: Vec<Msg> = []
     pub hwnd: u64 = 0
     pub dirty: bool = false
 }
 
-pub fn State.on(mut s: State, p: Post, m: Msg) {
+// ---- Finding things ------------------------------------------------------------------------------
+
+pub fn State.strip_at(s: State, id: u32) -> Option<u64> {
+    for i in 0..s.engine.mixer.strips.len() { if s.engine.mixer.strips[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn State.bus_at(s: State, id: u32) -> Option<u64> {
+    for i in 0..s.engine.mixer.buses.len() { if s.engine.mixer.buses[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn State.name_of(s: State, t: Target) -> str {
+    match t {
+        .Strip { id } => if s.strip_at(id) is .Some(i) { s.engine.mixer.strips[i].name.clone() } else { "" }
+        .Bus { id } => if s.bus_at(id) is .Some(i) { s.engine.mixer.buses[i].name.clone() } else { "" }
+    }
+}
+
+pub fn State.gain_of(s: State, t: Target) -> f32 {
+    match t {
+        .Strip { id } => if s.strip_at(id) is .Some(i) { s.engine.mixer.strips[i].gain_db } else { 0.0 }
+        .Bus { id } => if s.bus_at(id) is .Some(i) { s.engine.mixer.buses[i].gain_db } else { 0.0 }
+    }
+}
+
+pub fn State.effects_of(s: State, t: Target) -> Option<proto.Effects> {
+    match t {
+        .Strip { id } => if s.strip_at(id) is .Some(i) { .Some(s.engine.mixer.strips[i].effects.clone()) } else { .None }
+        .Bus { id } => if s.bus_at(id) is .Some(i) { .Some(s.engine.mixer.buses[i].effects.clone()) } else { .None }
+    }
+}
+
+pub fn State.disp_of(s: State, t: Target) -> Disp {
+    for m in s.meters { if m.target == t { return m.d } }
+    Disp {}
+}
+
+// ---- Changing things -----------------------------------------------------------------------------
+
+/// Sends a command, first making the change it asks for here.
+pub fn State.send(mut s: State, p: Post, move c: proto.Command) {
+    s.apply(c)
+    p.send(.Command { command: c })
+}
+
+/// Makes the change a command asks for, where the window can tell what it will be.
+pub fn State.apply(mut s: State, c: proto.Command) {
+    match c {
+        .SetStripGain { id, gain_db } => if s.strip_at(id) is .Some(i) { s.engine.mixer.strips[i].gain_db = gain_db }
+        .SetBusGain { id, gain_db } => if s.bus_at(id) is .Some(i) { s.engine.mixer.buses[i].gain_db = gain_db }
+        .SetStripMute { id, mute } => if s.strip_at(id) is .Some(i) { s.engine.mixer.strips[i].mute = mute }
+        .SetBusMute { id, mute } => if s.bus_at(id) is .Some(i) { s.engine.mixer.buses[i].mute = mute }
+        .SetStripEffects { id, effects } => if s.strip_at(id) is .Some(i) { s.engine.mixer.strips[i].effects = effects.clone() }
+        .SetBusEffects { id, effects } => if s.bus_at(id) is .Some(i) { s.engine.mixer.buses[i].effects = effects.clone() }
+        .SetStripName { id, name } => if s.strip_at(id) is .Some(i) { s.engine.mixer.strips[i].name = name.clone() }
+        .SetBusName { id, name } => if s.bus_at(id) is .Some(i) { s.engine.mixer.buses[i].name = name.clone() }
+        .SetRoute { strip, bus, on } => if s.strip_at(strip) is .Some(i) {
+            let routes: Vec<u32> = []
+            for b in s.engine.mixer.strips[i].routes { if b != bus { routes.push(b) } }
+            if on { routes.push(bus) }
+            s.engine.mixer.strips[i].routes = routes
+        }
+        .SetChannel { channel } => s.engine.update.channel = channel
+        .SetDeviceName { name } => s.engine.network.this_name = name.clone()
+        _ => {}
+    }
+}
+
+pub fn State.set_gain(mut s: State, p: Post, t: Target, db: f32) {
+    let g = tenth(std.f32.clamp(db, -60.0, 12.0))
+    match t {
+        .Strip { id } => s.send(p, .SetStripGain { id, gain_db: g })
+        .Bus { id } => s.send(p, .SetBusGain { id, gain_db: g })
+    }
+}
+
+pub fn State.set_effects(mut s: State, p: Post, t: Target, move fx: proto.Effects) {
+    match t {
+        .Strip { id } => s.send(p, .SetStripEffects { id, effects: fx })
+        .Bus { id } => s.send(p, .SetBusEffects { id, effects: fx })
+    }
+}
+
+pub fn State.begin_rename(mut s: State, what: Naming) {
+    let text = match what {
+        .Strip { id } => s.name_of(.Strip { id })
+        .Bus { id } => s.name_of(.Bus { id })
+        .Device => s.engine.network.this_name.clone()
+    }
+    s.menu = .None
+    s.naming = .Some(Rename { what, text })
+}
+
+pub fn State.on(mut s: State, p: Post, move m: Msg) needs { win.Os } {
     match m {
+        .Cmd { command } => {
+            // A removed strip or bus takes its effects panel with it.
+            let gone: Option<Target> = match command { .RemoveStrip { id } => .Some(.Strip { id }), .RemoveBus { id } => .Some(.Bus { id }), _ => .None }
+            if gone.is_some() && s.fx == gone { s.fx = .None }
+            s.menu = .None
+            s.send(p, command)
+        }
+        .Go { page } => { s.page = page; s.menu = .None }
+        .Restart => {
+            if !s.demo { win.open_path(engine_path(), "--background") }
+            s.started = s.now
+            s.ever = false
+        }
+        .OpenMenu { kind, x, y } => s.menu = .Some(Menu { kind, x, y })
+        .CloseMenu => s.menu = .None
+        .Fx { target } => s.fx = if s.fx == .Some(target) { .None } else { .Some(target) }
+        .CloseFx => s.fx = .None
+        .Switch { target, what } => if s.effects_of(target) is .Some(fx) {
+            let f = fx.clone()
+            match what {
+                .Eq => f.eq_enabled = !f.eq_enabled
+                .Denoise => f.denoise = !f.denoise
+                .Gate => f.gate.enabled = !f.gate.enabled
+                .Compressor => f.compressor.enabled = !f.compressor.enabled
+                .Limiter => f.limiter.enabled = !f.limiter.enabled
+            }
+            s.set_effects(p, target, f)
+        }
+        .Mute { target } => match target {
+            .Strip { id } => if s.strip_at(id) is .Some(i) { let on = !s.engine.mixer.strips[i].mute; s.send(p, .SetStripMute { id, mute: on }) }
+            .Bus { id } => if s.bus_at(id) is .Some(i) { let on = !s.engine.mixer.buses[i].mute; s.send(p, .SetBusMute { id, mute: on }) }
+        }
+        .Route { strip, bus } => if s.strip_at(strip) is .Some(i) {
+            let on = !s.engine.mixer.strips[i].routes.contains(bus)
+            s.send(p, .SetRoute { strip, bus, on })
+        }
+        .Grab { target, param, x, y, w, h } => s.grab(target, param, x, y, w, h)
+        .DragTo { x, y, fine } => s.drag_to(p, x, y, fine)
+        .Release => s.drag = .None
+        .Wheel { target, lines } => { let g = s.gain_of(target); s.set_gain(p, target, g + lines * 0.5) }
+        .ResetGain { target } => { s.drag = .None; s.set_gain(p, target, 0.0) }
+        .EqPress { target, x, y, w, h, clicks } => s.eq_press(p, target, x, y, w, h, clicks)
+        .EqWheel { target, x, y, w, h, lines } => s.eq_wheel(p, target, x, y, w, h, lines)
+        .Expand { peer } => s.expanded = if s.expanded == peer { "" } else { peer.clone() }
+        .StartRename { what } => s.begin_rename(what)
+        .NameText { text } => if s.naming is .Some(n) { s.naming = .Some(Rename { what: n.what, text: text.clone() }) }
+        .NameDone => {
+            if s.naming is .Some(n) {
+                let name = n.text.trim()
+                if name.len() > 0 {
+                    match n.what {
+                        .Strip { id } => s.send(p, .SetStripName { id, name: name.clone() })
+                        .Bus { id } => s.send(p, .SetBusName { id, name: name.clone() })
+                        .Device => s.send(p, .SetDeviceName { name: name.clone() })
+                    }
+                }
+            }
+            s.naming = .None
+        }
+        .NameCancel => s.naming = .None
+        .Channel { channel } => s.send(p, .SetChannel { channel })
+        .Shift { by } => {
+            let n = s.cards().to_i64()
+            s.first = std.num.clamp(s.first.to_i64() + by, 0, std.num.max(n - 1, 0)).to_u64()
+        }
+        .ShiftTo { at } => s.first = (std.f32.clamp(at, 0.0, 1.0) * s.cards().to_f32()).to_u64()
+        .DismissNotice => s.notice = ""
         .QuitRelay => {
             p.send(.Command { command: .Quit })
             s.quitting = true
@@ -26,21 +293,73 @@ pub fn State.on(mut s: State, p: Post, m: Msg) {
     }
 }
 
+/// How many cards the mixer has, its two `+` cards among them.
+pub fn State.cards(s: State) -> u64 { s.engine.mixer.strips.len() + s.engine.mixer.buses.len() + 2 }
+
+priv fn State.grab(mut s: State, t: Target, param: Param, x: f32, y: f32, w: f32, h: f32) {
+    let fx = s.effects_of(t) ?? proto.Effects {}
+    let (a, b): (f32, f32) = match param {
+        .Gain => (db_to_pos(s.gain_of(t)), 0.0)
+        .Band { i } => if fx.eq.get_view(i) is .Some(band) { (freq_to_x(band.freq), band.gain_db) } else { return }
+        _ => (fx_get(fx, param), 0.0)
+    }
+    s.drag = .Some(Drag { target: t, param, x0: x, y0: y, a, b, w: std.f32.max(w, 1.0), h: std.f32.max(h, 1.0) })
+}
+
+priv fn State.drag_to(mut s: State, p: Post, x: f32, y: f32, fine: bool) {
+    let .Some(d) = s.drag else { return }
+    // Shift moves it a fifth as far.
+    let k: f32 = if fine { 0.2 } else { 1.0 }
+    let dx = (x - d.x0) * k
+    let dy = (y - d.y0) * k
+    if d.param == .Gain {
+        s.set_gain(p, d.target, pos_to_db(d.a - dy / d.h))
+        return
+    }
+    let .Some(fx) = s.effects_of(d.target) else { return }
+    let f = fx.clone()
+    fx_drag(mut f, d, dx, dy)
+    s.set_effects(p, d.target, f)
+}
+
+/// Presses on the EQ picture: a band's handle starts a drag, and twice switches it off or on.
+priv fn State.eq_press(mut s: State, p: Post, t: Target, x: f32, y: f32, w: f32, h: f32, clicks: u32) {
+    let .Some(fx) = s.effects_of(t) else { return }
+    let .Some(i) = nearest_band(fx.eq, x, y, w, h, 10.0) else { return }
+    if clicks >= 2 {
+        let f = fx.clone()
+        f.eq[i].enabled = !f.eq[i].enabled
+        s.drag = .None
+        s.set_effects(p, t, f)
+        return
+    }
+    s.grab(t, .Band { i }, x, y, w, h)
+}
+
+/// The wheel over a band's handle changes how wide it is.
+priv fn State.eq_wheel(mut s: State, p: Post, t: Target, x: f32, y: f32, w: f32, h: f32, lines: f32) {
+    let .Some(fx) = s.effects_of(t) else { return }
+    let .Some(i) = nearest_band(fx.eq, x, y, w, h, 14.0) else { return }
+    let f = fx.clone()
+    f.eq[i].q = std.f32.clamp(f.eq[i].q * (1.0 + lines * 0.1), 0.1, 18.0)
+    s.set_effects(p, t, f)
+}
+
 /// Takes what the engine sent. True when something changed.
 pub fn State.take_mail(mut s: State, p: Post) -> bool needs { win.Os } {
-    let (connected, lost) = p.mail.with { mut b => (b.connected, b.lost) }
-    let changed = connected != s.connected || lost != s.lost
+    let connected = p.mail.with { mut b => b.connected }
+    let changed = connected != s.connected
     if connected && !s.connected { p.send(.Meters { on: true }) }
+    if connected { s.ever = true }
     s.connected = connected
-    s.lost = lost
     for m in p.take() {
         if m is .Ping { continue }
         changed = true
         match m {
             .Hello { .. } | .Ping => {}
-            .State { state } => s.engine = state.clone()
-            .Meters { meters } => s.meters = meters.clone()
-            .Notice { text, error } => { s.notice = text.clone(); s.notice_error = error }
+            .State { state } => s.take_state(state.clone())
+            .Meters { meters } => s.take_meters(meters)
+            .Notice { text, error } => s.tell(text, error)
             .Show => if s.hwnd != 0 {
                 let _ = win.Api.show_window(s.hwnd, if win.Api.is_iconic(s.hwnd) != 0 { 9 } else { 5 })
                 let _ = win.Api.set_foreground(s.hwnd)
@@ -50,14 +369,81 @@ pub fn State.take_mail(mut s: State, p: Post) -> bool needs { win.Os } {
     changed
 }
 
-pub fn draw(s: State, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
-    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
-    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }) { mut v =>
-        v.text("title", "Relay", ui.StyleId.none())
-        let status = if s.connected { "Engine ${s.engine.version} is running." } else if s.lost { "Starting the engine…" } else { "Connecting…" }
-        v.text("status", status, ui.StyleId.none())
-        if !s.notice.is_empty() { v.text("notice", s.notice, ui.StyleId.none()) }
-        v.button("quit", "Quit Relay", .QuitRelay)
+pub fn State.tell(mut s: State, text: str, error: bool) {
+    s.notice = text.clone()
+    s.notice_error = error
+    s.notice_at = s.now
+}
+
+/// A new state from the engine. The control being dragged keeps the value the user gave it.
+pub fn State.take_state(mut s: State, move n: proto.EngineState) {
+    if s.drag is .Some(d) {
+        match d.target {
+            .Strip { id } => if s.strip_at(id) is .Some(i) {
+                for j in 0..n.mixer.strips.len() {
+                    if n.mixer.strips[j].id == id {
+                        n.mixer.strips[j].gain_db = s.engine.mixer.strips[i].gain_db
+                        n.mixer.strips[j].effects = s.engine.mixer.strips[i].effects.clone()
+                    }
+                }
+            }
+            .Bus { id } => if s.bus_at(id) is .Some(i) {
+                for j in 0..n.mixer.buses.len() {
+                    if n.mixer.buses[j].id == id {
+                        n.mixer.buses[j].gain_db = s.engine.mixer.buses[i].gain_db
+                        n.mixer.buses[j].effects = s.engine.mixer.buses[i].effects.clone()
+                    }
+                }
+            }
+        }
     }
+    s.engine = n
+    s.has_state = true
+    if s.first >= s.cards() { s.first = 0 }
+}
+
+/// New levels: peaks and RMS jump up at once and fall in `tick`.
+pub fn State.take_meters(mut s: State, m: proto.Meters) {
+    for x in m.strips { s.take_level(.Strip { id: x.id }, x.level) }
+    for x in m.buses { s.take_level(.Bus { id: x.id }, x.level) }
+}
+
+priv fn State.take_level(mut s: State, t: Target, l: proto.Level) {
+    for m in mut s.meters {
+        if m.target == t {
+            m.d = Disp {
+                l: std.f32.max(m.d.l, l.peak_l), r: std.f32.max(m.d.r, l.peak_r)
+                rms_l: std.f32.max(m.d.rms_l, l.rms_l), rms_r: std.f32.max(m.d.rms_r, l.rms_r), red: l.reduction_db
+            }
+            return
+        }
+    }
+    s.meters.push(Meter { target: t, d: Disp { l: l.peak_l, r: l.peak_r, rms_l: l.rms_l, rms_r: l.rms_r, red: l.reduction_db } })
+}
+
+/// Lets the meters fall at 24 dB a second and the notice go after five. True when something moved.
+pub fn State.tick(mut s: State, now: i64) -> bool {
+    let dt = std.f32.clamp((now - s.now).to_f32() / SECOND.to_f32(), 0.0, 0.5)
+    s.now = now
+    let fall = std.f32.pow(10.0, -24.0 * dt / 20.0)
+    let moved = false
+    for m in mut s.meters {
+        if m.d.l > 0.0005 || m.d.r > 0.0005 || m.d.rms_l > 0.0005 || m.d.rms_r > 0.0005 { moved = true }
+        m.d.l *= fall
+        m.d.r *= fall
+        m.d.rms_l *= fall
+        m.d.rms_r *= fall
+    }
+    if s.notice.len() > 0 && now - s.notice_at > 5 * SECOND {
+        s.notice = ""
+        moved = true
+    }
+    moved
+}
+
+/// How the engine is doing, as the header shows it.
+@derive(Copy, Eq) pub enum Conn { Starting, Connected, Lost }
+
+pub fn State.conn(s: State) -> Conn {
+    if s.connected { .Connected } else if !s.ever && s.now - s.started < 8 * SECOND { .Starting } else { .Lost }
 }

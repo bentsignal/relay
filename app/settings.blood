@@ -1,0 +1,80 @@
+/// Settings: updates, Relay's devices, the network, this device and the engine.
+namespace app
+
+priv const PAGE_W: f32 = 520.0
+
+pub fn settings_page(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let t = s.theme
+    if !s.has_state { v.rect("empty", ui.Box { h: .Fixed(h) }); return }
+    let e = s.engine
+    let side = std.f32.max((w - PAGE_W) / 2.0, 24.0)
+    v.scroll("settings", ui.Box { h: .Fixed(h), style: v.style(ui.Style { pad: ui.Insets { left: side, top: 24.0, right: side, bottom: 24.0 } }) }) { mut v =>
+        row(mut v, "channel", "Updates", t) { mut v =>
+            segmented(mut v, "pick", ["Stable", "Dev"], if e.update.channel == .Dev { 1 } else { 0 }, t, { i => .Channel { channel: if i == 1 { .Dev } else { .Stable } } })
+        }
+        row(mut v, "version", "Version", t) { mut v =>
+            say(mut v, "text", update_text(e.update, e.version), 12.0, ui.FACE_REGULAR, t.muted)
+            match e.update.state {
+                .Ready { .. } => primary_button(mut v, "apply", "Restart to update", t, .Cmd { command: .ApplyUpdate })
+                .Checking | .Downloading { .. } => {}
+                _ => button(mut v, "check", "Check now", t, .Cmd { command: .CheckForUpdates })
+            }
+        }
+        row(mut v, "va", "Relay's audio devices", t) { mut v =>
+            let va = e.virtual_audio.state
+            say(mut v, "text", virtual_audio_text(va), 12.0, ui.FACE_REGULAR, if va is .Error { .. } { t.bad } else { t.muted })
+            if va is .NeedsInstall { primary_button(mut v, "install", "Install", t, .Cmd { command: .InstallVirtualAudio }) }
+            if va is .Error { .. } { button(mut v, "retry", "Retry", t, .Cmd { command: .InstallVirtualAudio }) }
+        }
+        let relay_default = e.virtual_audio.is_default
+        row(mut v, "default", "Use Relay as the system audio device", t) { mut v =>
+            toggle(mut v, "on", "Use Relay as the system audio device", relay_default, t, .Cmd { command: .MakeRelayDefault { on: !relay_default } })
+        }
+        let net_on = e.network.enabled
+        row(mut v, "net", "Find devices on this network", t) { mut v =>
+            toggle(mut v, "on", "Find devices on this network", net_on, t, .Cmd { command: .SetNetworkEnabled { on: !net_on } })
+        }
+        row(mut v, "camera", "Relay Camera", t) { mut v =>
+            if e.video.camera_supported { say(mut v, "ready", "Ready", 12.0, ui.FACE_REGULAR, t.muted) }
+            else { button(mut v, "setup", "Set up", t, .Cmd { command: .InstallVirtualAudio }) }
+        }
+        row(mut v, "me", "This device", t) { mut v =>
+            v.col("names", ui.Box { w: .Hug, gap: 2.0, align: .End }) { mut v =>
+                say(mut v, "name", e.network.this_name, 12.0, ui.FACE_REGULAR, t.muted)
+                if e.network.this_id.len() > 0 { say(mut v, "id", "ID ${e.network.this_id}", 11.0, ui.FACE_REGULAR, t.faint) }
+            }
+            button(mut v, "rename", "Rename", t, .StartRename { what: .Device })
+        }
+        row(mut v, "devices", "Sound devices", t) { mut v =>
+            say(mut v, "count", "${hardware(e.devices.inputs)} inputs · ${hardware(e.devices.outputs)} outputs · ${e.apps.len()} apps playing", 12.0, ui.FACE_REGULAR, t.muted)
+        }
+        row(mut v, "engine", "Engine", t) { mut v =>
+            v.col("lines", ui.Box { w: .Hug, gap: 2.0, align: .End }) { mut v =>
+                say(mut v, "health", health_text(e.engine), 12.0, ui.FACE_REGULAR, t.muted)
+                if e.engine.uptime_s > 0 { say(mut v, "up", "Running for ${uptime_text(e.engine.uptime_s)}", 11.0, ui.FACE_REGULAR, t.faint) }
+            }
+        }
+        row(mut v, "quit", "Quit Relay and stop its devices", t) { mut v =>
+            button(mut v, "quit", "Quit Relay", t, .QuitRelay)
+        }
+    }
+}
+
+/// How many devices are not Relay's own.
+priv fn hardware(ds: [proto.DeviceInfo]) -> u64 {
+    let n: u64 = 0
+    for d in ds { if !d.is_relay { n += 1 } }
+    n
+}
+
+/// A setting: its name on the left, its controls on the right, a line under it.
+priv fn row(mut v: ui.View<Msg>, key: str, label: str, t: Theme, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fixed(PAGE_W) }) { mut v =>
+        v.row("line", ui.Box { align: .Center, gap: 16.0, pad: ui.Insets.xy(0.0, 10.0), min_h: 48.0 }) { mut v =>
+            say(mut v, "label", label, 13.0, ui.FACE_REGULAR, t.text)
+            v.space()
+            v.row("controls", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v => body(mut v) }
+        }
+        rule(mut v, "rule", t)
+    }
+}

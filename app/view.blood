@@ -1,0 +1,122 @@
+/// The window: the header with the engine's health and the pages, and what lies over them:
+/// menus, the rename question and notices.
+namespace app
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let w = v.width()
+    let h = v.height()
+    v.stack("window", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(t.bg) }) }) { mut v =>
+        v.col("root", ui.Box { h: .Fill }) { mut v =>
+            header(s, mut v)
+            let body_h = std.f32.max(h - HEADER_H, 0.0)
+            match s.page {
+                .Mixer => v.row("body", ui.Box { h: .Fixed(body_h) }) { mut v =>
+                    mixer_page(s, std.f32.max(w - PEERS_W, 200.0), body_h, mut v)
+                    peers_panel(s, body_h, mut v)
+                }
+                .Settings => settings_page(s, w, body_h, mut v)
+            }
+        }
+        if s.menu is .Some(m) { menu(s, m, w, h, mut v) }
+        if s.naming is .Some(n) { rename(s, n, mut v) }
+        if s.notice.len() > 0 { notice(s, mut v) }
+    }
+}
+
+priv fn header(s: State, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let conn = s.conn()
+    let (color, label) = match conn { .Starting => (t.warn, "Starting"), .Connected => (t.good, "Running"), .Lost => (t.bad, "Engine stopped") }
+    v.col("header", ui.Box { h: .Fixed(HEADER_H) }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed(HEADER_H - 1.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 16.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+            say(mut v, "title", "Relay", 15.0, ui.FACE_BOLD, t.text)
+            v.row("status", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                dot(mut v, "dot", color, 8.0)
+                say(mut v, "text", label, 12.0, ui.FACE_REGULAR, t.muted)
+            }
+            if conn == .Lost { button(mut v, "restart", "Restart", t, .Restart) }
+            v.space()
+            chip(mut v, "mixer", "Mixer", s.page == .Mixer, 0.0, t, .Go { page: .Mixer })
+            chip(mut v, "settings", "Settings", s.page == .Settings, 0.0, t, .Go { page: .Settings })
+        }
+        rule(mut v, "rule", t)
+    }
+}
+
+priv const MENU_W: f32 = 260.0
+priv const MENU_ROW: f32 = 28.0
+priv const MENU_MAX_H: f32 = 420.0
+
+/// A menu by where it was opened. A press anywhere else closes it.
+priv fn menu(s: State, m: Menu, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let items = menu_items(s, m.kind)
+    let full = items.len().to_f32() * MENU_ROW + 8.0
+    let panel_h = std.f32.min(full, MENU_MAX_H)
+    let left = std.f32.clamp(m.x, 8.0, std.f32.max(w - MENU_W - 8.0, 8.0))
+    let top = std.f32.clamp(m.y, 8.0, std.f32.max(h - panel_h - 8.0, 8.0))
+    v.stack("menu", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        v.rect("away", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.CloseMenu)
+        v.key(.Escape, ui.Mods {}, .CloseMenu)
+        v.col("place", ui.Box { pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let panel = v.style(ui.Style { radius: 8.0, bg: .Some(t.card), border_w: 1.0, border: .Some(t.border), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.45 })
+            v.col("panel", ui.Box { w: .Fixed(MENU_W), h: .Fixed(panel_h), style: panel }) { mut v =>
+                v.scroll("items", ui.Box { h: .Fill, pad: ui.Insets.all(4.0) }) { mut v =>
+                    for i in 0..items.len() { v.row_ix(i, ui.Box {}) { mut v => menu_row(mut v, items[i], t) } }
+                }
+            }
+        }
+    }
+}
+
+priv fn menu_row(mut v: ui.View<Msg>, it: Item, t: Theme) {
+    let f = font(12.0, ui.FACE_REGULAR)
+    let label = fit(mut v, it.label, f, MENU_W - 28.0)
+    let st = v.style(ui.Style { font: f, color: .Some(if it.danger { t.bad } else { t.text }), radius: 5.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(t.raised), pad: ui.Insets.xy(10.0, 6.0) })
+    v.button_box("item", label, .Fill, .Fixed(MENU_ROW), st, it.msg.clone())
+}
+
+/// The field of the rename question, to give it the keys.
+pub fn name_field() -> ui.Id { ui.key("window").child("rename").child("place").child("panel").child("name").child("field") }
+
+priv fn rename(s: State, n: Rename, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let title = match n.what { .Strip { .. } => "Rename input", .Bus { .. } => "Rename output", .Device => "Name this device" }
+    let note = match n.what { .Device => "Other devices on the network see this name.", _ => "" }
+    v.stack("rename", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.overlay) }) }) { mut v =>
+        v.rect("away", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.NameCancel)
+        v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let panel = v.style(ui.Style { radius: 12.0, bg: .Some(t.card), border_w: 1.0, border: .Some(t.border), pad: ui.Insets.all(20.0), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.5 })
+            v.col("panel", ui.Box { w: .Fixed(380.0), gap: 14.0, style: panel }) { mut v =>
+                v.key(.Escape, ui.Mods {}, .NameCancel)
+                v.key(.Enter, ui.Mods {}, .NameDone)
+                say(mut v, "title", title, 15.0, ui.FACE_SEMIBOLD, t.text)
+                v.stack("name", ui.Box { h: .Fixed(34.0) }) { mut v =>
+                    let st = v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(t.text), caret_ink: .Some(t.text), radius: 6.0, bg: .Some(t.track), border_w: 1.0, border: .Some(t.border), pad: ui.Insets.xy(10.0, 8.0) })
+                    v.field("field", title, n.text, ui.FieldSpec { h: .Fill, style: st }, { move text => .NameText { text } })
+                }
+                if note.len() > 0 { say(mut v, "note", note, 12.0, ui.FACE_REGULAR, t.muted) }
+                v.row("answers", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.space()
+                    button(mut v, "cancel", "Cancel", t, .NameCancel)
+                    primary_button(mut v, "save", "Save", t, .NameDone)
+                }
+            }
+        }
+    }
+}
+
+/// What the engine told the user, at the bottom left for five seconds.
+priv fn notice(s: State, mut v: ui.View<Msg>) {
+    let t = s.theme
+    v.col("notice", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 16.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        let st = v.style(ui.Style { radius: 8.0, bg: .Some(t.raised), border_w: 1.0, border: .Some(if s.notice_error { t.bad } else { t.border }), shadow_blur: 12.0, shadow_dy: 4.0, shadow_alpha: 0.35, fade_enter: true })
+        v.row("pill", ui.Box { w: .Hug, align: .Center, pad: ui.Insets.xy(12.0, 8.0), style: st }) { mut v =>
+            v.on_click(.DismissNotice)
+            say(mut v, "text", s.notice, 12.0, ui.FACE_REGULAR, t.text)
+        }
+    }
+}

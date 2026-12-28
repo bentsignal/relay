@@ -1,0 +1,17 @@
+{
+  "version": "0.2.0",
+  "mixer": {
+    "strips": [
+      { "id": 1, "name": "Mic", "source": { "Device": { "key": "{mic-1}", "name": "Microphone (USB Audio)" } }, "routes": [1], "status": { "Missing": { "why": "Unplugged" } } },
+      { "id": 2, "name": "New input", "source": "None", "routes": [] }
+    ],
+    "buses": [
+      { "id": 1, "name": "Output", "sink": "None", "status": "Starting" }
+    ]
+  },
+  "devices": { "outputs": [ { "key": "{spk-1}", "name": "Speakers (Realtek)", "is_default": true } ] },
+  "virtual_audio": { "state": { "Error": { "why": "The driver install was cancelled." } } },
+  "network": { "this_id": "3f9a1c07b2e4", "this_name": "Studio PC", "enabled": true, "problem": "Port 47100 is in use by another program", "firewall_blocked": true },
+  "update": { "channel": "Stable", "current": "0.2.0", "state": { "Ready": { "version": "0.2.1" } } },
+  "engine": { "cpu_pct": 41.0, "block_ms": 10.0, "overruns": 112, "uptime_s": 340 }
+}

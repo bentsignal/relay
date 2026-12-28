@@ -1,0 +1,41 @@
+namespace app
+
+test "gains read as the Rust window wrote them" {
+    assert fmt_db(-60.0) == "-∞" && fmt_db(0.02) == "0.0" && fmt_db(3.45) == "+3.5" && fmt_db(-12.0) == "-12.0"
+    assert signed(0.0, 1) == "+0.0" && signed(-4.5, 1) == "-4.5"
+    assert fmt_freq(80.0) == "80" && fmt_freq(1200.0) == "1.2k" && fmt_freq(12000.0) == "12.0k"
+}
+
+test "the fader puts 0 dB near 78% and comes back to what it was given" {
+    assert db_to_pos(-60.0) == 0.0 && db_to_pos(-80.0) == 0.0 && db_to_pos(12.0) == 1.0
+    let zero = db_to_pos(0.0)
+    assert zero > 0.76 && zero < 0.80
+    for db in [-48.0f32, -20.0, -6.0, 0.0, 6.0, 12.0] { assert std.f32.abs(pos_to_db(db_to_pos(db)) - db) < 0.01 }
+    assert pos_to_db(0.0) == -60.0 && pos_to_db(2.0) == 12.0
+    assert tenth(3.449) == 3.4 && tenth(-0.06) == -0.1
+}
+
+test "meters span 60 dB and change colour near the top" {
+    let t = Theme.dark()
+    assert level_pos(0.0) == 0.0 && level_pos(1.0) == 1.0
+    assert std.f32.abs(level_pos(dsp.db_to_gain(-30.0)) - 0.5) < 0.001
+    assert level_color(t, 1.0) == t.meter_hi && level_color(t, dsp.db_to_gain(-6.0)) == t.meter_mid && level_color(t, 0.01) == t.meter_lo
+}
+
+test "sources, sinks and links are named plainly" {
+    assert source_label(.App { process: "Spotify.exe" }) == "Spotify" && source_label(.Loopback { key: "k", name: "Speakers" }) == "Speakers (all)"
+    assert source_label(.None) == "Choose input" && source_label(.Virtual { index: 0 }) == "Relay"
+    let peers = [proto.Peer { id: "ab", name: "Laptop" }]
+    assert sink_label(.Network { peer: "ab" }, peers) == "To Laptop" && sink_label(.Network { peer: "zz" }, peers) == "To a device"
+    assert link_text(proto.Peer { id: "x", name: "y", state: .Live, stats: proto.LinkStats { rtt_ms: 0.2 } }) == "Connected · 1 ms"
+    assert link_text(proto.Peer { id: "x", name: "y", state: .Lost { why: "Gone" } }) == "Gone"
+}
+
+test "the settings page says where updates and the engine are" {
+    assert update_text(proto.Update { state: .Downloading { done: 0.426 } }, "1.0") == "Downloading… 43%"
+    assert update_text(proto.Update {}, "1.0") == "Relay 1.0 · up to date"
+    assert health_text(proto.EngineHealth { cpu_pct: 3.74, block_ms: 10.0, overruns: 2 }) == "3.7% CPU · 10.0 ms blocks · 2 late"
+    assert uptime_text(11520) == "3 h 12 min" && uptime_text(59) == "59 s"
+    let bands = [dsp.EqBand { kind: .HighPass, freq: 90.0 }, dsp.EqBand { freq: 3200.0, gain_db: 5.0 }, dsp.EqBand { enabled: false }]
+    assert bands_text(bands) == "HP 90  ·  3.2k +5.0"
+}

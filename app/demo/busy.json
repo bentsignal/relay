@@ -1,0 +1,88 @@
+{
+  "version": "0.2.0",
+  "mixer": {
+    "strips": [
+      { "id": 1, "name": "Mic", "source": { "Device": { "key": "{mic-1}", "name": "Microphone (USB Audio)" } },
+        "gain_db": 3.5, "routes": [1, 2, 3], "status": "Running",
+        "effects": {
+          "eq_enabled": true, "denoise": true,
+          "eq": [
+            { "enabled": true, "kind": "HighPass", "freq": 90.0, "q": 0.707, "gain_db": 0.0 },
+            { "enabled": true, "kind": "LowShelf", "freq": 140.0, "q": 0.707, "gain_db": -3.0 },
+            { "enabled": true, "kind": "Peak", "freq": 420.0, "q": 1.4, "gain_db": -4.5 },
+            { "enabled": true, "kind": "Peak", "freq": 3200.0, "q": 1.0, "gain_db": 5.0 },
+            { "enabled": false, "kind": "HighShelf", "freq": 9000.0, "q": 0.707, "gain_db": 2.0 }
+          ],
+          "gate": { "enabled": true, "threshold_db": -48.0 },
+          "compressor": { "enabled": true, "threshold_db": -22.0, "ratio": 4.0, "makeup_db": 6.0 },
+          "limiter": { "enabled": false, "ceiling_db": -1.0 }
+        } },
+      { "id": 2, "name": "Music", "source": { "App": { "process": "Spotify.exe" } }, "gain_db": -8.0, "routes": [1], "status": "Running" },
+      { "id": 3, "name": "Game", "source": { "Loopback": { "key": "{spk-1}", "name": "Speakers (Realtek)" } }, "gain_db": -2.0, "routes": [1, 2], "status": "Running" },
+      { "id": 4, "name": "Laptop", "source": { "Network": { "peer": "b71c22d4e0aa", "stream": 1 } }, "gain_db": 0.0, "routes": [1], "status": "Running" },
+      { "id": 5, "name": "Discord", "source": { "App": { "process": "Discord.exe" } }, "gain_db": -60.0, "mute": true, "routes": [1], "status": { "Missing": { "why": "Discord isn't playing" } } }
+    ],
+    "buses": [
+      { "id": 1, "name": "Headphones", "sink": { "Device": { "key": "{hp-1}", "name": "Headphones (Arctis 7)" } }, "gain_db": 0.0, "status": "Running" },
+      { "id": 2, "name": "Stream", "sink": { "VirtualMic": { "index": 0 } }, "gain_db": -1.5, "status": "Running",
+        "effects": { "limiter": { "enabled": true, "ceiling_db": -1.0 } } },
+      { "id": 3, "name": "To Laptop", "sink": { "Network": { "peer": "b71c22d4e0aa" } }, "gain_db": 0.0, "status": "Running" },
+      { "id": 4, "name": "Speakers", "sink": { "Device": { "key": "{spk-1}", "name": "Speakers (Realtek)" } }, "gain_db": -6.0, "mute": true, "status": { "Error": { "why": "The device is in use" } } }
+    ]
+  },
+  "devices": {
+    "inputs": [
+      { "key": "{mic-1}", "name": "Microphone (USB Audio)", "is_default": true },
+      { "key": "{cam-mic}", "name": "Webcam Microphone" },
+      { "key": "{relay-in}", "name": "Relay Mic", "is_relay": true }
+    ],
+    "outputs": [
+      { "key": "{hp-1}", "name": "Headphones (Arctis 7)", "is_default": true },
+      { "key": "{spk-1}", "name": "Speakers (Realtek)" },
+      { "key": "{relay-out}", "name": "Relay", "is_relay": true }
+    ]
+  },
+  "apps": [
+    { "pid": 4120, "process": "Spotify.exe", "name": "Spotify" },
+    { "pid": 8812, "process": "firefox.exe", "name": "Firefox" },
+    { "pid": 9001, "process": "Discord.exe", "name": "Discord" }
+  ],
+  "virtual_audio": { "state": "Ready", "is_default": true },
+  "network": {
+    "this_id": "3f9a1c07b2e4", "this_name": "Studio PC", "enabled": true, "port": 47100,
+    "peers": [
+      { "id": "b71c22d4e0aa", "name": "Laptop", "platform": "Macos", "version": "0.2.0", "paired": true, "state": "Live",
+        "addresses": ["192.168.1.24:47100"],
+        "stats": { "rtt_ms": 3.2, "jitter_ms": 0.6, "loss_pct": 0.1, "buffer_ms": 20.0, "send_kbps": 512.0, "recv_kbps": 256.0, "glitches": 2 },
+        "incoming": [ { "id": 1, "kind": "Audio", "name": "Mix" }, { "id": 2, "kind": "Video", "name": "Screen" } ] },
+      { "id": "c04f9e1b77d3", "name": "Living room", "platform": "Windows", "version": "0.2.0", "paired": true, "state": { "Degraded": { "why": "Losing 4% of packets" } },
+        "addresses": ["192.168.1.40:47100"],
+        "stats": { "rtt_ms": 18.5, "jitter_ms": 6.1, "loss_pct": 4.2, "buffer_ms": 60.0, "send_kbps": 96.0, "recv_kbps": 4200.0, "glitches": 31 },
+        "incoming": [ { "id": 3, "kind": "Video", "name": "Camera" } ] },
+      { "id": "d9e8a7b6c5f4", "name": "Office iMac", "platform": "Macos", "version": "0.2.0", "state": "Incoming", "addresses": ["192.168.1.51:47100"] },
+      { "id": "e1f2a3b4c5d6", "name": "Workshop", "platform": "Linux", "version": "0.2.0", "state": "Available", "addresses": ["192.168.1.77:47100"] },
+      { "id": "f6e5d4c3b2a1", "name": "Tablet", "platform": "Other", "version": "0.2.0", "state": "Requesting" },
+      { "id": "a1b2c3d4e5f6", "name": "Bedroom PC", "platform": "Windows", "version": "0.2.0", "state": "Connecting" },
+      { "id": "0a1b2c3d4e5f", "name": "Old laptop", "platform": "Windows", "version": "0.1.4", "state": { "Refused": { "why": "Needs a newer Relay" } } },
+      { "id": "9f8e7d6c5b4a", "name": "Garage", "platform": "Linux", "version": "0.2.0", "paired": true, "state": { "Lost": { "why": "Stopped answering" } } },
+      { "id": "5a5a5a5a5a5a", "name": "Travel laptop", "platform": "Macos", "version": "0.2.0", "paired": true, "state": "Offline" }
+    ]
+  },
+  "video": {
+    "sources": [
+      { "key": "screen:1", "name": "Display 1", "kind": "Screen" },
+      { "key": "screen:2", "name": "Display 2", "kind": "Screen" },
+      { "key": "window:obs", "name": "OBS Studio", "kind": "Window" },
+      { "key": "camera:1", "name": "Logitech C920", "kind": "Camera" }
+    ],
+    "sending": [
+      { "id": 7, "source": "screen:1", "peer": "b71c22d4e0aa", "with_audio": true, "status": "Running", "width": 1920, "height": 1080, "fps": 60.0, "kbps": 8400.0, "encoder": "NVENC H.264" }
+    ],
+    "receiving": [
+      { "peer": "c04f9e1b77d3", "stream": 3, "name": "Camera", "width": 1280, "height": 720, "fps": 30.0, "latency_ms": 85.0, "as_camera": true, "decoder": "Media Foundation" }
+    ],
+    "camera_supported": true
+  },
+  "update": { "channel": "Dev", "current": "0.2.0", "state": { "Available": { "version": "0.2.1-dev.4" } } },
+  "engine": { "cpu_pct": 3.7, "block_ms": 10.0, "overruns": 2, "uptime_s": 11520 }
+}

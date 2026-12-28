@@ -1,0 +1,158 @@
+/// Relay's own look: the colours, spacing and type sizes of the Rust window, and the small controls
+/// built from them (buttons, chips, switches, dots).
+namespace app
+
+@derive(Copy)
+pub struct Theme {
+    pub bg: ui.Color
+    pub panel: ui.Color
+    pub card: ui.Color
+    pub card_hover: ui.Color
+    pub raised: ui.Color
+    pub border: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub faint: ui.Color
+    pub accent: ui.Color
+    pub accent_text: ui.Color
+    pub good: ui.Color
+    pub warn: ui.Color
+    pub bad: ui.Color
+    pub meter_lo: ui.Color
+    pub meter_mid: ui.Color
+    pub meter_hi: ui.Color
+    pub track: ui.Color
+    pub overlay: ui.Color
+    /// The background as `0xrrggbb`, for the title bar.
+    pub bg_hex: u32
+    pub light: bool
+}
+
+pub fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+pub fn Theme.dark() -> Theme {
+    Theme {
+        bg: rgb(0x0f1012), panel: rgb(0x151619), card: rgb(0x1b1c20), card_hover: rgb(0x212328), raised: rgb(0x282a30)
+        border: rgb(0x2a2c32), text: rgb(0xeceef2), muted: rgb(0x9a9ea8), faint: rgb(0x5d616b), accent: rgb(0x7c8cff)
+        accent_text: rgb(0x0f1012), good: rgb(0x3ccf8e), warn: rgb(0xf2b544), bad: rgb(0xf0605d)
+        meter_lo: rgb(0x3ccf8e), meter_mid: rgb(0xd6d45a), meter_hi: rgb(0xf0605d), track: rgb(0x0b0c0e)
+        overlay: ui.Color.from_rgb(0x000000, 0.6), bg_hex: 0x0f1012, light: false
+    }
+}
+
+pub fn Theme.light() -> Theme {
+    Theme {
+        bg: rgb(0xf4f5f7), panel: rgb(0xeceef1), card: rgb(0xffffff), card_hover: rgb(0xf7f8fa), raised: rgb(0xe6e8ec)
+        border: rgb(0xdcdfe4), text: rgb(0x16181c), muted: rgb(0x60646d), faint: rgb(0xa2a6ae), accent: rgb(0x4e5ff0)
+        accent_text: rgb(0xffffff), good: rgb(0x1fa36b), warn: rgb(0xc98a12), bad: rgb(0xd8423f)
+        meter_lo: rgb(0x2bb47a), meter_mid: rgb(0xc2b02c), meter_hi: rgb(0xd8423f), track: rgb(0xe4e6ea)
+        overlay: ui.Color.from_rgb(0x000000, 0.33), bg_hex: 0xf4f5f7, light: true
+    }
+}
+
+/// A colour seen through: `with_alpha` in the Rust window.
+pub fn tint(c: ui.Color, a: f32) -> ui.Color { c.with_alpha(a) }
+
+// ---- Type ----------------------------------------------------------------------------------------
+
+pub fn font(size: f32, face: u8) -> ui.Font { ui.Font.sized(size, face) }
+
+pub fn ink(size: f32, face: u8, color: ui.Color) -> ui.Style { ui.Style { font: font(size, face), color: .Some(color) } }
+
+/// One line of text.
+pub fn say(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color) {
+    v.text(key, text, v.style(ink(size, face, color)))
+}
+
+/// One line of text cut to `w` points, with an ellipsis when it doesn't fit.
+pub fn say_fit(mut v: ui.View<Msg>, key: str, text: str, w: f32, size: f32, face: u8, color: ui.Color) {
+    let f = font(size, face)
+    v.text(key, fit(mut v, text, f, w), v.style(ui.Style { font: f, color: .Some(color) }))
+}
+
+/// `text`, cut short with "…" to fit in `w` points.
+pub fn fit(mut v: ui.View<Msg>, text: str, f: ui.Font, w: f32) -> str {
+    if v.measure_text(text, f) <= w { return text.clone() }
+    // `lo` bytes fit, `hi` don't.
+    let lo: u64 = 0
+    let hi = text.len()
+    while hi - lo > 1 {
+        let mid = text.floor_char_boundary((lo + hi) / 2)
+        if mid <= lo { break }
+        if v.measure_text("${text[0..mid]}…", f) <= w { lo = mid } else { hi = mid }
+    }
+    "${text[0..lo].trim()}…"
+}
+
+/// Small grey capitals over a group.
+pub fn section_title(mut v: ui.View<Msg>, key: str, text: str, t: Theme) { say(mut v, key, text, 11.0, ui.FACE_SEMIBOLD, t.faint) }
+
+// ---- Controls ------------------------------------------------------------------------------------
+
+/// A coloured dot `size` across.
+pub fn dot(mut v: ui.View<Msg>, key: str, color: ui.Color, size: f32) {
+    v.rect(key, ui.Box { w: .Fixed(size), h: .Fixed(size), style: v.style(ui.Style { corners: .Circle, bg: .Some(color) }) })
+}
+
+/// A compact rounded button.
+pub fn button(mut v: ui.View<Msg>, key: str, label: str, t: Theme, move msg: Msg) {
+    let f = ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center)
+    let w = v.measure_text(label, f) + 22.0
+    let st = v.style(ui.Style { font: f, pad: ui.Insets.zero(), color: .Some(t.text), radius: 6.0, bg: .Some(t.raised), hover_bg: .Some(t.card_hover), pressed_bg: .Some(t.border) })
+    v.button_box(key, label, .Fixed(w), .Fixed(26.0), st, msg)
+}
+
+/// The button for what most people will do next.
+pub fn primary_button(mut v: ui.View<Msg>, key: str, label: str, t: Theme, move msg: Msg) {
+    let f = ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center)
+    let w = v.measure_text(label, f) + 26.0
+    let st = v.style(ui.Style { font: f, pad: ui.Insets.zero(), color: .Some(t.accent_text), radius: 6.0, bg: .Some(t.accent), hover_bg: .Some(ui.Color.mix_srgb(t.accent, t.bg, 0.1)), pressed_bg: .Some(ui.Color.mix_srgb(t.accent, t.bg, 0.2)) })
+    v.button_box(key, label, .Fixed(w), .Fixed(26.0), st, msg)
+}
+
+/// A small chip that is lit when `on`. `w` of 0 hugs the label.
+pub fn chip(mut v: ui.View<Msg>, key: str, label: str, on: bool, w: f32, t: Theme, move msg: Msg) {
+    let f = ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center)
+    let width = if w > 0.0 { w } else { v.measure_text(label, f) + 16.0 }
+    let text = if w > 0.0 { fit(mut v, label, f, w - 14.0) } else { label.clone() }
+    let (bg, fg) = if on { (t.accent, t.accent_text) } else { (t.raised, t.muted) }
+    let hover = if on { ui.Color.mix_srgb(t.accent, t.bg, 0.1) } else { t.card_hover }
+    let st = v.style(ui.Style { font: f, pad: ui.Insets.zero(), color: .Some(fg), hover_color: .Some(if on { fg } else { t.text }), radius: 5.0, bg: .Some(bg), hover_bg: .Some(hover) })
+    v.button_box(key, text, .Fixed(width), .Fixed(20.0), st, msg)
+}
+
+/// An on/off switch, 30 by 18.
+pub fn toggle(mut v: ui.View<Msg>, key: str, label: str, on: bool, t: Theme, move msg: Msg) {
+    v.stack(key, ui.Box { w: .Fixed(30.0), h: .Fixed(18.0) }) { mut v =>
+        let hit = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), corners: .Capsule, bg: .Some(if on { t.accent } else { t.raised }), hover_bg: .Some(if on { ui.Color.mix_srgb(t.accent, t.bg, 0.1) } else { t.card_hover }) })
+        v.button_box("hit", label, .Fill, .Fill, hit, msg)
+        v.describe_switch(on)
+        let at: f32 = if on { 14.0 } else { 2.0 }
+        v.col("knob", ui.Box { h: .Fill, pad: ui.Insets { left: at, top: 2.0, right: 0.0, bottom: 2.0 } }) { mut v =>
+            v.decorative()
+            v.rect("face", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(if on { t.accent_text } else { t.muted }) }) })
+        }
+    }
+}
+
+/// Choices side by side; the one at `pick` is raised.
+pub fn segmented(mut v: ui.View<Msg>, key: str, labels: [str], pick: u64, t: Theme, choose: u64 -> Msg) {
+    let track = v.style(ui.Style { radius: 7.0, bg: .Some(t.raised) })
+    v.row(key, ui.Box { w: .Hug, gap: 2.0, pad: ui.Insets.all(2.0), style: track }) { mut v =>
+        for i in 0..labels.len() {
+            let on = i == pick
+            let f = ui.Font.aligned(12.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center)
+            let w = v.measure_text(labels[i], f) + 26.0
+            let st = v.style(ui.Style { font: f, pad: ui.Insets.zero(), color: .Some(if on { t.text } else { t.muted }), hover_color: .Some(t.text), radius: 5.0, bg: .Some(if on { t.card } else { ui.Color.clear() }), hover_bg: .Some(if on { t.card } else { t.card_hover }) })
+            v.button_box(labels[i], labels[i], .Fixed(w), .Fixed(24.0), st, choose(i))
+        }
+    }
+}
+
+/// How wide `button` draws `label`.
+pub fn button_w(mut v: ui.View<Msg>, label: str, primary: bool) -> f32 {
+    v.measure_text(label, ui.Font.aligned(12.0, if primary { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center)) + if primary { 26.0 } else { 22.0 }
+}
+
+/// A thin line across.
+pub fn rule(mut v: ui.View<Msg>, key: str, t: Theme) { v.rect(key, ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.border) }) }) }

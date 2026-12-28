@@ -1,0 +1,172 @@
+/// Numbers as the window shows them, the fader and meter laws, and the names of things.
+namespace app
+
+/// Fader law: position 0..1 to -60..+12 dB, with 0 dB near 78%.
+pub fn db_to_pos(db: f32) -> f32 {
+    if db <= -60.0 { 0.0 } else { std.f32.pow(std.f32.clamp((db + 60.0) / 72.0, 0.0, 1.0), 4.0 / 3.0) }
+}
+
+pub fn pos_to_db(pos: f32) -> f32 {
+    let p = std.f32.clamp(pos, 0.0, 1.0)
+    if p <= 0.0005 { -60.0 } else { -60.0 + 72.0 * std.f32.pow(p, 0.75) }
+}
+
+/// A gain rounded to the tenth of a dB the faders step in.
+pub fn tenth(db: f32) -> f32 { std.f32.round(db * 10.0) / 10.0 }
+
+/// Meter position for a linear level: -60..0 dBFS.
+pub fn level_pos(lin: f32) -> f32 { std.f32.clamp((dsp.gain_to_db(lin) + 60.0) / 60.0, 0.0, 1.0) }
+
+/// Green, then yellow above -12 dBFS, then red above -3.
+pub fn level_color(t: Theme, lin: f32) -> ui.Color {
+    let db = dsp.gain_to_db(lin)
+    if db > -3.0 { t.meter_hi } else if db > -12.0 { t.meter_mid } else { t.meter_lo }
+}
+
+/// `-∞`, `0.0`, `+3.5`, `-12.0`
+pub fn fmt_db(db: f32) -> str {
+    if db <= -59.9 { "-∞" } else if std.f32.abs(db) < 0.05 { "0.0" } else { signed(db, 1) }
+}
+
+/// With its sign always, like Rust's `{:+.1}`.
+pub fn signed(x: f32, decimals: u64) -> str {
+    let s = std.text.fmt_f32_fixed(x, decimals)
+    if s.starts_with("-") { s } else { "+${s}" }
+}
+
+pub fn fixed(x: f32, decimals: u64) -> str { std.text.fmt_f32_fixed(x, decimals) }
+
+/// `80`, `950`, `1.2k`, `12.0k`
+pub fn fmt_freq(hz: f32) -> str { if hz >= 1000.0 { "${fixed(hz / 1000.0, 1)}k" } else { fixed(hz, 0) } }
+
+/// The bands that are on, as the line under the EQ shows them.
+pub fn bands_text(bands: [dsp.EqBand]) -> str {
+    let parts: Vec<str> = []
+    for b in bands {
+        if !b.enabled { continue }
+        let f = fmt_freq(b.freq)
+        parts.push(match b.kind { .HighPass => "HP ${f}", .LowPass => "LP ${f}", _ => "${f} ${signed(b.gain_db, 1)}" })
+    }
+    std.text.join(parts, "  ·  ")
+}
+
+pub fn source_label(src: proto.Source) -> str {
+    match src {
+        .Device { name, .. } => name.clone()
+        .Loopback { name, .. } => "${name} (all)"
+        .Virtual { .. } => "Relay"
+        .App { process } => if process.ends_with(".exe") { process[0..process.len() - 4].clone() } else { process.clone() }
+        .Network { .. } => "Network"
+        .None => "Choose input"
+    }
+}
+
+/// What a bus feeds. A peer is named when it is known.
+pub fn sink_label(sink: proto.Sink, peers: [proto.Peer]) -> str {
+    match sink {
+        .Device { name, .. } => name.clone()
+        .VirtualMic { .. } => "Relay Mic"
+        .Network { peer } => {
+            for p in peers { if p.id == peer { return "To ${p.name}" } }
+            "To a device"
+        }
+        .None => "Choose output"
+    }
+}
+
+pub fn platform_name(p: proto.Platform) -> str { match p { .Windows => "Windows", .Macos => "Mac", .Linux => "Linux", .Other => "" } }
+
+/// What a link to a peer is doing, in a few words.
+pub fn link_text(p: proto.Peer) -> str {
+    match p.state {
+        .Available => "Available"
+        .Requesting => "Waiting for approval"
+        .Incoming => "Wants to connect"
+        .Connecting => "Connecting…"
+        .Live => "Connected · ${fixed(std.f32.max(p.stats.rtt_ms, 1.0), 0)} ms"
+        .Degraded { why } | .Lost { why } | .Refused { why } => why.clone()
+        .Offline => "Offline"
+    }
+}
+
+pub fn link_color(t: Theme, s: proto.LinkState) -> ui.Color {
+    match s {
+        .Available | .Offline => t.faint
+        .Requesting | .Connecting | .Degraded { .. } => t.warn
+        .Incoming => t.accent
+        .Live => t.good
+        .Lost { .. } | .Refused { .. } => t.bad
+    }
+}
+
+pub fn is_live(s: proto.LinkState) -> bool { s is .Live | .Degraded { .. } }
+
+/// The line by the version on the settings page.
+pub fn update_text(u: proto.Update, version: str) -> str {
+    match u.state {
+        .Idle | .UpToDate => "Relay ${version} · up to date"
+        .Checking => "Checking…"
+        .Available { version: next } => "Relay ${next} is available"
+        .Downloading { done } => "Downloading… ${fixed(done * 100.0, 0)}%"
+        .Ready { version: next } => "Relay ${next} is ready"
+        .Error { why } => why.clone()
+    }
+}
+
+pub fn health_text(h: proto.EngineHealth) -> str {
+    "${fixed(h.cpu_pct, 1)}% CPU · ${fixed(h.block_ms, 1)} ms blocks · ${h.overruns} late"
+}
+
+/// `3 h 12 min`, `4 min`, `12 s`
+pub fn uptime_text(s: u64) -> str {
+    if s >= 3600 { "${s / 3600} h ${s / 60 % 60} min" } else if s >= 60 { "${s / 60} min" } else { "${s} s" }
+}
+
+pub fn virtual_audio_text(s: proto.VirtualAudioState) -> str {
+    match s {
+        .Unknown => "Checking…"
+        .NeedsInstall => "Not installed"
+        .Installing => "Installing…"
+        .Starting => "Starting…"
+        .Ready => "Ready"
+        .Unsupported => "Not available on this computer"
+        .Error { why } => why.clone()
+    }
+}
+
+/// What a port's status line says, and in which colour; nothing while it runs.
+pub fn port_status(t: Theme, s: proto.PortStatus) -> Option<(ui.Color, str)> {
+    match s {
+        .Missing { why } => .Some((t.warn, why.clone()))
+        .Error { why } => .Some((t.bad, why.clone()))
+        .Starting => .Some((t.muted, "Starting…"))
+        .Idle | .Running => .None
+    }
+}
+
+/// A line about a video that is being sent.
+pub fn sending_text(v: proto.VideoSend, what: str) -> str {
+    match v.status {
+        .Error { why } => "${what}: ${why}"
+        _ => if v.fps > 0.0 { "Sending ${what} · ${v.width}×${v.height} · ${fixed(v.fps, 0)} fps · ${fixed(v.kbps / 1000.0, 1)} Mb/s" } else { "Sending ${what}" }
+    }
+}
+
+/// A line about a video that is being shown.
+pub fn receiving_text(r: proto.VideoReceive, label: str) -> str {
+    let out = "Showing ${label}"
+    if r.fps > 0.0 { out = "${out} · ${r.width}×${r.height} · ${fixed(r.fps, 0)} fps · ${fixed(r.latency_ms, 0)} ms" }
+    if r.as_camera { out = "${out} · on Relay Camera" }
+    out
+}
+
+pub fn stats_lines(p: proto.Peer) -> Vec<str> {
+    let s = p.stats
+    [
+        "Round trip ${fixed(s.rtt_ms, 1)} ms · jitter ${fixed(s.jitter_ms, 1)} ms"
+        "Loss ${fixed(s.loss_pct, 1)}% · buffer ${fixed(s.buffer_ms, 0)} ms · glitches ${s.glitches}"
+        "Up ${fixed(s.send_kbps, 0)} kb/s · down ${fixed(s.recv_kbps, 0)} kb/s"
+        "${std.text.join(p.addresses, ", ")} · Relay ${p.version}"
+        "ID ${p.id}"
+    ]
+}
