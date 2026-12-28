@@ -1,0 +1,167 @@
+/// Scaling and colour conversion on the graphics card with the D3D11 video processor: BGRA to
+/// NV12 for the encoder, NV12 to BGRA for the screen, NV12 to NV12 for the Relay Camera.
+namespace video
+
+/// Colour spaces a converter works between.
+@derive(Copy, Eq)
+pub enum Spaces {
+    /// Full-range sRGB in, BT.709 studio-range YCbCr out (capture to encoder).
+    RgbToYuv
+    /// BT.709 YCbCr in, full-range RGB out (decoder to screen).
+    YuvToRgb
+    /// BT.709 YCbCr in and out (decoder to camera, camera to encoder).
+    YuvToYuv
+}
+
+@derive(Copy)
+pub struct Converter {
+    gpu: win.Gpu
+    enumerator: u64
+    processor: u64
+    context1: u64
+    scratch: u64
+    pub in_w: u32
+    pub in_h: u32
+    pub out_w: u32
+    pub out_h: u32
+}
+
+pub fn Converter.open(gpu: win.Gpu, in_w: u32, in_h: u32, out_w: u32, out_h: u32, fps: u32, spaces: Spaces) -> Converter needs { Os, std.Unsafe } fails { win.Error } {
+    let scratch = win.zalloc(128)
+    // D3D11_VIDEO_PROCESSOR_CONTENT_DESC: progressive, rates, sizes, optimal speed.
+    let fields: [u32; 10] = [0, fps, 1, in_w, in_h, fps, 1, out_w, out_h, 1]
+    for i in 0..10u64 { win.wr32(scratch, i * 4, fields[i]) }
+    let vd = gpu.video_device
+    let vc = gpu.video_context
+    let enumerator: u64 = 0
+    let hr = win.Call.out2(win.method(vd, ID3D11VideoDevice_CreateVideoProcessorEnumerator), vd, scratch, mut enumerator)
+    if hr < 0 { win.Api.mem_free(scratch) }
+    win.ok(hr, "create a video processor for ${in_w}x${in_h} to ${out_w}x${out_h}")?
+    let processor: u64 = 0
+    let hr = win.Call.out3(win.method(vd, ID3D11VideoDevice_CreateVideoProcessor), vd, enumerator, 0, mut processor)
+    if hr < 0 { win.release(enumerator); win.Api.mem_free(scratch) }
+    win.ok(hr, "CreateVideoProcessor")?
+    let c = Converter { gpu, enumerator, processor, context1: win.query(vc, IID_ID3D11VideoContext1), scratch, in_w, in_h, out_w, out_h }
+    c.rect(ID3D11VideoContext_VideoProcessorSetStreamSourceRect, true, [0, 0, in_w.to_i32(), in_h.to_i32()])
+    c.rect(ID3D11VideoContext_VideoProcessorSetStreamDestRect, true, [0, 0, out_w.to_i32(), out_h.to_i32()])
+    c.rect(ID3D11VideoContext_VideoProcessorSetOutputTargetRect, false, [0, 0, out_w.to_i32(), out_h.to_i32()])
+    let _ = win.Call.i3(win.method(vc, ID3D11VideoContext_VideoProcessorSetStreamFrameFormat), vc, processor, 0, 0)
+    // The driver's "enhancements" would change the picture.
+    let _ = win.Call.i3(win.method(vc, ID3D11VideoContext_VideoProcessorSetStreamAutoProcessingMode), vc, processor, 0, 0)
+    // Black around a letterboxed picture. For YUV output it is given as studio-range YCbCrA
+    // (16, 128, 128): given as RGB, drivers make it Y = 0.
+    let yuv_out = match spaces { .YuvToRgb => false, _ => true }
+    let black: [f32; 4] = if yuv_out { [16.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 1.0] } else { [0.0, 0.0, 0.0, 1.0] }
+    for i in 0..4u64 { win.wr32(scratch, i * 4, black[i].to_bits()) }
+    let _ = win.Call.i3(win.method(vc, ID3D11VideoContext_VideoProcessorSetOutputBackgroundColor), vc, processor, if yuv_out { 1 } else { 0 }, scratch)
+    if c.context1 != 0 {
+        let yuv = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709.to_u64()
+        let rgb = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709.to_u64()
+        let (input, output) = match spaces { .RgbToYuv => (rgb, yuv), .YuvToRgb => (yuv, rgb), .YuvToYuv => (yuv, yuv) }
+        let v1 = c.context1
+        let _ = win.Call.i3(win.method(v1, ID3D11VideoContext1_VideoProcessorSetStreamColorSpace1), v1, processor, 0, input)
+        let _ = win.Call.i2(win.method(v1, ID3D11VideoContext1_VideoProcessorSetOutputColorSpace1), v1, processor, output)
+    }
+    c
+}
+
+/// Sets a rectangle `[left, top, right, bottom]` through method `slot`.
+priv fn Converter.rect(c: Converter, slot: u64, stream: bool, r: [i32; 4]) needs { Os, std.Unsafe } {
+    for i in 0..4u64 { win.wr32(c.scratch, 64 + i * 4, r[i].to_u32()) }
+    let vc = c.gpu.video_context
+    let _ = if stream {
+        win.Call.i4(win.method(vc, slot), vc, c.processor, 0, 1, c.scratch + 64)
+    } else {
+        win.Call.i3(win.method(vc, slot), vc, c.processor, 1, c.scratch + 64)
+    }
+}
+
+/// Takes only `rect` of the input, `[left, top, right, bottom]`.
+pub fn Converter.set_source(c: Converter, rect: [i32; 4]) needs { Os, std.Unsafe } {
+    c.rect(ID3D11VideoContext_VideoProcessorSetStreamSourceRect, true, rect)
+}
+
+/// Draws into `rect` of the output, `[left, top, right, bottom]`; the rest is black.
+pub fn Converter.set_dest(c: Converter, rect: [i32; 4]) needs { Os, std.Unsafe } {
+    c.rect(ID3D11VideoContext_VideoProcessorSetStreamDestRect, true, rect)
+}
+
+/// Converts `input` (array slice `slice`) into `output`.
+pub fn Converter.convert(c: Converter, input: u64, slice: u32, output: u64) needs { Os, std.Unsafe } fails { win.Error } {
+    let d = c.scratch
+    let vd = c.gpu.video_device
+    let vc = c.gpu.video_context
+    // D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC: a 2D texture's slice.
+    for i in 0..4u64 { win.wr32(d, i * 4, 0) }
+    win.wr32(d, 4, 1)
+    win.wr32(d, 12, slice)
+    let in_view: u64 = 0
+    win.ok(win.Call.out4(win.method(vd, ID3D11VideoDevice_CreateVideoProcessorInputView), vd, input, c.enumerator, d, mut in_view), "CreateVideoProcessorInputView")?
+    // D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC: a 2D texture.
+    for i in 0..4u64 { win.wr32(d, i * 4, 0) }
+    win.wr32(d, 0, 1)
+    let out_view: u64 = 0
+    let hr = win.Call.out4(win.method(vd, ID3D11VideoDevice_CreateVideoProcessorOutputView), vd, output, c.enumerator, d, mut out_view)
+    if hr < 0 { win.release(in_view) }
+    win.ok(hr, "CreateVideoProcessorOutputView")?
+    // One D3D11_VIDEO_PROCESSOR_STREAM.
+    for i in 0..9u64 { win.wr64(d, i * 8, 0) }
+    win.wr32(d, 0, 1)
+    win.wr64(d, D3D11_VIDEO_PROCESSOR_STREAM_pInputSurface, in_view)
+    let hr = win.Call.i5(win.method(vc, ID3D11VideoContext_VideoProcessorBlt), vc, c.processor, out_view, 0, 1, d)
+    win.release(in_view)
+    win.release(out_view)
+    win.ok(hr, "VideoProcessorBlt")?
+}
+
+pub fn Converter.close(c: Converter) needs { Os, std.Unsafe } {
+    win.release(c.context1)
+    win.release(c.processor)
+    win.release(c.enumerator)
+    win.Api.mem_free(c.scratch)
+}
+
+/// A texture on `gpu`: `bind` flags, `staging` for one the CPU reads.
+pub fn new_texture(gpu: win.Gpu, w: u32, h: u32, format: u32, bind: u32, staging: bool) -> u64 needs { Os, std.Unsafe } fails { win.Error } {
+    let d = win.zalloc(SIZEOF_D3D11_TEXTURE2D_DESC)
+    // Width, Height, MipLevels, ArraySize, Format, SampleDesc, Usage, BindFlags, CPUAccessFlags, MiscFlags.
+    let fields: [u32; 10] = [w, h, 1, 1, format, 1, 0, if staging { 3 } else { 0 }, bind, if staging { 0x20000 } else { 0 }]
+    for i in 0..10u64 { win.wr32(d, i * 4, fields[i]) }
+    let out: u64 = 0
+    let hr = win.Call.out3(win.method(gpu.device, ID3D11Device_CreateTexture2D), gpu.device, d, 0, mut out)
+    win.Api.mem_free(d)
+    win.ok(hr, "create a ${w}x${h} texture")?
+    out
+}
+
+pub const FORMAT_NV12: u32 = 103
+pub const FORMAT_BGRA: u32 = 87
+pub const BIND_RENDER_TARGET: u32 = 0x20
+pub const BIND_SHADER_RESOURCE: u32 = 0x8
+
+/// A picture of `src` letterboxed into `dst` at its largest, centred: `[left, top, right, bottom]`.
+pub fn fit_rect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> [i32; 4] {
+    let sw = std.num.max(src_w, 1).to_f64()
+    let sh = std.num.max(src_h, 1).to_f64()
+    let scale = std.num.min(dst_w.to_f64() / sw, dst_h.to_f64() / sh)
+    let w = (sw * scale).to_i32()
+    let h = (sh * scale).to_i32()
+    let x = (dst_w.to_i32() - w) / 2
+    let y = (dst_h.to_i32() - h) / 2
+    [x, y, x + w, y + h]
+}
+
+/// Like `fit_rect`, on even pixels for NV12: sizes in fours, so both margins are even.
+pub fn fit_even(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> [i32; 4] {
+    let sw = std.num.max(src_w, 1).to_u64()
+    let sh = std.num.max(src_h, 1).to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    // Wider than the camera: bars top and bottom; otherwise at the sides.
+    let (w, h) = if sw * dh >= sh * dw { (dw, (sh * dw + sw / 2) / sw) } else { ((sw * dh + sh / 2) / sh, dh) }
+    let w4 = w.to_i32() & 0x7fff_fffc
+    let h4 = h.to_i32() & 0x7fff_fffc
+    let x = (dst_w.to_i32() - w4) / 2 & 0x7fff_fffe
+    let y = (dst_h.to_i32() - h4) / 2 & 0x7fff_fffe
+    [x, y, x + w4, y + h4]
+}

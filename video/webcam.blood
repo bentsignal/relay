@@ -1,0 +1,168 @@
+/// Capturing a camera: Media Foundation's source reader turns the camera's pictures into NV12
+/// (decoding MJPEG if need be), which the graphics card scales into the encoder's surfaces.
+namespace video
+
+/// The device's media source, found by its symbolic link.
+priv fn open_device(link: str) -> u64 needs { Os, std.Unsafe } fails { win.Error } {
+    let attrs: u64 = 0
+    win.ok(win.Api.mf_create_attributes(mut attrs, 1), "MFCreateAttributes")?
+    let _ = win.set_guid(attrs, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID)
+    let list: u64 = 0
+    let count: u32 = 0
+    let hr = Sys.mf_enum_devices(attrs, mut list, mut count)
+    win.release(attrs)
+    win.ok(hr, "list the cameras")?
+    let source: u64 = 0
+    let tried: i32 = 0
+    for i in 0..count.to_u64() {
+        let a = win.rd64(list, i * 8)
+        if source == 0 && tried == 0 && attribute_text(a, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, "") == link {
+            tried = win.Call.guid_out(win.method(a, IMFActivate_ActivateObject), a, [IID_IMFMediaSource], mut source)
+            if tried >= 0 { tried = 1 }
+        }
+        win.release(a)
+    }
+    if list != 0 { win.Api.co_free(list) }
+    if source == 0 { fail win.Error { what: "open that camera, which is gone or in use", hr: if tried < 0 { tried.to_u32() } else { 0x8007_048fu32 } } }
+    source
+}
+
+/// The camera's best format within the limits: the most pixels, then the closest rate at or
+/// under `fps`.
+priv fn pick_format(reader: u64, max_w: u32, max_h: u32, fps: u32) -> u64 needs { Os, std.Unsafe } {
+    let best: u64 = 0
+    let best_score: u64 = 0
+    let v = win.zalloc(16)
+    for i in 0..256u64 {
+        let t: u64 = 0
+        if win.Call.out3(win.method(reader, IMFSourceReader_GetNativeMediaType), reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM.to_u64(), i, mut t) < 0 { break }
+        win.wr64(v, 0, 0)
+        let _ = win.Call.guid_1(win.method(t, IMFAttributes_GetUINT64), t, [MF_MT_FRAME_SIZE], v)
+        let w = (win.rd64(v, 0) >> 32).to_u32()
+        let h = (win.rd64(v, 0) & 0xffff_ffff).to_u32()
+        win.wr64(v, 0, 0)
+        let _ = win.Call.guid_1(win.method(t, IMFAttributes_GetUINT64), t, [MF_MT_FRAME_RATE], v)
+        let num = (win.rd64(v, 0) >> 32).to_u32()
+        let den = std.num.max((win.rd64(v, 0) & 0xffff_ffff).to_u32(), 1)
+        let rate = num / den
+        let fits = w <= max_w && h <= max_h && w > 0 && h > 0
+        let score = if fits { (w.to_u64() * h.to_u64()) << 8 | (if rate <= fps { rate.to_u64() } else { 0 }) } else { 0 }
+        if score > best_score {
+            if best != 0 { win.release(best) }
+            best = t
+            best_score = score
+        } else {
+            win.release(t)
+        }
+    }
+    win.Api.mem_free(v)
+    best
+}
+
+priv fn run_camera(link: str, settings: Settings, c: Capture, out: std.sync.Channel<EncodedVideo>) needs { Os, std.Unsafe } fails { win.Error } {
+    let gpu = win.Gpu.open()?
+    defer gpu.close()
+    let manager = device_manager(gpu)?
+    defer win.release(manager)
+    let source = open_device(link)?
+    defer { let _ = win.Call.i0(win.method(source, IMFMediaSource_Shutdown), source); win.release(source) }
+    let attrs: u64 = 0
+    win.ok(win.Api.mf_create_attributes(mut attrs, 4), "MFCreateAttributes")?
+    let _ = win.set_unknown(attrs, MF_SOURCE_READER_D3D_MANAGER, manager)
+    let _ = win.set_u32(attrs, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)
+    let _ = win.set_u32(attrs, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)
+    let reader: u64 = 0
+    let hr = Sys.mf_reader_from_source(source, attrs, mut reader)
+    win.release(attrs)
+    win.ok(hr, "read from the camera")?
+    defer win.release(reader)
+    let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.to_u64()
+    let native = pick_format(reader, std.num.max(settings.max_width, 640), std.num.max(settings.max_height, 480), settings.fps)
+    if native != 0 {
+        let _ = win.Call.i3(win.method(reader, IMFSourceReader_SetCurrentMediaType), reader, stream, 0, native)
+        win.release(native)
+    }
+    let t: u64 = 0
+    win.ok(win.Api.mf_create_media_type(mut t), "MFCreateMediaType")?
+    let _ = win.set_guid(t, MF_MT_MAJOR_TYPE, MFMediaType_Video)
+    let _ = win.set_guid(t, MF_MT_SUBTYPE, MFVideoFormat_NV12)
+    let hr = win.Call.i3(win.method(reader, IMFSourceReader_SetCurrentMediaType), reader, stream, 0, t)
+    win.release(t)
+    win.ok(hr, "have the camera give NV12")?
+    let current: u64 = 0
+    win.ok(win.Call.out2(win.method(reader, IMFSourceReader_GetCurrentMediaType), reader, stream, mut current), "read the camera's format")?
+    let v = win.zalloc(64)
+    defer win.Api.mem_free(v)
+    let _ = win.Call.guid_1(win.method(current, IMFAttributes_GetUINT64), current, [MF_MT_FRAME_SIZE], v)
+    win.release(current)
+    let cw = (win.rd64(v, 0) >> 32).to_u32()
+    let ch = (win.rd64(v, 0) & 0xffff_ffff).to_u32()
+    if cw < 2 || ch < 2 { fail win.Error { what: "read the camera's picture size", hr: 0x8000_4005u32 } }
+    let (dw, dh) = fit(cw, ch, settings.max_width, settings.max_height)
+    let conv = Converter.open(gpu, cw, ch, dw, dh, settings.fps, .YuvToYuv)?
+    defer conv.close()
+    conv.set_dest(fit_even(cw, ch, dw, dh))
+    let upload = new_texture(gpu, cw, ch, FORMAT_NV12, 0, false)?
+    defer win.release(upload)
+    let pipe = Pipe.open(gpu, dw, dh, settings, c)?
+    let pacer = Pacer.open()
+    let result = try {
+        while !c.stopping() && !out.is_closed() {
+            // Waits for the camera's next picture.
+            for i in 0..4u64 { win.wr64(v, i * 8, 0) }
+            win.ok(win.Call.i6(win.method(reader, IMFSourceReader_ReadSample), reader, stream, 0, v, v + 8, v + 16, v + 24), "read a camera picture")?
+            if win.rd32(v + 8, 0) & MF_SOURCE_READERF_ENDOFSTREAM != 0 { fail win.Error { what: "keep reading the camera, which stopped", hr: 0x8000_4005u32 } }
+            let sample = win.rd64(v, 24)
+            if sample != 0 {
+                let drawn = try { draw_sample(gpu, conv, sample, upload, cw, ch, pipe.take_slot(win.now()), v + 32)?; Option<win.Error>.None } catch { win.Error { what, hr } => .Some(win.Error { what, hr }) }
+                win.release(sample)
+                if move drawn is .Some(e) { fail e }
+                // The encoder finishes a frame within a few milliseconds; send it before the next.
+                let waited: i64 = 0
+                while waited < 200_000 {
+                    let before = pipe.seq
+                    pipe.pump(c, out)?
+                    if pipe.pending.is_none() && pipe.seq != before { break }
+                    pacer.sleep(5000)
+                    waited += 5000
+                }
+            }
+        }
+        Option<win.Error>.None
+    } catch { win.Error { what, hr } => .Some(win.Error { what, hr }) }
+    pacer.close()
+    pipe.close()
+    if move result is .Some(e) { fail e }
+}
+
+/// Scales one camera sample into `target`: straight from the graphics card when the reader made a
+/// texture, otherwise uploaded from memory first. `scratch` is 16 bytes.
+priv fn draw_sample(gpu: win.Gpu, conv: Converter, sample: u64, upload: u64, w: u32, h: u32, target: u64, scratch: u64) needs { Os, std.Unsafe } fails { win.Error } {
+    let buffer: u64 = 0
+    win.ok(win.Call.out2(win.method(sample, IMFSample_GetBufferByIndex), sample, 0, mut buffer), "read a camera picture")?
+    defer win.release(buffer)
+    let dxgi = win.query(buffer, IID_IMFDXGIBuffer)
+    if dxgi != 0 {
+        let tex: u64 = 0
+        let hr = win.Call.guid_out(win.method(dxgi, IMFDXGIBuffer_GetResource), dxgi, [IID_ID3D11Texture2D], mut tex)
+        win.wr32(scratch, 0, 0)
+        let _ = win.Call.i1(win.method(dxgi, IMFDXGIBuffer_GetSubresourceIndex), dxgi, scratch)
+        let slice = win.rd32(scratch, 0)
+        win.release(dxgi)
+        win.ok(hr, "read a camera texture")?
+        let r = try { conv.convert(tex, slice, target)?; Option<win.Error>.None } catch { win.Error { what, hr } => .Some(win.Error { what, hr }) }
+        win.release(tex)
+        if move r is .Some(e) { fail e }
+        return
+    }
+    for i in 0..2u64 { win.wr64(scratch, i * 8, 0) }
+    win.ok(win.Call.i3(win.method(buffer, IMFMediaBuffer_Lock), buffer, scratch, 0, scratch + 8), "read a camera picture's bytes")?
+    let data = win.rd64(scratch, 0)
+    let len = win.rd32(scratch, 8).to_u64()
+    if len >= w.to_u64() * h.to_u64() * 3 / 2 {
+        let c = gpu.context
+        let _ = win.Call.i6(win.method(c, ID3D11DeviceContext_UpdateSubresource), c, upload, 0, 0, data, w.to_u64(), 0)
+    }
+    let _ = win.Call.i0(win.method(buffer, IMFMediaBuffer_Unlock), buffer)
+    conv.convert(upload, 0, target)?
+}

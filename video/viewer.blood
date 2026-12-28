@@ -1,0 +1,320 @@
+/// A plain Win32 window that decodes and shows incoming video with as little delay as it can:
+/// compressed frames in, a flip-model swap chain out. Double-click toggles full screen; Esc
+/// leaves it. Every viewer also feeds the Relay Camera; the newest stream wins.
+///
+///     let v = Shared.new(video.Viewer.open())
+///     fork { video.show(title, v, owner) }   // until the window closes or v.close()
+///     v.push(frame)                          // from any task
+namespace video
+
+/// A frame and when it arrived, in microseconds.
+pub struct Arrival { pub frame: EncodedVideo, pub at_us: u64 }
+
+/// What a viewer's window and its owner share.
+pub struct Viewer {
+    priv inbox: std.sync.Channel<Arrival>
+    /// Set when a frame arrives, so the window wakes at once.
+    priv wake: u64
+    priv closed: Atomic<bool> = Atomic.new(false)
+    priv close_asked: Atomic<bool> = Atomic.new(false)
+    priv need_key: Atomic<bool> = Atomic.new(false)
+    priv camera: Atomic<bool> = Atomic.new(false)
+    priv fullscreen: Atomic<bool> = Atomic.new(false)
+    priv window: Atomic<u64> = Atomic.new(0)
+    priv width: Atomic<u32> = Atomic.new(0)
+    priv height: Atomic<u32> = Atomic.new(0)
+    priv fps_x100: Atomic<u32> = Atomic.new(0)
+    priv latency_us: Atomic<u64> = Atomic.new(0)
+    priv local_us: Atomic<u64> = Atomic.new(0)
+    priv hw: Atomic<bool> = Atomic.new(false)
+    /// Pictures shown so far.
+    pub shown: Atomic<u64> = Atomic.new(0)
+}
+
+pub fn Viewer.open() -> Viewer needs { Os } {
+    // An auto-reset event.
+    Viewer { inbox: std.sync.Channel.new(16), wake: win.Api.create_event(0, 0, 0, 0) }
+}
+
+/// Frees what is left once the window's task has ended.
+pub fn Viewer.release(move v: Viewer) needs { Os } {
+    let Viewer { inbox, wake, .. } = move v
+    inbox.release()
+    if wake != 0 { let _ = win.Api.close(wake) }
+}
+
+/// Queues a frame for the window. False once it has closed.
+pub fn Viewer.push(v: Viewer, move f: EncodedVideo) -> bool needs { Os } {
+    if v.closed.load(.Acquire) { return false }
+    let _ = v.inbox.try_send(Arrival { frame: f, at_us: now_us() })
+    let _ = win.Api.set_event(v.wake)
+    true
+}
+
+pub fn Viewer.is_open(v: Viewer) -> bool { !v.closed.load(.Acquire) }
+/// This stream is what the Relay Camera shows.
+pub fn Viewer.is_camera(v: Viewer) -> bool { v.camera.load(.Relaxed) }
+/// True, once, after the viewer had to drop frames and needs a keyframe.
+pub fn Viewer.take_keyframe_request(v: Viewer) -> bool { v.need_key.swap(false, .Relaxed) }
+pub fn Viewer.is_fullscreen(v: Viewer) -> bool { v.fullscreen.load(.Relaxed) }
+/// The window's handle once it is open, else 0.
+pub fn Viewer.hwnd(v: Viewer) -> u64 { v.window.load(.Acquire) }
+/// Asks the window to close.
+pub fn Viewer.close(v: Viewer) needs { Os } {
+    v.close_asked.store(true, .Release)
+    let _ = win.Api.set_event(v.wake)
+}
+pub fn Viewer.stats(v: Viewer) -> ViewerStats {
+    ViewerStats {
+        width: v.width.load(.Relaxed), height: v.height.load(.Relaxed), fps: v.fps_x100.load(.Relaxed).to_f32() / 100.0
+        latency_ms: v.latency_us.load(.Relaxed).to_f32() / 1000.0, local_ms: v.local_us.load(.Relaxed).to_f32() / 1000.0
+        decoder_hw: v.hw.load(.Relaxed)
+    }
+}
+
+/// The window procedure. It keeps no state: the window's task reads the input from its queue.
+@c_fn("relay_video_viewer_proc")
+pub fn viewer_proc(hwnd: u64, msg: u32, w: u64, l: u64) -> u64 needs { win.Api, Sys } {
+    // WM_ERASEBKGND: the swap chain covers it.
+    if msg == 0x14 { return 1 }
+    // WM_DESTROY
+    if msg == 2 { Sys.post_quit(0); return 0 }
+    win.Api.def_window_proc(hwnd, msg, w, l)
+}
+
+priv const CLASS: str = "RelayViewer"
+
+priv fn create_window(title: str) -> u64 needs { Os, std.Unsafe } {
+    let instance = win.Api.module_handle(0)
+    // The class name must outlive the class.
+    let name = win.zalloc(64)
+    win.put_wide(name, CLASS, 30)
+    let c = win.zalloc(SIZEOF_WNDCLASSEXW)
+    win.wr32(c, 0, SIZEOF_WNDCLASSEXW.to_u32())
+    // CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS
+    win.wr32(c, WNDCLASSEXW_style, 0xb)
+    win.wr64(c, WNDCLASSEXW_lpfnWndProc, Procs.viewer_proc().raw())
+    win.wr64(c, WNDCLASSEXW_hInstance, instance)
+    win.wr64(c, WNDCLASSEXW_hCursor, Sys.load_cursor(0, 32512))
+    win.wr64(c, WNDCLASSEXW_hbrBackground, Sys.stock_object(4))
+    win.wr64(c, WNDCLASSEXW_lpszClassName, name)
+    // Fails harmlessly when another viewer registered it.
+    let _ = win.Api.register_class(c)
+    win.Api.mem_free(c)
+    // WS_OVERLAPPEDWINDOW | WS_VISIBLE, at CW_USEDEFAULT.
+    let at: i32 = 0 - 0x7fff_ffff - 1
+    win.Api.create_window(0, win.wide(CLASS).view_of(), win.wide(title).view_of(), 0x10cf_0000, at, at, 1280, 760, 0, 0, instance, 0)
+}
+
+/// Where the window was before it went full screen.
+priv struct Restore { style: u64 = 0, rect: [i32; 4] = [0, 0, 0, 0] }
+
+priv fn toggle_fullscreen(hwnd: u64, v: Viewer, mut r: Restore) needs { Os, std.Unsafe } {
+    if !v.fullscreen.load(.Relaxed) {
+        // GWL_STYLE
+        r.style = win.Api.window_long(hwnd, -16)
+        let _ = win.Api.window_rect(hwnd, mut r.rect)
+        // MONITOR_DEFAULTTONEAREST
+        let m = win.monitor_rect(win.Api.monitor_from_window(hwnd, 2))
+        // WS_POPUP | WS_VISIBLE
+        let _ = win.Api.set_window_long(hwnd, -16, 0x9000_0000)
+        // HWND_TOP, SWP_FRAMECHANGED
+        let _ = win.Api.place_window(hwnd, 0, m[0], m[1], m[2] - m[0], m[3] - m[1], 0x20)
+        v.fullscreen.store(true, .Relaxed)
+    } else {
+        let _ = win.Api.set_window_long(hwnd, -16, r.style)
+        // SWP_FRAMECHANGED | SWP_NOZORDER
+        let _ = win.Api.place_window(hwnd, 0, r.rect[0], r.rect[1], r.rect[2] - r.rect[0], r.rect[3] - r.rect[1], 0x24)
+        v.fullscreen.store(false, .Relaxed)
+    }
+}
+
+/// A flip-model swap chain for `hwnd`.
+priv fn swap_chain(gpu: win.Gpu, hwnd: u64) -> u64 needs { Os, std.Unsafe } fails { win.Error } {
+    let factory: u64 = 0
+    win.ok(Sys.dxgi_factory([IID_IDXGIFactory2], mut factory), "CreateDXGIFactory1")?
+    let d = win.zalloc(SIZEOF_DXGI_SWAP_CHAIN_DESC1 + 8)
+    // Width and height from the window; BGRA; one sample; render target; two buffers; stretch;
+    // flip discard; alpha ignored.
+    let fields: [u32; 12] = [0, 0, FORMAT_BGRA, 0, 1, 0, 0x20, 2, 0, 4, 3, 0]
+    for i in 0..12u64 { win.wr32(d, i * 4, fields[i]) }
+    let out = d + SIZEOF_DXGI_SWAP_CHAIN_DESC1
+    let hr = win.Call.i6(win.method(factory, IDXGIFactory2_CreateSwapChainForHwnd), factory, gpu.device, hwnd, d, 0, 0, out)
+    let swap = win.rd64(out, 0)
+    // DXGI_MWA_NO_ALT_ENTER: full screen is the window's own.
+    if hr >= 0 { let _ = win.Call.i2(win.method(factory, IDXGIFactory_MakeWindowAssociation), factory, hwnd, 2) }
+    win.Api.mem_free(d)
+    win.release(factory)
+    win.ok(hr, "create the viewer's swap chain")?
+    swap
+}
+
+/// Opens the viewer's window and runs it on this task until it closes or `v.close()`.
+pub fn show(title: str, v: Viewer, owner: CameraOwner) needs { Os, std.Unsafe } fails { win.Error } {
+    startup()
+    let r = try { run_viewer(title, v, owner)?; Option<win.Error>.None } catch { win.Error { what, hr } => .Some(win.Error { what, hr }) }
+    v.camera.store(false, .Relaxed)
+    v.window.store(0, .Release)
+    v.closed.store(true, .Release)
+    // Frames still queued go nowhere.
+    while v.inbox.try_recv().is_ok() {}
+    if move r is .Some(e) { fail e }
+}
+
+/// What the window is showing.
+priv struct Screenful {
+    decoder: Option<Decoder> = .None
+    conv: Option<Converter> = .None
+    conv_for: [u32; 6] = [0, 0, 0, 0, 0, 0]
+    last: Option<Decoded> = .None
+    last_pts_us: u64 = 0
+    last_at_us: u64 = 0
+}
+
+priv fn Screenful.drop_decoder(mut s: Screenful) needs { Os, std.Unsafe } {
+    if s.last is .Some(d) { d.close() }
+    s.last = .None
+    if std.mem.take(mut s.decoder) is .Some(d) { d.close() }
+    s.drop_conv()
+}
+
+priv fn Screenful.drop_conv(mut s: Screenful) needs { Os, std.Unsafe } {
+    if s.conv is .Some(c) { c.close() }
+    s.conv = .None
+}
+
+priv fn run_viewer(title: str, v: Viewer, owner: CameraOwner) needs { Os, std.Unsafe } fails { win.Error } {
+    let gpu = win.Gpu.open()?
+    defer gpu.close()
+    let hwnd = create_window(title)
+    if hwnd == 0 { fail win.Error { what: "open the viewer window", hr: win.Api.last_error() | 0x8007_0000u32 } }
+    let made = try { Result<u64, win.Error>.Ok(swap_chain(gpu, hwnd)?) } catch { win.Error { what, hr } => .Err(win.Error { what, hr }) }
+    let swap = match move made { .Ok(s) => s, .Err(e) => { let _ = Sys.destroy_window(hwnd); fail e } }
+    v.window.store(hwnd, .Release)
+    let msg = win.zalloc(SIZEOF_MSG)
+    let s = Screenful {}
+    let restore = Restore {}
+    let swap_size: [u32; 2] = [0, 0]
+    let client: [i32; 4] = [0, 0, 0, 0]
+    let arrived: Vec<Arrival> = []
+    let decoded: Vec<Decoded> = []
+    let cam = owner.new_id()
+    let claimed = false
+    let feed = CameraFeed {}
+    let window_at = now_us()
+    let window_shown: u64 = 0
+    let result = try {
+        loop {
+            let quit = false
+            while !quit && Sys.peek_message(msg, 0, 0, 0, 1) != 0 {
+                let kind = win.rd32(msg, MSG_message)
+                // WM_QUIT
+                if kind == 0x12 { quit = true } else {
+                    // WM_LBUTTONDBLCLK, or Esc (WM_KEYDOWN, VK_ESCAPE) while full screen.
+                    if kind == 0x203 { toggle_fullscreen(hwnd, v, mut restore) }
+                    if kind == 0x100 && win.rd64(msg, MSG_wParam) == 0x1b && v.fullscreen.load(.Relaxed) { toggle_fullscreen(hwnd, v, mut restore) }
+                    let _ = win.Api.translate_message(msg)
+                    let _ = win.Api.dispatch_message(msg)
+                }
+            }
+            if quit || win.Api.is_window(hwnd) == 0 { break }
+            if v.close_asked.load(.Acquire) {
+                let _ = Sys.destroy_window(hwnd)
+                continue
+            }
+            // A frame, a message, or 8 ms. QS_ALLINPUT
+            if v.inbox.len() == 0 { let _ = Sys.wait_messages(1, [v.wake], 0, 8, 0x4ff) }
+            arrived.clear()
+            let _ = v.inbox.drain(mut arrived)
+            let redraw = false
+            for a in arrived {
+                let f = a.frame
+                let w = f.width.to_u32()
+                let h = f.height.to_u32()
+                let same = if s.decoder is .Some(d) { d.stream_w == w && d.stream_h == h } else { false }
+                if !same && f.key {
+                    s.drop_decoder()
+                    let d = Decoder.open(gpu, w, h)?
+                    v.hw.store(d.hw, .Relaxed)
+                    s.decoder = .Some(move d)
+                }
+                if move std.mem.take(mut s.decoder) is .Some(dec) {
+                    let d = move dec
+                    let ok = try { d.decode(f.data, (f.pts_us * 10).to_i64(), mut decoded)?; true } catch { win.Error { .. } => false }
+                    if ok { s.decoder = .Some(move d) } else { d.close(); s.drop_decoder(); v.need_key.store(true, .Relaxed) }
+                } else {
+                    v.need_key.store(true, .Relaxed)
+                }
+                // Only the newest picture is shown.
+                let newest = true
+                while decoded.len() > 0 {
+                    let d = decoded.pop() ?? Decoded { texture: 0, slice: 0, width: 0, height: 0 }
+                    if newest {
+                        if s.last is .Some(old) { old.close() }
+                        s.last = .Some(d)
+                        s.last_pts_us = f.pts_us
+                        s.last_at_us = a.at_us
+                        redraw = true
+                        newest = false
+                    } else {
+                        d.close()
+                    }
+                }
+                if redraw && !claimed { owner.claim(cam); claimed = true }
+            }
+            let is_camera = claimed && owner.check(cam)
+            v.camera.store(is_camera, .Relaxed)
+            if is_camera && s.last is .Some(d) && (redraw || !feed.pushed_within(250)) {
+                let _ = try { feed.push(gpu, d.texture, d.slice, d.width, d.height, d.view_w, d.view_h, (s.last_pts_us * 10).to_i64())? } catch { win.Error { .. } => false }
+            }
+            let _ = Sys.client_rect(hwnd, mut client)
+            let ww = std.num.max(client[2] - client[0], 1).to_u32()
+            let wh = std.num.max(client[3] - client[1], 1).to_u32()
+            if ww != swap_size[0] || wh != swap_size[1] {
+                s.drop_conv()
+                win.ok(win.Call.i5(win.method(swap, IDXGISwapChain_ResizeBuffers), swap, 0, ww.to_u64(), wh.to_u64(), 0, 0), "resize the viewer")?
+                swap_size = [ww, wh]
+                redraw = true
+            }
+            if redraw && s.last is .Some(d) {
+                let want: [u32; 6] = [d.width, d.height, d.view_w, d.view_h, ww, wh]
+                if s.conv.is_none() || s.conv_for != want {
+                    s.drop_conv()
+                    let c = Converter.open(gpu, d.width, d.height, ww, wh, 60, .YuvToRgb)?
+                    c.set_source([0, 0, d.view_w.to_i32(), d.view_h.to_i32()])
+                    c.set_dest(fit_rect(d.view_w, d.view_h, ww, wh))
+                    s.conv = .Some(c)
+                    s.conv_for = want
+                }
+                let back: u64 = 0
+                win.ok(win.Call.guid_out2(win.method(swap, IDXGISwapChain_GetBuffer), swap, 0, [IID_ID3D11Texture2D], mut back), "reach the viewer's back buffer")?
+                if s.conv is .Some(c) { let _ = try { c.convert(d.texture, d.slice, back)?; true } catch { win.Error { .. } => false } }
+                win.release(back)
+                let _ = win.Call.i2(win.method(swap, IDXGISwapChain_Present), swap, 0, 0)
+                let now = now_us()
+                window_shown += 1
+                let _ = v.shown.fetch_add(1, .Relaxed)
+                v.width.store(d.view_w, .Relaxed)
+                v.height.store(d.view_h, .Relaxed)
+                if now >= s.last_pts_us { v.latency_us.store(now - s.last_pts_us, .Relaxed) }
+                if now >= s.last_at_us { v.local_us.store(now - s.last_at_us, .Relaxed) }
+            }
+            let now = now_us()
+            if now - window_at >= 1_000_000 {
+                v.fps_x100.store((window_shown.to_f64() * 100_000_000.0 / (now - window_at).to_f64()).to_u32(), .Relaxed)
+                window_at = now
+                window_shown = 0
+            }
+        }
+        Option<win.Error>.None
+    } catch { win.Error { what, hr } => .Some(win.Error { what, hr }) }
+    owner.release(cam)
+    feed.close()
+    s.drop_decoder()
+    win.release(swap)
+    if win.Api.is_window(hwnd) != 0 { let _ = Sys.destroy_window(hwnd) }
+    // Leave no WM_QUIT behind for whatever runs on this thread next.
+    while Sys.peek_message(msg, 0, 0, 0, 1) != 0 {}
+    win.Api.mem_free(msg)
+    if move result is .Some(e) { fail e }
+}

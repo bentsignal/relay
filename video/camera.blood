@@ -1,0 +1,251 @@
+/// The engine's side of the "Relay Camera", the webcam that shows incoming video to other apps.
+///
+/// The media source (`native/windows/virtual-camera`, C++) runs inside Windows' Camera Frame
+/// Server. While an app streams from the camera it creates a shared-memory mapping and says which
+/// size it wants; `CameraFeed` scales decoded frames to that size on the graphics card, reads them
+/// back and publishes them there. The layout is `RelayCamera.h`'s and must stay in step with it.
+///
+/// Setup is two steps: the DLL's COM class is registered machine-wide once (admin,
+/// `scripts/windows/install-camera.ps1`), then `register` creates the per-user camera device with
+/// `MFCreateVirtualCamera` (no admin), which persists.
+namespace video
+
+/// COM class of the media source. Fixed forever.
+pub const CAMERA_CLSID: str = "{E7AE42DD-B97D-4F1A-B794-0BD645A3D031}"
+/// What apps list the camera as.
+pub const CAMERA_NAME: str = "Relay Camera"
+
+/// Frame Server (session 0) creates the global name; a media source in a user's own process
+/// (tests) can only create the session-local one.
+pub const CAMERA_MAPPINGS: [str; 2] = ["Global\\RelayCameraFrames", "Local\\RelayCameraFrames"]
+pub const CAMERA_MAGIC: u32 = 0x4D41_4352
+pub const CAMERA_VERSION: u32 = 1
+pub const CAMERA_SLOTS: u32 = 3
+pub const CAMERA_FOURCC_NV12: u32 = 0x3231_564E
+/// The media source stopped asking for frames this long ago: nobody is watching.
+priv const READER_TIMEOUT_MS: u64 = 2000
+
+// Header fields (byte offsets).
+pub const CAM_MAGIC: u64 = 0
+pub const CAM_VERSION: u64 = 4
+pub const CAM_HEADER_SIZE: u64 = 8
+pub const CAM_SLOT_COUNT: u64 = 12
+pub const CAM_SLOT_SIZE: u64 = 16
+pub const CAM_MAX_WIDTH: u64 = 20
+pub const CAM_MAX_HEIGHT: u64 = 24
+pub const CAM_ACTIVE: u64 = 32
+pub const CAM_WANT_WIDTH: u64 = 36
+pub const CAM_WANT_HEIGHT: u64 = 40
+pub const CAM_WANT_FPS: u64 = 44
+pub const CAM_READ_TICK: u64 = 48
+pub const CAM_FRAME_COUNTER: u64 = 64
+pub const CAM_LATEST_SLOT: u64 = 72
+pub const CAM_WRITER_PID: u64 = 76
+pub const CAM_SLOTS_AT: u64 = 128
+/// The header with its slots; the mapping's `header_size` is at least this.
+pub const CAM_HEADER_BYTES: u64 = 320
+// Slot fields, from the slot's start; each slot is 64 bytes.
+pub const SLOT_BYTES: u64 = 64
+pub const SLOT_SEQ: u64 = 0
+pub const SLOT_WIDTH: u64 = 4
+pub const SLOT_HEIGHT: u64 = 8
+pub const SLOT_PITCH: u64 = 12
+pub const SLOT_FORMAT: u64 = 16
+pub const SLOT_FRAME: u64 = 24
+pub const SLOT_WRITE_TICK: u64 = 32
+pub const SLOT_TIMESTAMP: u64 = 40
+
+/// An open view of the media source's mapping.
+@derive(Copy)
+pub struct Mapping { handle: u64, pub view: u64, pub size: u64, pub slot_size: u64, pub header_size: u64 }
+
+/// Opens the media source's mapping, if an app has the camera open and the layout is ours.
+pub fn Mapping.open() -> Option<Mapping> needs { Os, std.Unsafe } {
+    for name in CAMERA_MAPPINGS { if Mapping.open_named(name) is .Some(m) { return .Some(m) } }
+    .None
+}
+
+pub fn Mapping.open_named(name: str) -> Option<Mapping> needs { Os, std.Unsafe } {
+    // FILE_MAP_READ | FILE_MAP_WRITE
+    let handle = win.Api.open_file_mapping(6, 0, win.wide(name).view_of())
+    if handle == 0 { return .None }
+    let view = win.Api.map_view(handle, 6, 0, 0, 0)
+    if view == 0 { let _ = win.Api.close(handle); return .None }
+    let info = win.zalloc(SIZEOF_MEMORY_BASIC_INFORMATION)
+    let _ = Sys.virtual_query(view, info, SIZEOF_MEMORY_BASIC_INFORMATION)
+    let size = win.rd64(info, MEMORY_BASIC_INFORMATION_RegionSize)
+    win.Api.mem_free(info)
+    let m = Mapping { handle, view, size, slot_size: 0, header_size: 0 }
+    let ok = size >= CAM_HEADER_BYTES && m.get32(CAM_MAGIC) == CAMERA_MAGIC && m.get32(CAM_VERSION) == CAMERA_VERSION && m.get32(CAM_SLOT_COUNT) == CAMERA_SLOTS
+    if ok {
+        m.slot_size = m.get32(CAM_SLOT_SIZE).to_u64()
+        m.header_size = m.get32(CAM_HEADER_SIZE).to_u64()
+    }
+    if !ok || m.header_size < CAM_HEADER_BYTES || m.header_size + m.slot_size * CAMERA_SLOTS.to_u64() > size {
+        m.close()
+        return .None
+    }
+    .Some(m)
+}
+
+pub fn Mapping.close(m: Mapping) needs { Os } {
+    let _ = win.Api.unmap_view(m.view)
+    let _ = win.Api.close(m.handle)
+}
+
+pub fn Mapping.get32(m: Mapping, at: u64) -> u32 needs { std.Unsafe } { win.rd32(m.view, at) }
+pub fn Mapping.get64(m: Mapping, at: u64) -> u64 needs { std.Unsafe } { win.rd64(m.view, at) }
+
+/// The (width, height, fps) an app is reading the camera at, if one is.
+pub fn Mapping.wanted(m: Mapping) -> Option<(u32, u32, u32)> needs { Os, std.Unsafe } {
+    if m.get32(CAM_ACTIVE) == 0 { return .None }
+    std.sync.fence(.Acquire)
+    let now = Sys.tick_count()
+    let read = m.get64(CAM_READ_TICK)
+    if now > read && now - read > READER_TIMEOUT_MS { return .None }
+    let w = m.get32(CAM_WANT_WIDTH)
+    let h = m.get32(CAM_WANT_HEIGHT)
+    let fps = m.get32(CAM_WANT_FPS)
+    let fits = w > 0 && h > 0 && w % 2 == 0 && h % 2 == 0 && w.to_u64() * h.to_u64() * 3 / 2 <= m.slot_size
+    if fits { .Some((w, h, std.num.clamp(fps, 1, 120))) } else { .None }
+}
+
+/// Publishes one NV12 picture, `w` x `h` with rows `pitch` apart at `from`, into the next slot.
+pub fn Mapping.publish(m: Mapping, from: u64, pitch: u64, w: u32, h: u32, frame: u64, timestamp_100ns: i64) needs { Os, std.Unsafe } {
+    let latest = m.get32(CAM_LATEST_SLOT)
+    let index = (if m.get64(CAM_FRAME_COUNTER) == 0 { 0 } else { latest + 1 }) % CAMERA_SLOTS
+    let slot = m.view + CAM_SLOTS_AT + index.to_u64() * SLOT_BYTES
+    let out = m.view + m.header_size + index.to_u64() * m.slot_size
+    let ww = w.to_u64()
+    let hh = h.to_u64()
+    // Odd while writing.
+    win.wr32(slot, SLOT_SEQ, win.rd32(slot, SLOT_SEQ) + 1)
+    std.sync.fence(.SeqCst)
+    for y in 0..hh { win.Api.copy_mem(out + y * ww, from + y * pitch, ww) }
+    let uv_from = from + pitch * hh
+    let uv_out = out + ww * hh
+    for y in 0..hh / 2 { win.Api.copy_mem(uv_out + y * ww, uv_from + y * pitch, ww) }
+    win.wr32(slot, SLOT_WIDTH, w)
+    win.wr32(slot, SLOT_HEIGHT, h)
+    win.wr32(slot, SLOT_PITCH, w)
+    win.wr32(slot, SLOT_FORMAT, CAMERA_FOURCC_NV12)
+    win.wr64(slot, SLOT_FRAME, frame)
+    win.wr64(slot, SLOT_WRITE_TICK, Sys.tick_count())
+    win.wr64(slot, SLOT_TIMESTAMP, timestamp_100ns.to_u64())
+    std.sync.fence(.SeqCst)
+    // Even: done.
+    win.wr32(slot, SLOT_SEQ, win.rd32(slot, SLOT_SEQ) + 1)
+    std.sync.fence(.SeqCst)
+    win.wr32(m.view, CAM_LATEST_SLOT, index)
+    win.wr32(m.view, CAM_WRITER_PID, win.Api.process_id())
+    std.sync.fence(.SeqCst)
+    win.wr64(m.view, CAM_FRAME_COUNTER, m.get64(CAM_FRAME_COUNTER) + 1)
+}
+
+/// The scaler and textures for one (source, camera) size pair.
+@derive(Copy)
+priv struct CamTarget { conv: Converter, src_w: u32, src_h: u32, view_w: u32, view_h: u32, w: u32, h: u32, gpu_tex: u64, staging: u64 }
+
+priv fn CamTarget.close(t: CamTarget) needs { Os, std.Unsafe } {
+    t.conv.close()
+    win.release(t.gpu_tex)
+    win.release(t.staging)
+}
+
+/// Publishes decoded frames to the Relay Camera. Cheap while no app uses the camera: a look at
+/// the mapping once a second.
+pub struct CameraFeed {
+    map: Option<Mapping> = .None
+    /// When the mapping was last looked for, in 100 ns; 0 for never.
+    looked: i64 = 0
+    target: Option<CamTarget> = .None
+    pub frames: u64 = 0
+    /// When a frame was last published, in 100 ns; 0 for never.
+    pushed: i64 = 0
+}
+
+pub fn CameraFeed.new() -> CameraFeed { CameraFeed {} }
+
+/// The (width, height, fps) an app is reading the camera at, if one is.
+pub fn CameraFeed.wanted(mut f: CameraFeed) -> Option<(u32, u32, u32)> needs { Os, std.Unsafe } {
+    let now = win.now()
+    if f.map.is_none() && (f.looked == 0 || now - f.looked > 10_000_000) {
+        f.looked = now
+        f.map = Mapping.open()
+    }
+    let .Some(m) = f.map else { return .None }
+    let w = m.wanted()
+    if w.is_none() && f.target.is_some() {
+        // Nobody watches: let the graphics memory go, and the mapping with it.
+        f.drop_target()
+        m.close()
+        f.map = .None
+    }
+    w
+}
+
+/// A frame was published less than `ms` ago.
+pub fn CameraFeed.pushed_within(f: CameraFeed, ms: u64) -> bool needs { Os } {
+    f.pushed != 0 && (win.now() - f.pushed).to_u64() < ms * 10_000
+}
+
+priv fn CameraFeed.drop_target(mut f: CameraFeed) needs { Os, std.Unsafe } {
+    if f.target is .Some(t) { t.close() }
+    f.target = .None
+}
+
+/// Scales the top-left `view_w` x `view_h` of `texture` (slice `slice`, `width` x `height` NV12) to
+/// the camera's size and publishes it.
+/// False when no app reads the camera, or the frame was skipped to hold the camera's rate.
+pub fn CameraFeed.push(mut f: CameraFeed, gpu: win.Gpu, texture: u64, slice: u32, width: u32, height: u32, view_w: u32, view_h: u32, timestamp_100ns: i64) -> bool needs { Os, std.Unsafe } fails { win.Error } {
+    let .Some(want) = f.wanted() else { return false }
+    let (cw, ch, fps) = want
+    // About the camera's rate; the camera repeats frames itself.
+    let period = 10_000_000 / fps.to_i64()
+    if f.pushed != 0 && win.now() - f.pushed + 40_000 < period { return false }
+    let fits = if f.target is .Some(t) { t.src_w == width && t.src_h == height && t.view_w == view_w && t.view_h == view_h && t.w == cw && t.h == ch } else { false }
+    if !fits {
+        f.drop_target()
+        let conv = Converter.open(gpu, width, height, cw, ch, fps, .YuvToYuv)?
+        conv.set_source([0, 0, view_w.to_i32(), view_h.to_i32()])
+        conv.set_dest(fit_even(view_w, view_h, cw, ch))
+        let gpu_tex = new_texture(gpu, cw, ch, FORMAT_NV12, BIND_RENDER_TARGET, false)?
+        let staging = new_texture(gpu, cw, ch, FORMAT_NV12, 0, true)?
+        f.target = .Some(CamTarget { conv, src_w: width, src_h: height, view_w, view_h, w: cw, h: ch, gpu_tex, staging })
+    }
+    let .Some(t) = f.target else { return false }
+    let .Some(m) = f.map else { return false }
+    t.conv.convert(texture, slice, t.gpu_tex)?
+    let c = gpu.context
+    let _ = win.Call.i2(win.method(c, ID3D11DeviceContext_CopyResource), c, t.staging, t.gpu_tex)
+    let mapped = win.zalloc(SIZEOF_D3D11_MAPPED_SUBRESOURCE)
+    defer win.Api.mem_free(mapped)
+    // D3D11_MAP_READ
+    win.ok(win.Call.i5(win.method(c, ID3D11DeviceContext_Map), c, t.staging, 0, 1, 0, mapped), "read a camera frame back")?
+    f.frames += 1
+    m.publish(win.rd64(mapped, 0), win.rd32(mapped, D3D11_MAPPED_SUBRESOURCE_RowPitch).to_u64(), cw, ch, f.frames, timestamp_100ns)
+    let _ = win.Call.i2(win.method(c, ID3D11DeviceContext_Unmap), c, t.staging, 0)
+    f.pushed = win.now()
+    true
+}
+
+pub fn CameraFeed.close(move f: CameraFeed) needs { Os, std.Unsafe } {
+    f.drop_target()
+    if f.map is .Some(m) { m.close() }
+}
+
+/// Which viewer feeds the camera: the most recently started stream wins, and when it ends any
+/// other takes over. One for the whole engine, shared by its viewers.
+pub struct CameraOwner { owner: Atomic<u64> = Atomic.new(0), next: Atomic<u64> = Atomic.new(1) }
+
+pub fn CameraOwner.new() -> CameraOwner { CameraOwner {} }
+
+pub fn CameraOwner.new_id(o: CameraOwner) -> u64 { o.next.fetch_add(1, .Relaxed) }
+/// A new stream started: it takes the camera.
+pub fn CameraOwner.claim(o: CameraOwner, id: u64) { o.owner.store(id, .Relaxed) }
+/// Takes the camera if nobody has it; whether `id` has it.
+pub fn CameraOwner.check(o: CameraOwner, id: u64) -> bool {
+    let _ = o.owner.compare_exchange(0, id, .Relaxed, .Relaxed)
+    o.owner.load(.Relaxed) == id
+}
+pub fn CameraOwner.release(o: CameraOwner, id: u64) { let _ = o.owner.compare_exchange(id, 0, .Relaxed, .Relaxed) }

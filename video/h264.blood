@@ -1,0 +1,108 @@
+/// H.264 bitstreams: Annex B (start codes) and AVCC (length-prefixed) NAL units.
+namespace video.h264
+
+pub const NAL_SLICE: u8 = 1
+pub const NAL_IDR: u8 = 5
+pub const NAL_SEI: u8 = 6
+pub const NAL_SPS: u8 = 7
+pub const NAL_PPS: u8 = 8
+pub const NAL_AUD: u8 = 9
+
+/// The NAL unit's type: the low 5 bits of its first byte.
+pub fn nal_type(nal: [u8]) -> u8 { if nal.len() == 0 { 0 } else { nal[0] & 0x1f } }
+
+priv fn push_start(mut out: std.bytes.Bytes) { out.push_u32_be(1) }
+
+/// Converts an AVCC access unit (each NAL after a big-endian length of `len_size` bytes) to
+/// Annex B, with the `prefix` NAL units (SPS and PPS for a keyframe) first. `.None` when malformed.
+pub fn avcc_to_annexb(avcc: [u8], len_size: u64, prefix: [Vec<u8>]) -> Option<Vec<u8>> {
+    if len_size < 1 || len_size > 4 { return .None }
+    let out = std.bytes.Bytes.with_capacity(avcc.len() + 64)
+    for p in prefix {
+        push_start(mut out)
+        out.push_bytes(p.view_of())
+    }
+    let i: u64 = 0
+    while i < avcc.len() {
+        if i + len_size > avcc.len() { return .None }
+        let len: u64 = 0
+        for k in 0..len_size { len = len << 8 | avcc[i + k].to_u64() }
+        i += len_size
+        if len > avcc.len() - i { return .None }
+        if len > 0 {
+            push_start(mut out)
+            out.push_bytes(avcc[i..i + len])
+        }
+        i += len
+    }
+    .Some(out.into_vec())
+}
+
+/// Where each NAL unit lies in an Annex B stream, as (start, end) without start codes. Takes 3-
+/// and 4-byte start codes; a NAL's trailing zero bytes are left out.
+pub fn split_annexb(data: [u8]) -> Vec<(u64, u64)> {
+    let nals: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let open = false
+    let i: u64 = 0
+    while i + 3 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            if open { push_trimmed(mut nals, data, start, i) }
+            i += 3
+            start = i
+            open = true
+        } else {
+            i += 1
+        }
+    }
+    if open { push_trimmed(mut nals, data, start, data.len()) }
+    nals
+}
+
+priv fn push_trimmed(mut nals: Vec<(u64, u64)>, data: [u8], start: u64, end: u64) {
+    let e = end
+    while e > start && data[e - 1] == 0 { e -= 1 }
+    if e > start { nals.push((start, e)) }
+}
+
+/// The NAL units of an Annex B stream, copied out.
+pub fn nal_units(data: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for r in split_annexb(data) { out.push(data[r.0..r.1].to_vec()) }
+    out
+}
+
+/// The types of the NAL units in an Annex B stream, in order.
+pub fn nal_types(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for r in split_annexb(data) { out.push(data[r.0] & 0x1f) }
+    out
+}
+
+/// An AVCC payload (4-byte lengths) of NAL units.
+pub fn to_avcc(nals: [Vec<u8>]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for n in nals {
+        out.push_u32_be(n.len().to_u32())
+        out.push_bytes(n.view_of())
+    }
+    out.into_vec()
+}
+
+/// The stream starts with a start code and an SPS.
+pub fn starts_with_sps(data: [u8]) -> bool {
+    let at: u64 = if data.len() >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1 {
+        4
+    } else if data.len() >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1 {
+        3
+    } else {
+        return false
+    }
+    at < data.len() && data[at] & 0x1f == NAL_SPS
+}
+
+/// A keyframe as the viewer needs it: SPS, PPS and an IDR slice.
+pub fn is_complete_keyframe(data: [u8]) -> bool {
+    let t = nal_types(data)
+    t.contains(NAL_SPS) && t.contains(NAL_PPS) && t.contains(NAL_IDR)
+}

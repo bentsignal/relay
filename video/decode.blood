@@ -1,0 +1,170 @@
+/// Media Foundation's H.264 decoder, on the graphics card (DXVA), giving NV12 textures.
+namespace video
+
+/// A decoded picture: slice `slice` of `texture`, which the decoder may reuse later.
+@derive(Copy)
+/// `width` x `height` is the texture; the picture is its top-left `view_w` x `view_h` (H.264
+/// codes 1080 lines as 1088).
+pub struct Decoded { pub texture: u64, pub slice: u32, pub width: u32, pub height: u32, pub view_w: u32 = 0, pub view_h: u32 = 0 }
+
+pub fn Decoded.close(d: Decoded) needs { Os, std.Unsafe } { win.release(d.texture) }
+
+pub struct Decoder {
+    mft: u64
+    manager: u64
+    scratch: u64
+    /// The size of the textures it gives.
+    pub width: u32
+    pub height: u32
+    /// The stream's own size, which it was opened for.
+    pub stream_w: u32
+    pub stream_h: u32
+    provides_samples: bool = true
+    /// The decoder runs on the graphics card.
+    pub hw: bool = false
+}
+
+pub fn Decoder.open(gpu: win.Gpu, width: u32, height: u32) -> Decoder needs { Os, std.Unsafe } fails { win.Error } {
+    startup()
+    let manager = device_manager(gpu)?
+    let created = try { Result<u64, win.Error>.Ok(win.create(CLSID_MSH264DecoderMFT, IID_IMFTransform, "start the H.264 decoder")?) } catch { win.Error { what, hr } => .Err(win.Error { what, hr }) }
+    let mft = match move created { .Ok(m) => m, .Err(e) => { win.release(manager); fail e } }
+    let d = Decoder { mft, manager, scratch: win.zalloc(128), width, height, stream_w: width, stream_h: height }
+    let r = try { d.setup()?; Option<win.Error>.None } catch { win.Error { what, hr } => .Some(win.Error { what, hr }) }
+    if move r is .Some(err) { d.close(); fail err }
+    move d
+}
+
+priv fn Decoder.setup(mut d: Decoder) needs { Os, std.Unsafe } fails { win.Error } {
+    let mft = d.mft
+    let attrs: u64 = 0
+    win.ok(win.Call.out1(win.method(mft, IMFTransform_GetAttributes), mft, mut attrs), "read the decoder's attributes")?
+    let _ = win.set_u32(attrs, MF_LOW_LATENCY, 1)
+    win.wr32(d.scratch, 0, 0)
+    let _ = win.Call.guid_1(win.method(attrs, IMFAttributes_GetUINT32), attrs, [MF_SA_D3D11_AWARE], d.scratch)
+    let aware = win.rd32(d.scratch, 0) != 0
+    win.release(attrs)
+    if aware {
+        win.ok(win.Call.i2(win.method(mft, IMFTransform_ProcessMessage), mft, MFT_MESSAGE_SET_D3D_MANAGER.to_u64(), d.manager), "give the decoder the graphics device")?
+        d.hw = true
+    }
+    let t: u64 = 0
+    win.ok(win.Api.mf_create_media_type(mut t), "MFCreateMediaType")?
+    let _ = win.set_guid(t, MF_MT_MAJOR_TYPE, MFMediaType_Video)
+    let _ = win.set_guid(t, MF_MT_SUBTYPE, MFVideoFormat_H264)
+    let _ = win.set_u64(t, MF_MT_FRAME_SIZE, win.pair(d.width, d.height))
+    let _ = win.set_u32(t, MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive)
+    let hr = win.Call.i3(win.method(mft, IMFTransform_SetInputType), mft, 0, t, 0)
+    win.release(t)
+    win.ok(hr, "set the decoder's input to ${d.width}x${d.height} H.264")?
+    d.pick_output()?
+    win.ok(win.Call.i2(win.method(mft, IMFTransform_ProcessMessage), mft, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING.to_u64(), 0), "start the decoder")?
+    win.ok(win.Call.i2(win.method(mft, IMFTransform_ProcessMessage), mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM.to_u64(), 0), "start the decoder's stream")?
+}
+
+/// Picks NV12 output, and learns the picture's size from it.
+priv fn Decoder.pick_output(mut d: Decoder) needs { Os, std.Unsafe } fails { win.Error } {
+    let mft = d.mft
+    let i: u64 = 0
+    loop {
+        let t: u64 = 0
+        win.ok(win.Call.out3(win.method(mft, IMFTransform_GetOutputAvailableType), mft, 0, i, mut t), "find NV12 output in the decoder")?
+        let sub = win.zalloc(16)
+        let _ = win.Call.guid_1(win.method(t, IMFAttributes_GetGUID), t, [MF_MT_SUBTYPE], sub)
+        let is_nv12 = win.rd64(sub, 0) == MFVideoFormat_NV12.lo && win.rd64(sub, 8) == MFVideoFormat_NV12.hi
+        win.Api.mem_free(sub)
+        if is_nv12 {
+            let hr = win.Call.i3(win.method(mft, IMFTransform_SetOutputType), mft, 0, t, 0)
+            win.wr64(d.scratch, 0, 0)
+            if win.Call.guid_1(win.method(t, IMFAttributes_GetUINT64), t, [MF_MT_FRAME_SIZE], d.scratch) >= 0 {
+                let size = win.rd64(d.scratch, 0)
+                d.width = (size >> 32).to_u32()
+                d.height = (size & 0xffff_ffff).to_u32()
+            }
+            win.release(t)
+            win.ok(hr, "set the decoder's output to NV12")?
+            break
+        }
+        win.release(t)
+        i += 1
+    }
+    win.ok(win.Call.i2(win.method(mft, IMFTransform_GetOutputStreamInfo), mft, 0, d.scratch), "read the decoder's output")?
+    d.provides_samples = win.rd32(d.scratch, 0) & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES) != 0
+}
+
+/// Feeds one access unit and adds what it decodes to `out`.
+pub fn Decoder.decode(mut d: Decoder, data: [u8], time_100ns: i64, mut out: Vec<Decoded>) needs { Os, std.Unsafe } fails { win.Error } {
+    let n = std.num.max(data.len(), 1)
+    let buffer: u64 = 0
+    win.ok(win.Api.mf_create_buffer(n.to_u32(), mut buffer), "MFCreateMemoryBuffer")?
+    let at = d.scratch
+    win.wr64(at, 0, 0)
+    let hr = win.Call.i3(win.method(buffer, IMFMediaBuffer_Lock), buffer, at, 0, 0)
+    if hr < 0 { win.release(buffer) }
+    win.ok(hr, "fill a decoder buffer")?
+    let _ = win.Api.copy_in(win.rd64(at, 0), data, data.len())
+    let _ = win.Call.i0(win.method(buffer, IMFMediaBuffer_Unlock), buffer)
+    let _ = win.Call.i1(win.method(buffer, IMFMediaBuffer_SetCurrentLength), buffer, data.len())
+    let sample: u64 = 0
+    let hr = win.Api.mf_create_sample(mut sample)
+    if hr < 0 { win.release(buffer) }
+    win.ok(hr, "MFCreateSample")?
+    let _ = win.Call.i1(win.method(sample, IMFSample_AddBuffer), sample, buffer)
+    win.release(buffer)
+    let _ = win.Call.i1(win.method(sample, IMFSample_SetSampleTime), sample, time_100ns.to_u64())
+    let hr = win.Call.i3(win.method(d.mft, IMFTransform_ProcessInput), d.mft, 0, sample, 0)
+    if hr.to_u32() == MF_E_NOTACCEPTING {
+        let drained = try { d.drain(mut out)?; Option<win.Error>.None } catch { win.Error { what, hr } => .Some(win.Error { what, hr }) }
+        if move drained is .Some(err) { win.release(sample); fail err }
+        let again = win.Call.i3(win.method(d.mft, IMFTransform_ProcessInput), d.mft, 0, sample, 0)
+        win.release(sample)
+        win.ok(again, "decode a frame")?
+    } else {
+        win.release(sample)
+        win.ok(hr, "decode a frame")?
+    }
+    d.drain(mut out)?
+}
+
+priv fn Decoder.drain(mut d: Decoder, mut out: Vec<Decoded>) needs { Os, std.Unsafe } fails { win.Error } {
+    let b = d.scratch
+    loop {
+        for i in 0..6u64 { win.wr64(b, i * 8, 0) }
+        let hr = win.Call.i4(win.method(d.mft, IMFTransform_ProcessOutput), d.mft, 0, 1, b, b + 40)
+        let events = win.rd64(b, MFT_OUTPUT_DATA_BUFFER_pEvents)
+        if events != 0 { win.release(events) }
+        let sample = win.rd64(b, MFT_OUTPUT_DATA_BUFFER_pSample)
+        if hr.to_u32() == MF_E_TRANSFORM_NEED_MORE_INPUT { win.release(sample); return }
+        if hr.to_u32() == MF_E_TRANSFORM_STREAM_CHANGE {
+            win.release(sample)
+            d.pick_output()?
+            continue
+        }
+        if hr < 0 { win.release(sample) }
+        win.ok(hr, "take a picture from the decoder")?
+        if sample == 0 { continue }
+        let buffer: u64 = 0
+        let got = win.Call.out2(win.method(sample, IMFSample_GetBufferByIndex), sample, 0, mut buffer)
+        win.release(sample)
+        win.ok(got, "read a decoded picture")?
+        let dxgi = win.query(buffer, IID_IMFDXGIBuffer)
+        win.release(buffer)
+        if dxgi == 0 { fail win.Error { what: "decode on the graphics card", hr: 0x8000_4002u32 } }
+        let texture: u64 = 0
+        let hr = win.Call.guid_out(win.method(dxgi, IMFDXGIBuffer_GetResource), dxgi, [IID_ID3D11Texture2D], mut texture)
+        win.wr32(b + 48, 0, 0)
+        let _ = win.Call.i1(win.method(dxgi, IMFDXGIBuffer_GetSubresourceIndex), dxgi, b + 48)
+        let slice = win.rd32(b + 48, 0)
+        win.release(dxgi)
+        win.ok(hr, "read a decoded picture's texture")?
+        if texture != 0 { out.push(Decoded { texture, slice, width: d.width, height: d.height, view_w: std.num.min(d.stream_w, d.width), view_h: std.num.min(d.stream_h, d.height) }) }
+    }
+}
+
+pub fn Decoder.close(d: Decoder) needs { Os, std.Unsafe } {
+    let shutdown = win.query(d.mft, IID_IMFShutdown)
+    if shutdown != 0 { let _ = win.Call.i0(win.method(shutdown, IMFShutdown_Shutdown), shutdown); win.release(shutdown) }
+    win.release(d.mft)
+    win.release(d.manager)
+    win.Api.mem_free(d.scratch)
+}

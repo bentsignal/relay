@@ -1,0 +1,41 @@
+/// Helpers the demo programs share.
+namespace video.demo
+
+pub fn say(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("${s}\n")? } catch { std.sys.IoError { .. } => () }
+}
+
+/// `n` with one decimal.
+pub fn one(n: f64) -> str {
+    let t = (n * 10.0 + 0.5).to_i64()
+    "${t / 10}.${t % 10}"
+}
+
+/// The value after `--name`, if given.
+pub fn flag(args: Vec<str>, name: str) -> Option<str> {
+    for i in 0..args.len() { if args[i] == name && i + 1 < args.len() { return .Some(args[i + 1].clone()) } }
+    .None
+}
+
+/// The arguments that are not flags or flag values.
+pub fn plain(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let skip = false
+    for a in args {
+        if skip { skip = false } else if a.starts_with("--") { skip = true } else { out.push(a.clone()) }
+    }
+    out
+}
+
+pub fn number(s: Option<str>, fallback: f64) -> f64 {
+    if s is .Some(t) { std.num.parse_f64(t) ?? fallback } else { fallback }
+}
+
+/// The first source of `kind`, or the first of all.
+pub fn first_source(kind: proto.VideoSourceKind) -> str needs { video.Os, std.Unsafe } {
+    let all = video.sources()
+    for s in all { if s.kind == kind { return s.key.clone() } }
+    if all.len() > 0 { all[0].key.clone() } else { "" }
+}
+
+pub fn kind_name(k: proto.VideoSourceKind) -> str { match k { .Screen => "Screen", .Window => "Window", .Camera => "Camera" } }

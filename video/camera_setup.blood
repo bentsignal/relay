@@ -1,0 +1,109 @@
+/// Setting up the Relay Camera: whether Windows can host it, whether its media source is
+/// installed, and creating the per-user device.
+namespace video
+
+/// `MFCreateVirtualCamera`, which Windows 11 (build 22000) and later have, or 0.
+priv fn create_camera_fn() -> u64 needs { Os } {
+    let m = Sys.load_library(win.wide("mfsensorgroup.dll").view_of())
+    if m == 0 { return 0 }
+    Sys.proc_address(m, std.bytes.of_str("MFCreateVirtualCamera\u{0}").view_of())
+}
+
+/// Windows can host a virtual camera.
+pub fn camera_supported() -> bool needs { Os } { create_camera_fn() != 0 }
+
+priv const HKLM: u64 = 0xffff_ffff_8000_0002u64
+
+/// Where the COM registration says the media source DLL is, if it is registered and there.
+pub fn camera_dll() -> Option<str> needs { Os } {
+    let key = "SOFTWARE\\Classes\\CLSID\\${CAMERA_CLSID}\\InprocServer32"
+    let data = Vec.filled(1024, 0u16)
+    let bytes: u32 = 2046
+    // RRF_RT_REG_SZ, the default value.
+    if win.Api.reg_get(HKLM, win.wide(key).view_of(), [0u16], 2, 0, mut data.view_of_mut(), mut bytes) != 0 { return .None }
+    let path = win.narrow(data.view_of())
+    // INVALID_FILE_ATTRIBUTES, or a directory.
+    let a = win.Api.file_attributes(win.wide(path).view_of())
+    if path.len() == 0 || a == 0xffff_ffffu32 || a & 0x10 != 0 { return .None }
+    .Some(path)
+}
+
+/// The COM class is registered: the admin step is done.
+pub fn camera_com_registered() -> bool needs { Os } { camera_dll().is_some() }
+
+/// The installed media source is byte for byte `packaged`: no reinstall needed.
+pub fn camera_install_matches(packaged: str) -> bool needs { Os, std.sys.Fs } {
+    let .Some(installed) = camera_dll() else { return false }
+    try { std.sys.Fs.read(installed)? == std.sys.Fs.read(packaged)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// "Relay Camera" is listed as a video capture device.
+pub fn camera_present() -> bool needs { Os, std.Unsafe } {
+    for n in video_devices() { if n.starts_with(CAMERA_NAME) { return true } }
+    false
+}
+
+/// Windows can host the camera and its one-time install is done.
+pub fn camera_installed() -> bool needs { Os } { camera_supported() && camera_com_registered() }
+
+/// Apps can see the camera.
+pub fn camera_available() -> bool needs { Os, std.Unsafe } { camera_supported() && camera_com_registered() && camera_present() }
+
+/// The one-time (admin) install is needed for the camera DLL at `packaged`: missing or out of date.
+pub fn camera_needs_install(packaged: str) -> bool needs { Os, std.sys.Fs } {
+    let a = win.Api.file_attributes(win.wide(packaged).view_of())
+    a != 0xffff_ffffu32 && a & 0x10 == 0 && camera_supported() && !camera_install_matches(packaged)
+}
+
+/// The per-user virtual camera, created or opened.
+priv fn virtual_camera() -> u64 needs { Os, std.Unsafe } fails { win.Error } {
+    startup()
+    let f = create_camera_fn()
+    if f == 0 { fail win.Error { what: "find MFCreateVirtualCamera (Windows 11 has it)", hr: 0x8000_4001u32 } }
+    let text = win.zalloc(256)
+    defer win.Api.mem_free(text)
+    win.put_wide(text, CAMERA_NAME, 60)
+    win.put_wide(text + 128, CAMERA_CLSID, 60)
+    let cam: u64 = 0
+    let hr = Late.create_camera(f, MFVirtualCameraType_SoftwareCameraSource.to_u64(), MFVirtualCameraLifetime_System.to_u64(), MFVirtualCameraAccess_CurrentUser.to_u64(), text, text + 128, 0, 0, mut cam)
+    win.ok(hr, "MFCreateVirtualCamera (is camera access allowed in Privacy settings?)")?
+    cam
+}
+
+/// Creates (or re-opens) the per-user "Relay Camera" device and starts it. No admin needed, but
+/// the media source must be registered first.
+pub fn camera_register() needs { Os, std.Unsafe } fails { win.Error } {
+    if !camera_com_registered() { fail win.Error { what: "find the Relay Camera media source, which isn't installed", hr: 0x8004_0154u32 } }
+    camera_create_device()?
+}
+
+/// `MFCreateVirtualCamera` and `Start`, without checking the COM registration.
+pub fn camera_create_device() needs { Os, std.Unsafe } fails { win.Error } {
+    let cam = virtual_camera()?
+    let hr = win.Call.i1(win.method(cam, IMFVirtualCamera_Start), cam, 0)
+    // System lifetime: the camera stays after this lets go of it.
+    win.release(cam)
+    win.ok(hr, "start the virtual camera")?
+}
+
+/// Removes the per-user camera device.
+pub fn camera_unregister() needs { Os, std.Unsafe } fails { win.Error } {
+    let cam = virtual_camera()?
+    let hr = win.Call.i0(win.method(cam, IMFVirtualCamera_Remove), cam)
+    win.release(cam)
+    win.ok(hr, "remove the virtual camera")?
+}
+
+/// Creates the camera device if the media source is installed but the device is missing.
+/// Whether the camera is usable.
+pub fn camera_ensure_registered() -> bool needs { Os, std.Unsafe } fails { win.Error } {
+    if !camera_supported() || !camera_com_registered() { return false }
+    if camera_present() { return true }
+    camera_register()?
+    // Device interfaces show up a little later.
+    for _ in 0..20u64 {
+        if camera_present() { return true }
+        win.Api.sleep(250)
+    }
+    camera_present()
+}

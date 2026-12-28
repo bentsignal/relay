@@ -1,0 +1,274 @@
+/// Capturing a screen, window or camera and encoding it, on a task of its own.
+///
+///     let c = Shared.new(video.Capture.new())
+///     fork { video.capture(key, settings, c, frames) }   // runs until c.stop()
+///
+/// Screens and windows come from Windows Graphics Capture (`win.Source`), are scaled and turned
+/// into NV12 on the graphics card, and go to its hardware encoder; nothing crosses to the CPU but
+/// the encoded stream.
+namespace video
+
+pub const STARTING: u32 = 0
+pub const RUNNING: u32 = 1
+pub const FAILED: u32 = 2
+pub const STOPPED: u32 = 3
+
+/// Texts a capture reports.
+pub struct CaptureText { pub encoder: str = "", pub error: str = "" }
+
+/// What a capture task and its owner share.
+pub struct Capture {
+    priv stop_flag: Atomic<bool> = Atomic.new(false)
+    priv key: Atomic<bool> = Atomic.new(true)
+    priv state: Atomic<u32> = Atomic.new(0)
+    priv width: Atomic<u32> = Atomic.new(0)
+    priv height: Atomic<u32> = Atomic.new(0)
+    priv fps_x100: Atomic<u32> = Atomic.new(0)
+    priv kbps_x100: Atomic<u32> = Atomic.new(0)
+    priv hw: Atomic<bool> = Atomic.new(false)
+    /// Frames delivered, and frames dropped because the receiver was full.
+    pub frames: Atomic<u64> = Atomic.new(0)
+    pub dropped: Atomic<u64> = Atomic.new(0)
+    priv text: std.sync.Mutex<CaptureText> = std.sync.Mutex.new(CaptureText {})
+}
+
+pub fn Capture.new() -> Capture { Capture {} }
+
+pub fn Capture.close(move c: Capture) {
+    let Capture { text, .. } = move c
+    let _ = text.into_inner()
+}
+
+/// Asks the encoder for an IDR frame as soon as possible.
+pub fn Capture.request_keyframe(c: Capture) { c.key.store(true, .Relaxed) }
+/// Ends the capture task soon.
+pub fn Capture.stop(c: Capture) { c.stop_flag.store(true, .Relaxed) }
+pub fn Capture.stopping(c: Capture) -> bool { c.stop_flag.load(.Relaxed) }
+/// `STARTING`, `RUNNING`, `FAILED` or `STOPPED`.
+pub fn Capture.state(c: Capture) -> u32 { c.state.load(.Acquire) }
+pub fn Capture.stats(c: Capture) -> CaptureStats {
+    CaptureStats {
+        width: c.width.load(.Relaxed), height: c.height.load(.Relaxed)
+        fps: c.fps_x100.load(.Relaxed).to_f32() / 100.0, kbps: c.kbps_x100.load(.Relaxed).to_f32() / 100.0
+        encoder_hw: c.hw.load(.Relaxed)
+    }
+}
+/// The encoder's name, once running.
+pub fn Capture.encoder(c: Capture) -> str { c.text.with { t => t.encoder.clone() } }
+/// Why the capture failed, or last had to restart; empty when it never did.
+pub fn Capture.error(c: Capture) -> str { c.text.with { t => t.error.clone() } }
+
+/// Waits up to `ms` for the capture to run or fail; its state.
+pub fn Capture.wait_started(c: Capture, ms: u32) -> u32 needs { Os } {
+    let waited: u32 = 0
+    while c.state() == STARTING && waited < ms { win.Api.sleep(10); waited += 10 }
+    c.state()
+}
+
+priv fn Capture.set_error(c: Capture, e: str) { c.text.with { mut t => t.error = e.clone() } }
+
+/// Takes the next keyframe request.
+pub fn Capture.take_key(c: Capture) -> bool { c.key.swap(false, .Relaxed) }
+
+/// Captures `source` (a key from `sources`) until `c.stop()`, putting encoded frames in `out`.
+/// Fails at once if it cannot start; after that it restarts itself, as after a display change.
+/// A closed window or a closed `out` ends it.
+pub fn capture(source: str, settings: Settings, c: Capture, out: std.sync.Channel<EncodedVideo>) needs { Os, std.Unsafe } fails { win.Error } {
+    startup()
+    // Before everything else, so a busy game does not make the stream stutter.
+    let _ = win.Api.thread_priority(win.Api.current_thread(), 2)
+    let key = parse_source(source)
+    while !c.stopping() && !out.is_closed() {
+        let r = try {
+            match key {
+                .Screen { adapter, output } => run_screen(adapter, output, settings, c, out)?
+                .Window { hwnd } => run_window(hwnd, settings, c, out)?
+                .Camera { link } => run_camera(link, settings, c, out)?
+                .Unknown => fail win.Error { what: "find video source ${source}", hr: 0x8007_0002u32 }
+            }
+            Option<win.Error>.None
+        } catch { win.Error { what, hr } => .Some(win.Error { what, hr }) }
+        if move r is .Some(e) {
+            c.set_error(e.text())
+            let gone = key is .Window { .. } && e.hr == WINDOW_GONE
+            if c.state() == STARTING || gone || key is .Unknown {
+                c.state.store(FAILED, .Release)
+                fail e
+            }
+            win.Api.sleep(500)
+        }
+    }
+    c.state.store(STOPPED, .Release)
+}
+
+/// The HRESULT a closed window fails with.
+priv const WINDOW_GONE: u32 = 0x8007_0578u32
+
+priv fn run_screen(adapter: u32, output: u32, settings: Settings, c: Capture, out: std.sync.Channel<EncodedVideo>) needs { Os, std.Unsafe } fails { win.Error } {
+    let monitor: u64 = 0
+    for s in screens() { if s.adapter == adapter && s.output == output { monitor = s.monitor } }
+    if monitor == 0 { fail win.Error { what: "find that screen, which is no longer connected", hr: 0x8007_048fu32 } }
+    run_graphics(.Display { monitor }, 0, settings, c, out)?
+}
+
+priv fn run_window(hwnd: u64, settings: Settings, c: Capture, out: std.sync.Channel<EncodedVideo>) needs { Os, std.Unsafe } fails { win.Error } {
+    if win.Api.is_window(hwnd) == 0 { fail win.Error { what: "find that window, which was closed", hr: WINDOW_GONE } }
+    run_graphics(.Window { hwnd }, hwnd, settings, c, out)?
+}
+
+/// NV12 surfaces between the scaler and the encoder.
+priv const RING: u64 = 4
+
+/// Paces a loop with a high-resolution waitable timer.
+pub struct Pacer { timer: u64 }
+
+pub fn Pacer.open() -> Pacer needs { Os } {
+    // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS
+    Pacer { timer: win.Api.create_timer(0, 0, 2, 0x1f_0003) }
+}
+
+/// Sleeps `units` of 100 ns.
+pub fn Pacer.sleep(p: Pacer, units: i64) needs { Os } {
+    if units <= 0 { return }
+    if p.timer == 0 { win.Api.sleep(std.num.max((units / 10_000).to_u32(), 1)); return }
+    let due: i64 = 0 - units
+    let _ = win.Api.set_timer(p.timer, mut due, 0, 0, 0, 0)
+    let _ = win.Api.wait(p.timer, 100)
+}
+
+pub fn Pacer.close(p: Pacer) needs { Os } { if p.timer != 0 { let _ = win.Api.close(p.timer) } }
+
+/// The encoder, its input surfaces, and what goes out of it.
+pub struct Pipe {
+    pub enc: Encoder
+    pub ring: Vec<u64> = []
+    pub next: u64 = 0
+    /// The surface waiting for the encoder, and its capture time.
+    pub pending: Option<(u64, i64)> = .None
+    pub seq: u32 = 0
+    pub width: u32
+    pub height: u32
+    priv outs: Vec<Packet> = []
+    priv window_at: i64 = 0
+    priv window_frames: u64 = 0
+    priv window_bytes: u64 = 0
+}
+
+pub fn Pipe.open(gpu: win.Gpu, w: u32, h: u32, settings: Settings, c: Capture) -> Pipe needs { Os, std.Unsafe } fails { win.Error } {
+    let enc = Encoder.open(gpu, w, h, settings.fps, settings.bitrate_kbps)?
+    let p = Pipe { enc, width: w, height: h, window_at: win.now() }
+    for _ in 0..RING {
+        let t = try { Result<u64, win.Error>.Ok(new_texture(gpu, w, h, FORMAT_NV12, BIND_RENDER_TARGET, false)?) } catch { win.Error { what, hr } => .Err(win.Error { what, hr }) }
+        match move t { .Ok(t) => p.ring.push(t), .Err(e) => { p.close(); fail e } }
+    }
+    c.text.with { mut t => t.encoder = p.enc.name.clone() }
+    c.hw.store(true, .Relaxed)
+    c.width.store(w, .Relaxed)
+    c.height.store(h, .Relaxed)
+    c.state.store(RUNNING, .Release)
+    move p
+}
+
+/// The surface to draw the next picture to; it is then pending.
+pub fn Pipe.take_slot(mut p: Pipe, at: i64) -> u64 {
+    let slot = p.next
+    p.next = (p.next + 1) % RING
+    p.pending = .Some((slot, at))
+    p.ring[slot]
+}
+
+/// Feeds the encoder when it asks, and sends what it finished.
+pub fn Pipe.pump(mut p: Pipe, c: Capture, out: std.sync.Channel<EncodedVideo>) needs { Os, std.Unsafe } fails { win.Error } {
+    p.enc.poll(mut p.outs)?
+    if p.enc.wants_input() && p.pending is .Some(job) {
+        p.pending = .None
+        p.enc.encode(p.ring[job.0], job.1, c.take_key())?
+    }
+    for o in move std.mem.take(mut p.outs) {
+        p.window_frames += 1
+        p.window_bytes += o.data.len()
+        let f = EncodedVideo { seq: p.seq, pts_us: (o.time_100ns / 10).to_u64(), key: o.key, width: p.width.to_u16(), height: p.height.to_u16(), data: o.data }
+        p.seq = p.seq.wrapping_add(1)
+        if out.try_send(move f).is_ok() { let _ = c.frames.fetch_add(1, .Relaxed) } else { let _ = c.dropped.fetch_add(1, .Relaxed) }
+    }
+    let now = win.now()
+    let dt = now - p.window_at
+    if dt >= 10_000_000 {
+        let secs = dt.to_f64() / 10_000_000.0
+        c.fps_x100.store((p.window_frames.to_f64() / secs * 100.0).to_u32(), .Relaxed)
+        c.kbps_x100.store((p.window_bytes.to_f64() * 8.0 / 1000.0 / secs * 100.0).to_u32(), .Relaxed)
+        p.window_at = now
+        p.window_frames = 0
+        p.window_bytes = 0
+    }
+}
+
+pub fn Pipe.close(p: Pipe) needs { Os, std.Unsafe } {
+    p.enc.close()
+    for t in p.ring { win.release(t) }
+}
+
+/// Screens and windows: Windows Graphics Capture to the encoder, one frame per tick; an
+/// unchanged picture is sent again so the stream keeps its rate.
+priv fn run_graphics(target: win.Target, hwnd: u64, settings: Settings, c: Capture, out: std.sync.Channel<EncodedVideo>) needs { Os, std.Unsafe } fails { win.Error } {
+    let gpu = win.Gpu.open()?
+    defer gpu.close()
+    let src = win.Source.open(gpu, target, settings.fps, true)?
+    let (dw, dh) = fit(src.w, src.h, settings.max_width, settings.max_height)
+    let opened = try { Result<Pipe, win.Error>.Ok(Pipe.open(gpu, dw, dh, settings, c)?) } catch { win.Error { what, hr } => .Err(win.Error { what, hr }) }
+    let pipe = match move opened { .Ok(p) => p, .Err(e) => { src.close(); fail e } }
+    let pacer = Pacer.open()
+    let conv: Option<Converter> = .None
+    let last: Option<u64> = .None
+    let period: i64 = 10_000_000 / settings.fps.to_i64()
+    let next = win.now()
+    let checked = next
+    let result = try {
+        while !c.stopping() && !out.is_closed() {
+            next += period
+            let now = win.now()
+            if next < now { next = now }
+            if hwnd != 0 && now - checked > 10_000_000 {
+                checked = now
+                if win.Api.is_window(hwnd) == 0 { fail win.Error { what: "capture that window, which was closed", hr: WINDOW_GONE } }
+            }
+            // The newest picture, if it changed.
+            if src.latest() is .Some(f) {
+                let fits = if conv is .Some(cv) { cv.in_w == f.w && cv.in_h == f.h } else { false }
+                let drawn = try {
+                    if !fits {
+                        if conv is .Some(cv) { cv.close() }
+                        conv = .None
+                        let cv = Converter.open(gpu, f.w, f.h, dw, dh, settings.fps, .RgbToYuv)?
+                        cv.set_dest(fit_rect(f.w, f.h, dw, dh))
+                        conv = .Some(cv)
+                    }
+                    if conv is .Some(cv) {
+                        let at = win.now()
+                        let slot = pipe.next
+                        cv.convert(f.texture, 0, pipe.take_slot(at))?
+                        last = .Some(slot)
+                    }
+                    Option<win.Error>.None
+                } catch { win.Error { what, hr } => .Some(win.Error { what, hr }) }
+                f.close()
+                if move drawn is .Some(e) { fail e }
+            } else if last is .Some(slot) {
+                pipe.pending = .Some((slot, win.now()))
+            }
+            // Until the next tick, feed the encoder whenever it asks and send what it made.
+            loop {
+                pipe.pump(c, out)?
+                let left = next - win.now()
+                if left <= 0 { break }
+                pacer.sleep(std.num.min(left, 7000))
+            }
+        }
+        Option<win.Error>.None
+    } catch { win.Error { what, hr } => .Some(win.Error { what, hr }) }
+    pacer.close()
+    if conv is .Some(cv) { cv.close() }
+    pipe.close()
+    src.close()
+    if move result is .Some(e) { fail e }
+}

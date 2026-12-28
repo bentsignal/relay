@@ -1,0 +1,52 @@
+/// The Win32 and Media Foundation functions `video` needs beyond `win.Api`. Pointers and handles
+/// are plain `u64` addresses, as in `win`.
+namespace video
+
+@target(os: "windows")
+pub shareable extern service Sys {
+    // windows and messages
+    fn client_rect(hwnd: u64, @ptr mut rect: [i32]) -> i32 = "GetClientRect";
+    fn peek_message(msg: u64, hwnd: u64, lo: u32, hi: u32, remove: u32) -> i32 = "PeekMessageW";
+    fn destroy_window(hwnd: u64) -> i32 = "DestroyWindow";
+    fn post_quit(code: i32) = "PostQuitMessage";
+    fn load_cursor(instance: u64, name: u64) -> u64 = "LoadCursorW";
+    fn stock_object(which: i32) -> u64 = "GetStockObject";
+    fn wait_messages(count: u32, @ptr handles: [u64], all: i32, ms: u32, wake: u32) -> u32 = "MsgWaitForMultipleObjects";
+    fn top_window(parent: u64) -> u64 = "GetTopWindow";
+    fn next_window(hwnd: u64, cmd: u32) -> u64 = "GetWindow";
+    fn window_text_length(hwnd: u64) -> i32 = "GetWindowTextLengthW";
+    fn dwm_attribute(hwnd: u64, which: u32, @ptr mut out: [u32], bytes: u32) -> i32 = "DwmGetWindowAttribute";
+    fn update_window(hwnd: u64) -> i32 = "UpdateWindow";
+
+    // system
+    fn load_library(@ptr name: [u16]) -> u64 = "LoadLibraryW";
+    fn proc_address(module: u64, @ptr name: [u8]) -> u64 = "GetProcAddress";
+    fn tick_count() -> u64 = "GetTickCount64";
+    fn virtual_query(at: u64, info: u64, bytes: u64) -> u64 = "VirtualQuery";
+
+    // graphics and Media Foundation
+    fn dxgi_factory(@ptr iid: [win.Guid], mut out: u64) -> i32 = "CreateDXGIFactory1";
+    fn mf_shutdown() -> i32 = "MFShutdown";
+    fn mf_enum_devices(attrs: u64, mut list: u64, mut count: u32) -> i32 = "MFEnumDeviceSources";
+    fn mf_reader_from_source(source: u64, attrs: u64, mut out: u64) -> i32 = "MFCreateSourceReaderFromMediaSource";
+    fn mf_enum_transforms(@ptr category: [win.Guid], flags: u32, input: u64, output: u64, mut list: u64, mut count: u32) -> i32 = "MFTEnumEx";
+}
+
+/// Functions found at run time, called through their address `fp`.
+pub shareable extern service Late {
+    /// `MFCreateVirtualCamera`, which only Windows 11 has.
+    /// A COM method taking a GUID and three more arguments (`IMFAttributes.GetBlob`).
+    @indirect fn guid_3(fp: u64, me: u64, @ptr key: [win.Guid], a: u64, b: u64, c: u64) -> i32;
+    @indirect fn create_camera(fp: u64, kind: u64, lifetime: u64, access: u64, name: u64, clsid: u64, categories: u64, count: u64, mut out: u64) -> i32;
+}
+
+/// The viewer window's procedure, by address.
+pub shareable extern service Procs {
+    @c_symbol("relay_video_viewer_proc")
+    fn viewer_proc() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>;
+}
+
+/// Everything outside the program that `video` calls.
+pub bundle Os = { win.Api, win.Call, Sys, Late, Procs }
+
+pub const S_OK: i32 = 0

@@ -1,0 +1,73 @@
+/// What crosses between `video` and the rest of Relay.
+namespace video
+
+@derive(Copy, Eq, Show)
+pub enum Codec { H264, Hevc }
+
+/// One encoded frame. The network carries it as opaque bytes.
+@derive(Eq)
+pub struct EncodedVideo {
+    /// Which of the sender's streams this is.
+    pub stream: u32 = 0
+    /// Counts up by one per frame, wrapping.
+    pub seq: u32 = 0
+    /// Capture time on the sender's clock, in microseconds.
+    pub pts_us: u64 = 0
+    /// A keyframe (IDR), decodable on its own; it carries SPS and PPS.
+    pub key: bool = false
+    pub codec: Codec = .H264
+    pub width: u16 = 0
+    pub height: u16 = 0
+    /// Annex B: NAL units after start codes.
+    pub data: Vec<u8> = []
+}
+
+/// How a capture encodes.
+@derive(Copy, Eq)
+pub struct Settings {
+    pub fps: u32 = 60
+    pub bitrate_kbps: u32 = 20_000
+    pub max_width: u32 = 1920
+    pub max_height: u32 = 1080
+}
+
+/// A running capture, as the window shows it.
+@derive(Copy, Eq)
+pub struct CaptureStats {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub fps: f32 = 0.0
+    pub kbps: f32 = 0.0
+    pub encoder_hw: bool = false
+}
+
+/// A viewer, as the window shows it.
+@derive(Copy, Eq)
+pub struct ViewerStats {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    /// Pictures shown a second.
+    pub fps: f32 = 0.0
+    /// From capture to the screen, on the sender's clock (meaningful when both are this computer).
+    pub latency_ms: f32 = 0.0
+    /// From arriving here to the screen: decoding and presenting.
+    pub local_ms: f32 = 0.0
+    pub decoder_hw: bool = false
+}
+
+/// The largest even size of `w` by `h` that fits in `max_w` by `max_h`, never larger.
+pub fn fit(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let sw = std.num.max(w, 1).to_u64()
+    let sh = std.num.max(h, 1).to_u64()
+    // Scale = min(max_w / w, max_h / h, 1), in integers.
+    let ow = sw
+    let oh = sh
+    if ow > max_w.to_u64() { oh = oh * max_w.to_u64() / ow; ow = max_w.to_u64() }
+    if oh > max_h.to_u64() { ow = ow * max_h.to_u64() / oh; oh = max_h.to_u64() }
+    let ew = std.num.max(ow.to_u32() & 0xffff_fffe, 2)
+    let eh = std.num.max(oh.to_u32() & 0xffff_fffe, 2)
+    (ew, eh)
+}
+
+/// The microseconds clock that frame times are on: Windows' performance counter.
+pub fn now_us() -> u64 needs { win.Os } { (win.now() / 10).to_u64() }

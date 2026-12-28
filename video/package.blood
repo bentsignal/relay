@@ -1,0 +1,15 @@
+/// `video`: screen, window and camera capture, hardware H.264 encode and decode on the graphics
+/// card, the viewer window, and the engine's side of the Relay Camera. Windows only.
+Package {
+    name: "video"
+    deps: [
+        Dep { name: "proto" }
+        Dep { name: "win", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["*", "@indirect"]
+        windows: Link {
+            libs: ["user32", "gdi32", "ole32", "d3d11", "dxgi", "mfplat", "mf", "mfuuid", "mfreadwrite", "kernel32", "advapi32", "winmm"]
+        }
+    }
+}

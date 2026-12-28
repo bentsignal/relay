@@ -1,0 +1,80 @@
+/// Captures a source (the first screen by default) for some seconds, writes the H.264 (Annex B)
+/// to a file and checks the stream's structure.
+///
+///     capture.exe [seconds] [out.h264] [--source KEY]
+namespace video.demo.capture
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { win.Api, win.Call, video.Sys, video.Late, video.Procs, std.sys.Host, std.tasks.PoolTasks } {
+        run()
+    } }
+}
+
+priv fn run() -> u8 needs { video.Os, std.Unsafe, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    let args = std.os.args()
+    let rest = video.demo.plain(args)
+    video.demo.say("sources:")
+    for s in video.sources() { video.demo.say("  ${s.key}  ${video.demo.kind_name(s.kind)}  ${s.name}") }
+    let key = video.demo.flag(args, "--source") ?? video.demo.first_source(.Screen)
+    if key.len() == 0 { video.demo.say("no video sources"); return 1 }
+    let secs = video.demo.number(rest.get_cloned(0), 5.0)
+    let path = rest.get_cloned(1) ?? "capture.h264"
+    video.demo.say("capturing ${key} for ${video.demo.one(secs)} s")
+    let c = video.Capture.new()
+    let out: std.sync.Channel<video.EncodedVideo> = std.sync.Channel.new(1024)
+    let frames: Vec<video.EncodedVideo> = []
+    let start = win.now()
+    let failed = ""
+    scope {
+        let t = fork { video.capture(key, video.Settings {}, c, out)? }
+        let asked = false
+        let printed = start
+        while (win.now() - start).to_f64() < secs * 10_000_000.0 && c.state() < video.FAILED {
+            if out.recv_timeout(50_000_000) is .Ok(f) { frames.push(move f) }
+            if !asked && (win.now() - start).to_f64() > secs * 5_000_000.0 { c.request_keyframe(); asked = true }
+            if win.now() - printed >= 10_000_000 {
+                printed = win.now()
+                let st = c.stats()
+                video.demo.say("  stats: ${st.width}x${st.height} ${video.demo.one(st.fps.to_f64())} fps ${video.demo.one(st.kbps.to_f64())} kbps hw=${st.encoder_hw} (${c.encoder()})")
+            }
+        }
+        c.stop()
+        match t.join() { .Ok(()) => {}, .Err(e) => failed = e.text() }
+    }
+    let elapsed = (win.now() - start).to_f64() / 10_000_000.0
+    let _ = out.drain(mut frames)
+    out.release()
+    let dropped = c.dropped.load(.Relaxed)
+    c.close()
+    if failed.len() > 0 { video.demo.say("capture failed: ${failed}"); return 1 }
+    let bytes: u64 = 0
+    let keys: u64 = 0
+    let annexb = true
+    let params = true
+    let seq_ok = true
+    let pts_ok = true
+    let all = std.bytes.Bytes.new()
+    for i in 0..frames.len() {
+        let f = frames[i]
+        bytes += f.data.len()
+        all.push_bytes(f.data.view_of())
+        if f.key { keys += 1; if !video.h264.is_complete_keyframe(f.data) { params = false } }
+        if f.data.len() < 4 || f.data[0] != 0 || f.data[1] != 0 || f.data[2] != 0 || f.data[3] != 1 { annexb = false }
+        if i > 0 {
+            if f.seq != frames[i - 1].seq.wrapping_add(1) { seq_ok = false }
+            if f.pts_us <= frames[i - 1].pts_us { pts_ok = false }
+        }
+    }
+    let n = frames.len()
+    video.demo.say("frames: ${n} in ${video.demo.one(elapsed)} s (${video.demo.one(n.to_f64() / elapsed)} fps), ${video.demo.one(bytes.to_f64() * 8.0 / 1000.0 / elapsed)} kbps, ${dropped} dropped")
+    if n > 0 {
+        let f = frames[0]
+        let span = (frames[n - 1].pts_us - f.pts_us).to_f64() / 1_000_000.0
+        video.demo.say("size: ${f.width}x${f.height}, first frame key=${f.key} (${f.data.len()} bytes); pts span ${video.demo.one(span)} s")
+    }
+    video.demo.say("keyframes: ${keys}; every keyframe has SPS+PPS+IDR: ${params}")
+    video.demo.say("annex B start codes: ${annexb}; seq contiguous: ${seq_ok}; pts increasing: ${pts_ok}")
+    let wrote = try { std.sys.Fs.write(path, all.into_vec())?; true } catch { std.sys.IoError { .. } => false }
+    video.demo.say(if wrote { "wrote ${path}" } else { "could not write ${path}" })
+    if n > 0 && params && annexb && seq_ok && pts_ok { 0 } else { 1 }
+}

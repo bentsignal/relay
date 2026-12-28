@@ -1,0 +1,22 @@
+namespace video
+
+test "source keys" {
+    assert parse_source("screen:1:2") == SourceKey.Screen { adapter: 1, output: 2 }
+    assert parse_source("screen:") == SourceKey.Screen { adapter: 0, output: 0 }
+    assert parse_source("window:65802") == SourceKey.Window { hwnd: 65802 }
+    assert parse_source("camera:\\\\?\\usb#vid") == SourceKey.Camera { link: "\\\\?\\usb#vid" }
+    assert parse_source("tv:1") == SourceKey.Unknown
+}
+
+test "fitting sizes" {
+    assert fit(2560, 1440, 1920, 1080) == (1920, 1080)
+    assert fit(1280, 720, 1920, 1080) == (1280, 720)
+    assert fit(1001, 701, 1920, 1080) == (1000, 700)
+    assert fit(1080, 1920, 1920, 1080) == (606, 1080)
+    let r = fit_even(1280, 1024, 1920, 1080)
+    assert r[1] == 0 && r[3] == 1080
+    assert r[0] % 2 == 0 && r[2] % 2 == 0
+    assert r[0] == 1920 - r[2]
+    assert fit_even(1920, 1080, 1280, 720) == [0, 0, 1280, 720]
+    assert fit_rect(1920, 1080, 1280, 1024) == [0, 152, 1280, 872]
+}

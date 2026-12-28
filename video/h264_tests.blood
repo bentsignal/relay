@@ -1,0 +1,50 @@
+namespace video.h264
+
+priv fn sps() -> Vec<u8> { [0x67u8, 0x64, 0x00, 0x1f, 0xac, 0xd9] }
+priv fn pps() -> Vec<u8> { [0x68u8, 0xeb, 0xe3, 0xcb] }
+priv fn idr() -> Vec<u8> { [0x65u8, 0x88, 0x84, 0x00, 0x00, 0x03, 0x01, 0xff] }
+priv fn p_slice() -> Vec<u8> { [0x41u8, 0x9a, 0x02] }
+
+test "AVCC to Annex B with parameter sets" {
+    let out = avcc_to_annexb(to_avcc([idr()]), 4, [sps(), pps()]) ?? []
+    let want = std.bytes.Bytes.new()
+    for n in [sps(), pps(), idr()] { want.push_u32_be(1); want.push_bytes(n.view_of()) }
+    assert out == want.into_vec()
+    assert nal_units(out) == [sps(), pps(), idr()]
+    assert nal_types(out) == [NAL_SPS, NAL_PPS, NAL_IDR]
+    assert starts_with_sps(out)
+    assert is_complete_keyframe(out)
+}
+
+test "several NAL units with 2-byte lengths" {
+    let sei: Vec<u8> = [0x06u8, 0x05, 0x01, 0x80]
+    let avcc = std.bytes.Bytes.new()
+    for n in [sei.clone(), p_slice()] {
+        avcc.push_u16_be(n.len().to_u16())
+        avcc.push_bytes(n.view_of())
+    }
+    let out = avcc_to_annexb(avcc.view_of(), 2, []) ?? []
+    assert nal_units(out) == [sei, p_slice()]
+    assert !starts_with_sps(out)
+}
+
+test "malformed AVCC is refused" {
+    assert avcc_to_annexb([0u8, 0, 0, 9, 0x41][..], 4, []).is_none()
+    assert avcc_to_annexb([0u8, 0][..], 4, []).is_none()
+    let empty: Vec<u8> = []
+    assert avcc_to_annexb(empty, 5, []).is_none()
+    assert (avcc_to_annexb(empty, 4, []) ?? [1u8]) == empty
+}
+
+test "three-byte start codes and trailing zeros" {
+    let data: Vec<u8> = [0u8, 0, 1, 0x67, 0x42, 0, 0, 0, 0, 1, 0x68, 0xce, 0, 0, 1, 0x65, 0x88, 0x00]
+    let want: Vec<Vec<u8>> = [[0x67u8, 0x42], [0x68u8, 0xce], [0x65u8, 0x88]]
+    assert nal_units(data) == want
+    assert split_annexb([1u8, 2, 3][..]).len() == 0
+}
+
+test "round trip" {
+    let nals = [sps(), pps(), idr(), p_slice()]
+    let annexb = avcc_to_annexb(to_avcc(nals), 4, []) ?? []
+    assert to_avcc(nal_units(annexb)) == to_avcc([sps(), pps(), idr(), p_slice()])
+}

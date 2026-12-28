@@ -1,0 +1,86 @@
+namespace video
+
+/// A mapping as the media source creates it (`SharedFrames::Open`), in ordinary memory.
+priv fn fake_mapping(slot_size: u64) -> Mapping needs { Os, std.Unsafe } {
+    let header: u64 = 4096
+    let view = win.zalloc(header + slot_size * 3)
+    win.wr32(view, CAM_VERSION, CAMERA_VERSION)
+    win.wr32(view, CAM_HEADER_SIZE, header.to_u32())
+    win.wr32(view, CAM_SLOT_COUNT, CAMERA_SLOTS)
+    win.wr32(view, CAM_SLOT_SIZE, slot_size.to_u32())
+    win.wr32(view, CAM_MAX_WIDTH, 1920)
+    win.wr32(view, CAM_MAX_HEIGHT, 1080)
+    win.wr32(view, CAM_MAGIC, CAMERA_MAGIC)
+    Mapping { handle: 0, view, size: header + slot_size * 3, slot_size, header_size: header }
+}
+
+test "frames land where RelayCamera.h says" {
+    provide { std.Unsafe } { provide { win.Api, win.Call, Sys, Late, Procs } {
+        let m = fake_mapping(64)
+        // A 4x2 NV12 picture with rows 8 bytes apart: Y 1..8, UV 100..103.
+        let src = win.zalloc(64)
+        for i in 0..8u64 { std.ffi.MutPtr.from_raw<u8>(src + (i / 4) * 8 + i % 4).write((i + 1).to_u8()) }
+        for i in 0..4u64 { std.ffi.MutPtr.from_raw<u8>(src + 16 + i).write((100 + i).to_u8()) }
+        m.publish(src, 8, 4, 2, 7, 12345)
+        let slot = m.view + 128
+        assert win.rd32(slot, 0) == 2
+        assert win.rd32(slot, 4) == 4 && win.rd32(slot, 8) == 2 && win.rd32(slot, 12) == 4
+        assert win.rd32(slot, 16) == 0x3231_564E
+        assert win.rd64(slot, 24) == 7
+        assert win.rd64(slot, 32) > 0
+        assert win.rd64(slot, 40) == 12345
+        assert win.rd32(m.view, 72) == 0
+        assert win.rd64(m.view, 64) == 1
+        assert win.rd32(m.view, 76) == win.Api.process_id()
+        let data = m.view + 4096
+        let got: Vec<u8> = []
+        for i in 0..12u64 { got.push(std.ffi.Ptr.from_raw<u8>(data + i).read()) }
+        assert got == [1u8, 2, 3, 4, 5, 6, 7, 8, 100, 101, 102, 103]
+        // The next frames go round the three slots.
+        m.publish(src, 8, 4, 2, 8, 0)
+        assert win.rd32(m.view, 72) == 1 && win.rd64(m.view, 64) == 2
+        assert win.rd64(m.view + 128 + 64, 24) == 8
+        m.publish(src, 8, 4, 2, 9, 0)
+        m.publish(src, 8, 4, 2, 10, 0)
+        assert win.rd32(m.view, 72) == 0 && win.rd32(slot, 0) == 4
+        win.Api.mem_free(src)
+        win.Api.mem_free(m.view)
+    } }
+}
+
+test "the camera asks for a size only while an app reads it" {
+    provide { std.Unsafe } { provide { win.Api, win.Call, Sys, Late, Procs } {
+        let m = fake_mapping(1280 * 720 * 3 / 2)
+        assert m.wanted().is_none()
+        win.wr32(m.view, CAM_WANT_WIDTH, 1280)
+        win.wr32(m.view, CAM_WANT_HEIGHT, 720)
+        win.wr32(m.view, CAM_WANT_FPS, 30)
+        win.wr64(m.view, CAM_READ_TICK, Sys.tick_count())
+        win.wr32(m.view, CAM_ACTIVE, 1)
+        assert m.wanted() == .Some((1280, 720, 30))
+        // Larger than a slot.
+        win.wr32(m.view, CAM_WANT_WIDTH, 1920)
+        win.wr32(m.view, CAM_WANT_HEIGHT, 1080)
+        assert m.wanted().is_none()
+        win.wr32(m.view, CAM_WANT_WIDTH, 1280)
+        win.wr32(m.view, CAM_WANT_HEIGHT, 720)
+        // A reader that stopped long ago.
+        win.wr64(m.view, CAM_READ_TICK, Sys.tick_count() - 5000)
+        assert m.wanted().is_none()
+        win.Api.mem_free(m.view)
+    } }
+}
+
+test "the newest stream owns the camera" {
+    let o = CameraOwner {}
+    let a = o.new_id()
+    let b = o.new_id()
+    o.claim(a)
+    assert o.check(a)
+    o.claim(b)
+    assert !o.check(a)
+    o.release(b)
+    assert o.check(a)
+    o.release(a)
+    assert o.check(b)
+}

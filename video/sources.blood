@@ -1,0 +1,143 @@
+/// What can be sent: screens, windows and cameras, keyed `screen:A:O` (DXGI adapter and output),
+/// `window:HWND` and `camera:LINK` (the device's symbolic link).
+namespace video
+
+/// A display attached to the desktop.
+@derive(Copy)
+pub struct Screen { pub adapter: u32, pub output: u32, pub monitor: u64, pub width: u32, pub height: u32 }
+
+pub fn screens() -> Vec<Screen> needs { Os, std.Unsafe } {
+    let out: Vec<Screen> = []
+    let factory: u64 = 0
+    if Sys.dxgi_factory([IID_IDXGIFactory1], mut factory) < 0 { return out }
+    let desc = win.zalloc(SIZEOF_DXGI_OUTPUT_DESC)
+    for ai in 0..16u64 {
+        let adapter: u64 = 0
+        if win.Call.out2(win.method(factory, IDXGIFactory1_EnumAdapters1), factory, ai, mut adapter) < 0 { break }
+        for oi in 0..16u64 {
+            let output: u64 = 0
+            if win.Call.out2(win.method(adapter, IDXGIAdapter_EnumOutputs), adapter, oi, mut output) < 0 { break }
+            if win.Call.i1(win.method(output, IDXGIOutput_GetDesc), output, desc) >= 0 && win.rd32(desc, DXGI_OUTPUT_DESC_AttachedToDesktop) != 0 {
+                let r = DXGI_OUTPUT_DESC_DesktopCoordinates
+                let w = (win.rd32(desc, r + 8).to_i32() - win.rd32(desc, r).to_i32()).to_u32()
+                let h = (win.rd32(desc, r + 12).to_i32() - win.rd32(desc, r + 4).to_i32()).to_u32()
+                out.push(Screen { adapter: ai.to_u32(), output: oi.to_u32(), monitor: win.rd64(desc, DXGI_OUTPUT_DESC_Monitor), width: w, height: h })
+            }
+            win.release(output)
+        }
+        win.release(adapter)
+    }
+    win.Api.mem_free(desc)
+    win.release(factory)
+    out
+}
+
+/// A window someone could mean to send: shown, not minimised, with a title, not a tool window,
+/// not hidden on another virtual desktop, and not one of this program's own.
+pub fn windows() -> Vec<(u64, str)> needs { Os } {
+    let out: Vec<(u64, str)> = []
+    let me = win.Api.process_id()
+    let hwnd = Sys.top_window(0)
+    let n: u64 = 0
+    while hwnd != 0 && n < 4096 {
+        n += 1
+        if capturable(hwnd, me) { out.push((hwnd, win.window_title(hwnd))) }
+        // GW_HWNDNEXT
+        hwnd = Sys.next_window(hwnd, 2)
+    }
+    out
+}
+
+priv fn capturable(hwnd: u64, me: u32) -> bool needs { Os } {
+    if win.Api.is_visible(hwnd) == 0 || win.Api.is_iconic(hwnd) != 0 { return false }
+    // GW_OWNER: dialogs and popups belong to their owner.
+    if Sys.next_window(hwnd, 4) != 0 { return false }
+    // GWL_EXSTYLE: WS_EX_TOOLWINDOW
+    if win.Api.window_long(hwnd, -20) & 0x80 != 0 { return false }
+    if Sys.window_text_length(hwnd) <= 0 { return false }
+    let cloaked: [u32; 1] = [0]
+    // DWMWA_CLOAKED
+    if Sys.dwm_attribute(hwnd, 14, mut cloaked, 4) >= 0 && cloaked[0] != 0 { return false }
+    let pid: u32 = 0
+    let _ = win.Api.window_process(hwnd, mut pid)
+    if pid == me { return false }
+    let class = Vec.filled(64, 0u16)
+    let _ = win.Api.class_name(hwnd, mut class.view_of_mut(), 64)
+    // The desktop itself is a screen.
+    let c = win.narrow(class.view_of())
+    c != "Progman" && c != "WorkerW"
+}
+
+/// A camera Media Foundation can open.
+pub struct CameraDevice { pub name: str, pub link: str }
+
+/// The video capture devices, the Relay Camera too (`video_devices` names them).
+pub fn camera_devices() -> Vec<CameraDevice> needs { Os, std.Unsafe } {
+    let out: Vec<CameraDevice> = []
+    startup()
+    let attrs: u64 = 0
+    if win.Api.mf_create_attributes(mut attrs, 1) < 0 { return out }
+    let _ = win.set_guid(attrs, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID)
+    let list: u64 = 0
+    let count: u32 = 0
+    let hr = Sys.mf_enum_devices(attrs, mut list, mut count)
+    win.release(attrs)
+    if hr < 0 { return out }
+    for i in 0..count.to_u64() {
+        let a = win.rd64(list, i * 8)
+        if a != 0 {
+            out.push(CameraDevice { name: attribute_text(a, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, ""), link: attribute_text(a, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, "") })
+            win.release(a)
+        }
+    }
+    if list != 0 { win.Api.co_free(list) }
+    out
+}
+
+/// Friendly names of the video capture devices.
+pub fn video_devices() -> Vec<str> needs { Os, std.Unsafe } {
+    let out: Vec<str> = []
+    for d in camera_devices() { out.push(d.name.clone()) }
+    out
+}
+
+/// Screens, then windows, then cameras. The Relay Camera is left out: it shows what comes in.
+pub fn sources() -> Vec<proto.VideoSource> needs { Os, std.Unsafe } {
+    let out: Vec<proto.VideoSource> = []
+    let all = screens()
+    let many = all.len() > 1
+    for i in 0..all.len() {
+        let s = all[i]
+        let size = "${s.width}×${s.height}"
+        out.push(proto.VideoSource { key: "screen:${s.adapter}:${s.output}", name: if many { "Screen ${i + 1} (${size})" } else { "Screen (${size})" }, kind: .Screen })
+    }
+    for w in windows() { out.push(proto.VideoSource { key: "window:${w.0}", name: short(w.1, 60), kind: .Window }) }
+    for c in camera_devices() {
+        if !c.name.starts_with(CAMERA_NAME) && c.link.len() > 0 { out.push(proto.VideoSource { key: "camera:${c.link}", name: c.name.clone(), kind: .Camera }) }
+    }
+    out
+}
+
+priv fn short(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let cut = s.floor_char_boundary(max)
+    let t: view str = s[0..cut]
+    "${t}…"
+}
+
+/// What a source key names.
+@derive(Eq)
+pub enum SourceKey { Screen { adapter: u32, output: u32 }, Window { hwnd: u64 }, Camera { link: str }, Unknown }
+
+pub fn parse_source(key: str) -> SourceKey {
+    if key.starts_with("screen:") {
+        let rest: str = key[7..].clone()
+        let parts = rest.split(":")
+        let a = if parts.len() > 0 { std.num.parse_u64(parts[0]) ?? 0 } else { 0 }
+        let o = if parts.len() > 1 { std.num.parse_u64(parts[1]) ?? 0 } else { 0 }
+        return .Screen { adapter: a.to_u32(), output: o.to_u32() }
+    }
+    if key.starts_with("window:") { return .Window { hwnd: std.num.parse_u64(key[7..].clone()) ?? 0 } }
+    if key.starts_with("camera:") { return .Camera { link: key[7..].clone() } }
+    .Unknown
+}
