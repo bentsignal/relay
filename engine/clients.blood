@@ -1,0 +1,106 @@
+/// The windows connected to the engine. One task looks after all of them: it takes new
+/// connections, reads what each sends without waiting, and sends them the state.
+namespace engine
+
+pub linear struct Client {
+    link: ipc.Link
+    pub id: u64
+    /// It sent the token from the address file.
+    pub trusted: bool = false
+    /// It shows levels and wants them about 30 times a second.
+    pub meters: bool = false
+    /// When it last said anything, on `win.now`'s clock.
+    heard: i64
+}
+
+/// A window that has said nothing for this long (100 ns units) is gone; they ping every second.
+priv const SILENCE: i64 = 5 * 10_000_000
+
+/// What a client asked for, once trusted.
+pub struct Asked { pub id: u64, pub msg: proto.ClientMsg }
+
+pub linear struct Clients {
+    listener: std.os.Fd
+    all: Vec<Client>
+    next_id: u64 = 1
+    pub token: str
+    pub port: u16
+}
+
+/// Listens on a free loopback port and writes it, with a new secret, where windows look.
+pub fn Clients.open(version: str, token: str, file: str) -> Clients needs { std.sys.Net, std.sys.Fs, win.Os } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    let port = try { std.sys.Net.local_port(listener)? } catch { e => { std.sys.Net.close_quiet(listener); fail e } }
+    try { std.sys.Net.set_nonblocking(listener, true)? } catch { e => { std.sys.Net.close_quiet(listener); fail e } }
+    let a = ipc.Address { port, token: token.clone(), pid: win.Api.process_id(), version: version.clone() }
+    try { ipc.write_address(file, a)? } catch { e => { std.sys.Net.close_quiet(listener); fail e } }
+    Clients { listener, all: Vec.new_linear<Client>(), token: token.clone(), port }
+}
+
+pub fn Clients.count(c: Clients) -> u64 { c.all.len_linear() }
+
+pub fn Clients.any_metering(c: Clients) -> bool {
+    for x in c.all.view_linear() { if x.trusted && x.meters { return true } }
+    false
+}
+
+/// Takes new connections and reads every client. Returns what trusted clients asked for and
+/// the ids of those that just said hello, which want the state.
+pub fn Clients.poll(mut c: Clients, now: i64, mut asked: Vec<Asked>, mut hello: Vec<u64>) needs { std.sys.Net } {
+    loop {
+        let fd: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(c.listener)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(fd) = move fd else { break }
+        c.all.push_linear(Client { link: ipc.Link.from_fd(fd), id: c.next_id, heard: now })
+        c.next_id += 1
+    }
+    let keep = Vec.new_linear<Client>()
+    let token = c.token.clone()
+    std.mem.replace(mut c.all, Vec.new_linear<Client>()).drain_with { move x =>
+        let open = true
+        loop {
+            match x.link.poll() {
+                .Nothing => break
+                .Closed => { open = false; break }
+                .Message { text } => {
+                    x.heard = now
+                    let parsed: Option<proto.ClientMsg> = try { .Some(std.json.decode<proto.ClientMsg>(text)?) } catch { std.json.Bad { .. } => .None }
+                    let .Some(msg) = move parsed else { open = false; break }
+                    if !x.trusted {
+                        // The first message must be a hello with the secret.
+                        let ok = if msg is .Hello { token: sent, .. } { sent == token } else { false }
+                        if !ok { open = false; break }
+                        x.trusted = true
+                        hello.push(x.id)
+                        continue
+                    }
+                    if msg is .Meters { on } { x.meters = on }
+                    if msg is .Ping { continue }
+                    asked.push(Asked { id: x.id, msg })
+                }
+            }
+        }
+        if now - x.heard > SILENCE { open = false }
+        if open { keep.push_linear(x) } else { let Client { link, .. } = move x; link.close() }
+    }
+    let old = std.mem.replace(mut c.all, keep)
+    old.drain_with { move x => let Client { link, .. } = move x; link.close() }
+}
+
+/// Sends `bytes` to one client, or to every trusted one when `to` is 0, and drops any that
+/// can't take it. `metering` limits it to those that want levels.
+pub fn Clients.send(mut c: Clients, to: u64, bytes: std.bytes.Bytes, metering: bool) needs { std.sys.Net } {
+    let keep = Vec.new_linear<Client>()
+    std.mem.replace(mut c.all, Vec.new_linear<Client>()).drain_with { move x =>
+        let wanted = x.trusted && (to == 0 || x.id == to) && (!metering || x.meters)
+        let ok = if wanted { try { x.link.send(bytes)?; true } catch { std.sys.IoError { .. } => false } } else { true }
+        if ok { keep.push_linear(x) } else { let Client { link, .. } = move x; link.close() }
+    }
+    let old = std.mem.replace(mut c.all, keep)
+    old.drain_with { move x => let Client { link, .. } = move x; link.close() }
+}
+
+pub fn Clients.close(move c: Clients) needs { std.sys.Net } {
+    let Clients { listener, all, .. } = move c
+    all.drain_with { move x => let Client { link, .. } = move x; link.close() }
+    std.sys.Net.close_quiet(listener)
+}

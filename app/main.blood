@@ -1,0 +1,86 @@
+/// `Relay.exe`: the window. It starts the engine when it isn't running, and a second copy only
+/// brings the first one's window forward.
+namespace app
+
+pub const TITLE: str = "Relay"
+priv const WINDOW: ui.app.WindowSpec = ui.app.WindowSpec {
+    kind: .Standard { initial_size: ui.app.Size { w: 1120.0, h: 700.0 }, min: .Some(ui.app.Size { w: 720.0, h: 460.0 }) }
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { win.Api, win.Call, std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        // One window. The mutex lasts until the process ends.
+        let _ = win.Api.create_mutex(0, 1, win.wide("Local\\RelayWindow-${ipc.ipc_name()}").view_of())
+        if win.Api.last_error() == 183 {
+            bring_forward()
+            return 0
+        }
+        run()
+    } }
+}
+
+/// Shows the window that is already open: restored if it was minimized, and in front.
+priv fn bring_forward() needs { win.Os } {
+    // It may still be opening.
+    for _ in 0..40 {
+        let hwnd = win.window_titled("BloodUiWindowClass", TITLE)
+        if hwnd != 0 {
+            // SW_RESTORE when minimized, SW_SHOW otherwise.
+            let _ = win.Api.show_window(hwnd, if win.Api.is_iconic(hwnd) != 0 { 9 } else { 5 })
+            let _ = win.Api.set_foreground(hwnd)
+            return
+        }
+        win.Api.sleep(50)
+    }
+}
+
+/// `relay-engine.exe`, beside this program.
+pub fn engine_path() -> str needs { win.Os } {
+    let me = win.program_path()
+    let cut = me.len()
+    while cut > 0 && me.byte(cut - 1) != 92 && me.byte(cut - 1) != 47 { cut -= 1 }
+    "${me[0..cut]}relay-engine.exe"
+}
+
+priv fn run() -> u8 needs { win.Os, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Env, std.tasks.Tasks, ui.WindowHost } {
+    let p = Post { mail: std.sync.Mutex.new(Mail {}) }
+    let address = ipc.address_file()
+    let engine = engine_path()
+    let code: u8 = 0
+    scope(max_concurrency = 2) {
+        let carrier = fork { carry(p, address, engine) }
+        code = window(p)
+        p.mail.with { mut b => b.quit = true }
+        carrier.join_ok()
+    }
+    let Post { mail } = move p
+    let _ = mail.into_inner()
+    code
+}
+
+/// Shows the window until it is closed. Relay keeps running in the notification area.
+priv fn window(p: Post) -> u8 needs { win.Os, std.Unsafe, ui.WindowHost } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let s = State {}
+    p.send(.Meters { on: true })
+    while !s.quitting {
+        // Often enough for the levels, which arrive about 30 times a second.
+        r.set_idle_wait_ms(16)
+        let on = r.next(mut s, { _, mut sh => sh.window_with(ui.app.MAIN, TITLE, WINDOW) }, { _, s, mut v => draw(s, mut v) }, { mut s, move msg, mut _cmds =>
+            s.messages.push(msg)
+        })
+        if !on { break }
+        if s.hwnd == 0 {
+            s.hwnd = win.window_titled("BloodUiWindowClass", TITLE)
+            if s.hwnd != 0 {
+                win.set_window_icon(s.hwnd)
+                let _ = win.Api.set_foreground(s.hwnd)
+            }
+        }
+        for m in std.mem.take(mut s.messages) { s.on(p, m); s.dirty = true }
+        if s.take_mail(p) { s.dirty = true }
+        if s.dirty { r.invalidate(ui.app.MAIN); s.dirty = false }
+    }
+    0
+}

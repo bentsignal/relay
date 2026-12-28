@@ -1,0 +1,72 @@
+/// The window's side of the connection to the engine. One task owns it: it sends what the
+/// window queued, reads what the engine sent, and puts it where the window looks each turn.
+namespace app
+
+pub struct Mail {
+    /// What the engine sent, oldest first.
+    pub inbox: Vec<proto.ServerMsg> = []
+    /// What the window wants sent.
+    pub outbox: Vec<proto.ClientMsg> = []
+    pub connected: bool = false
+    /// The engine closed the connection, or none could be made.
+    pub lost: bool = false
+    pub quit: bool = false
+}
+
+pub struct Post { pub mail: std.sync.Mutex<Mail> }
+
+pub fn Post.send(p: Post, move m: proto.ClientMsg) { p.mail.with { mut b => b.outbox.push(m.clone()) } }
+
+/// Takes what has arrived.
+pub fn Post.take(p: Post) -> Vec<proto.ServerMsg> { p.mail.with { mut b => std.mem.take(mut b.inbox) } }
+
+/// Runs until the window closes: connects, and when the engine goes away, starts it again and
+/// reconnects.
+pub fn carry(p: Post, address: str, engine: str) needs { win.Os, std.sys.Net, std.sys.Fs } {
+    let tries: u64 = 0
+    while !p.mail.with({ mut b => b.quit }) {
+        let dialed: Option<ipc.Link> = try { .Some(ipc.Link.dial_file(address, "relay-app")?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(link) = move dialed else {
+            // The first miss starts the engine; it is listening within a second or two.
+            if tries % 20 == 0 { win.open_path(engine, "--background") }
+            tries += 1
+            p.mail.with { mut b => b.lost = true }
+            win.Api.sleep(250)
+            continue
+        }
+        tries = 0
+        p.mail.with { mut b => b.connected = true; b.lost = false }
+        let heard = win.now()
+        let pinged = heard
+        loop {
+            if p.mail.with({ mut b => b.quit }) { break }
+            let now = win.now()
+            if now - pinged >= 10_000_000 { pinged = now; p.send(.Ping) }
+            let out = p.mail.with { mut b => std.mem.take(mut b.outbox) }
+            let sent = true
+            for m in out {
+                if !try { link.send(proto.encode_client(m))?; true } catch { std.sys.IoError { .. } => false } { sent = false; break }
+            }
+            if !sent { break }
+            let closed = false
+            let got: Vec<proto.ServerMsg> = []
+            loop {
+                match link.poll() {
+                    .Nothing => break
+                    .Closed => { closed = true; break }
+                    .Message { text } => {
+                        heard = now
+                        let m: Option<proto.ServerMsg> = try { .Some(std.json.decode<proto.ServerMsg>(text)?) } catch { std.json.Bad { .. } => .None }
+                        if move m is .Some(m) { got.push(m) }
+                    }
+                }
+            }
+            if !got.is_empty() { p.mail.with { mut b => for m in got { b.inbox.push(m.clone()) } } }
+            // The engine pings every second; five quiet seconds mean it is gone.
+            if closed || now - heard > 5 * 10_000_000 { break }
+            win.Api.sleep(5)
+        }
+        link.close()
+        p.mail.with { mut b => b.connected = false; b.lost = true }
+    }
+}

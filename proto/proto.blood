@@ -376,6 +376,8 @@ pub enum ClientMsg {
     Command { command: Command }
     /// Asks for levels about 30 times a second, while the window shows them.
     Meters { on: bool }
+    /// Sent every second, so the engine can tell a closed window from a quiet one.
+    Ping
 }
 
 /// What the engine sends.
@@ -388,4 +390,6 @@ pub enum ServerMsg {
     Notice { text: str, error: bool }
     /// Another copy of the window was started: come to the front.
     Show
+    /// Sent every second, so the window can tell a stopped engine from a quiet one.
+    Ping
 }

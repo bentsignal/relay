@@ -1,0 +1,101 @@
+/// `ipc`: the loopback connection between the engine and the window. The engine listens on 127.0.0.1 and
+/// writes where, with a secret, to a file only this user can read; a window proves it read that
+/// file with its first message.
+namespace ipc
+
+@derive(Eq, std.Json)
+pub struct Address {
+    pub port: u16
+    pub token: str
+    /// The engine's process, so a window can tell a stale file from a running engine.
+    pub pid: u32 = 0
+    pub version: str = ""
+}
+
+/// Where Relay keeps its settings and identity: `RELAY_DATA_DIR`, or `%APPDATA%\Relay`
+/// (`~/Library/Application Support/Relay` on a Mac).
+pub fn data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("RELAY_DATA_DIR") is .Some(d) { return d }
+    if std.sys.Env.var_non_empty("APPDATA") is .Some(d) { return std.path.join(d, "Relay") }
+    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+    std.path.join(home, "Library/Application Support/Relay")
+}
+
+/// Lets two engines run side by side for tests: `RELAY_IPC_NAME` names each one.
+pub fn ipc_name() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("RELAY_IPC_NAME") ?? "engine" }
+
+pub fn address_file() -> str needs { std.sys.Env } { std.path.join(data_dir(), "${ipc_name()}.json") }
+
+/// A fresh secret for the address file.
+pub fn new_token() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let out = std.bytes.Bytes.new()
+    for b in std.sys.Random.bytes(16)? { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.into_str_lossy()
+}
+
+/// Writes the address to `file`, all at once so a window never reads half of it.
+pub fn write_address(file: str, a: Address) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = try { std.path.parent(file)? } catch { NotFound { .. } => "." }
+    std.sys.Fs.make_dir_all(dir)?
+    let tmp = "${file}.tmp"
+    std.sys.write_text(tmp, std.json.encode(a))?
+    std.sys.Fs.rename(tmp, file)?
+}
+
+pub fn read_address(file: str) -> Option<Address> needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text(file)?
+        .Some(std.json.decode<Address>(text)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// One end of the connection, with what has arrived and not been read yet. Reading never waits,
+/// so one task can look after several of these and still send.
+pub linear struct Link { fd: std.os.Fd, inbox: std.bytes.Bytes }
+
+/// What `Link.poll` found.
+pub enum Got { Message { text: str }, Nothing, Closed }
+
+pub fn Link.from_fd(move fd: std.os.Fd) -> Link { Link { fd, inbox: std.bytes.Bytes.new() } }
+
+priv fn gone(what: str) -> std.sys.IoError { std.sys.IoError { kind: .NotFound, path: what.clone() } }
+
+/// Connects to the engine whose address is in `file` and says hello. Fails when no engine is
+/// listening there.
+pub fn Link.dial_file(file: str, client: str) -> Link needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    let .Some(a) = read_address(file) else { fail gone(file) }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(a.port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    let l = Link.from_fd(fd)
+    let hello = proto.encode_client(.Hello { ipc_version: proto.IPC_VERSION, client: client.clone(), token: a.token.clone() })
+    let sent = try { l.send(hello)?; true } catch { std.sys.IoError { .. } => false }
+    if !sent { l.close(); fail gone(file) }
+    l
+}
+
+/// Sends one framed message, waiting until it is all out.
+pub fn Link.send(l: Link, bytes: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(l.fd, bytes.view_of())?
+}
+
+/// The next whole message if one has arrived, without waiting. Reads only what the system says
+/// has arrived: on Windows a read can wait even on a socket that was asked not to. A peer that
+/// closed may look like one that is quiet, so both ends send `Ping`s and give up on silence.
+pub fn Link.poll(mut l: Link) -> Got needs { std.sys.Net } {
+    loop {
+        let framed = try { proto.take_frame(mut l.inbox)? } catch { std.Malformed { .. } => return .Closed }
+        if framed is .Some(text) { return .Message { text } }
+        let ready = try { std.sys.Net.readable(l.fd)? } catch { std.sys.IoError { .. } => return .Closed }
+        if ready == 0 { return .Nothing }
+        let got = try { std.sys.Net.recv_upto(l.fd, mut l.inbox, std.num.min(ready, 1 << 20))? } catch { std.sys.IoError { .. } => 0 }
+        if got == 0 { return .Closed }
+    }
+}
+
+pub fn Link.close(move l: Link) needs { std.sys.Net } {
+    let Link { fd, .. } = move l
+    std.sys.Net.close_quiet(fd)
+}

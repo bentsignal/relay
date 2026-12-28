@@ -19,3 +19,28 @@ test "commands keep their payloads" {
         assert std.json.decode<ClientMsg>(std.json.encode(m))? == m
     }
 }
+
+test "frames come apart where they were joined, even when split" {
+    let a = encode_client(.Meters { on: true })
+    let b = encode_client(.Hello { ipc_version: IPC_VERSION, client: "test", token: "t" })
+    let all = std.bytes.Bytes.new()
+    all.push_bytes(a.view_of())
+    all.push_bytes(b.view_of())
+    // Only part of the second one has arrived.
+    let part = std.bytes.Bytes.new()
+    part.push_bytes(all.view_range(0, a.len() + 3))
+    let first = take_frame(mut part)?
+    assert first is .Some(_)
+    assert take_frame(mut part)? is .None
+    part.push_bytes(all.view_range(a.len() + 3, all.len()))
+    let .Some(second) = take_frame(mut part)? else { assert false; return }
+    assert std.json.decode<ClientMsg>(second)? == ClientMsg.Hello { ipc_version: IPC_VERSION, client: "test", token: "t" }
+    assert part.is_empty()
+}
+
+test "a length that can't be ours is refused" {
+    let junk = std.bytes.Bytes.new()
+    junk.push_str("GET / HTTP/1.1")
+    let refused = try { let _ = take_frame(mut junk)?; false } catch { std.Malformed { .. } => true }
+    assert refused
+}

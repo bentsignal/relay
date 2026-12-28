@@ -1,0 +1,63 @@
+/// What the window knows and what the user can do in it.
+namespace app
+
+@derive(Copy, Eq) pub enum Msg { QuitRelay }
+
+pub struct State {
+    pub engine: proto.EngineState = proto.EngineState {}
+    pub meters: proto.Meters = proto.Meters {}
+    pub connected: bool = false
+    /// The engine isn't answering; the window is starting it again.
+    pub lost: bool = false
+    pub notice: str = ""
+    pub notice_error: bool = false
+    pub quitting: bool = false
+    pub messages: Vec<Msg> = []
+    pub hwnd: u64 = 0
+    pub dirty: bool = false
+}
+
+pub fn State.on(mut s: State, p: Post, m: Msg) {
+    match m {
+        .QuitRelay => {
+            p.send(.Command { command: .Quit })
+            s.quitting = true
+        }
+    }
+}
+
+/// Takes what the engine sent. True when something changed.
+pub fn State.take_mail(mut s: State, p: Post) -> bool needs { win.Os } {
+    let (connected, lost) = p.mail.with { mut b => (b.connected, b.lost) }
+    let changed = connected != s.connected || lost != s.lost
+    if connected && !s.connected { p.send(.Meters { on: true }) }
+    s.connected = connected
+    s.lost = lost
+    for m in p.take() {
+        if m is .Ping { continue }
+        changed = true
+        match m {
+            .Hello { .. } | .Ping => {}
+            .State { state } => s.engine = state.clone()
+            .Meters { meters } => s.meters = meters.clone()
+            .Notice { text, error } => { s.notice = text.clone(); s.notice_error = error }
+            .Show => if s.hwnd != 0 {
+                let _ = win.Api.show_window(s.hwnd, if win.Api.is_iconic(s.hwnd) != 0 { 9 } else { 5 })
+                let _ = win.Api.set_foreground(s.hwnd)
+            }
+        }
+    }
+    changed
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }) { mut v =>
+        v.text("title", "Relay", ui.StyleId.none())
+        let status = if s.connected { "Engine ${s.engine.version} is running." } else if s.lost { "Starting the engine…" } else { "Connecting…" }
+        v.text("status", status, ui.StyleId.none())
+        if !s.notice.is_empty() { v.text("notice", s.notice, ui.StyleId.none()) }
+        v.button("quit", "Quit Relay", .QuitRelay)
+    }
+}

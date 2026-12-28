@@ -1,0 +1,162 @@
+/// `relay-engine.exe`: Relay's engine, and a command line for it.
+///
+///     relay-engine.exe                 start, and open the window
+///     relay-engine.exe --background    start without opening anything (at sign-in)
+///     relay-engine.exe quit            stop the running engine
+///     relay-engine.exe --version
+namespace engine
+
+pub const VERSION: str = "0.2.0"
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { win.Api, win.Call, Proc, std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let first = if args.len() > 0 { args[0].clone() } else { "" }
+        // The installer runs the program around installs and expects it to finish at once.
+        if first.starts_with("--veloapp-") {
+            if first == "--veloapp-uninstall" || first == "--veloapp-obsolete" { let _ = ask(ASK_QUIT) }
+            return 0
+        }
+        if first == "--version" {
+            let _ = try { std.sys.Stdio.write_out("${VERSION}\n")?; true } catch { std.sys.IoError { .. } => false }
+            return 0
+        }
+        if first == "quit" { return if ask(ASK_QUIT) { 0 } else { 1 } }
+        // One engine per user. The handle stays open until the process ends.
+        let _ = win.Api.create_mutex(0, 1, win.wide("Local\\${class_name()}").view_of())
+        if win.Api.last_error() == 183 {
+            if first != "--background" { let _ = ask(ASK_OPEN) }
+            return 0
+        }
+        run(first != "--background")
+    } }
+}
+
+/// Posts a request to the running engine. False when none runs.
+priv fn ask(message: u32) -> bool needs { win.Os, std.sys.Env } {
+    let hwnd = engine_window()
+    hwnd != 0 && win.Api.post_message(hwnd, message, 0, 0) != 0
+}
+
+/// What the message loop and the engine's tasks share.
+pub struct Control {
+    pub quit: bool = false
+    /// The engine's own work asked for Relay to stop.
+    pub stop: bool = false
+}
+
+pub struct Shared { pub control: std.sync.Mutex<Control>, pub hwnd: u64 }
+
+priv fn run(open_window: bool) -> u8 needs { win.Os, Proc, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
+    let _ = win.Api.co_initialize(0, 2)
+    let hwnd = create_window()
+    let token = try { ipc.new_token()? } catch { std.os.Errno { .. } => return 1 }
+    let s = Shared { control: std.sync.Mutex.new(Control {}), hwnd }
+    scope(max_concurrency = 4) {
+        let file = ipc.address_file()
+        let work = fork { serve(s, token, file) }
+        if open_window { open_app() }
+        messages(s, hwnd)
+        s.control.with { mut c => c.quit = true }
+        work.join_ok()
+    }
+    let Shared { control, .. } = move s
+    let _ = control.into_inner()
+    0
+}
+
+/// `Relay.exe`, the window, which sits beside the engine.
+pub fn app_path() -> str needs { win.Os } {
+    let me = win.program_path()
+    let cut = me.len()
+    while cut > 0 && me.byte(cut - 1) != 92 && me.byte(cut - 1) != 47 { cut -= 1 }
+    "${me[0..cut]}Relay.exe"
+}
+
+/// Opens the window, or brings it forward when it is open already (the window sees to that).
+pub fn open_app() needs { win.Os } {
+    // The user is at this program; let the window it opens come to the front.
+    let _ = win.Api.allow_foreground(0xffff_ffff)
+    win.open_path(app_path(), "")
+}
+
+/// The hidden window's message loop: the tray icon and requests from other programs.
+priv fn messages(s: Shared, hwnd: u64) needs { win.Os, std.Unsafe } {
+    let tray = Tray.new(hwnd)
+    tray.show("Relay", true)
+    let taskbar = win.Api.register_message(win.wide("TaskbarCreated").view_of()).to_u64()
+    let msg = win.zalloc(win.SIZEOF_MSG)
+    // Checks for a stop asked for by the engine's own work.
+    let _ = win.Api.set_window_timer(hwnd, 1, 250, 0)
+    while win.Api.get_message(msg, 0, 0, 0) > 0 {
+        let kind = win.rd32(msg, 8)
+        let w = win.rd64(msg, 16)
+        let l = win.rd64(msg, 24)
+        match kind {
+            ASK_QUIT => break
+            ASK_OPEN => open_app()
+            FROM_SHELL => if w == taskbar { tray.show("Relay", true) }
+            FROM_TRAY => {
+                let what = l & 0xffff
+                if what == CLICK || what == DOUBLE_CLICK { open_app() }
+                if what == RIGHT_CLICK {
+                    match tray.menu() {
+                        .Open => open_app()
+                        .Quit => break
+                        .Nothing => {}
+                    }
+                }
+            }
+            // WM_TIMER
+            0x113 => if s.control.with({ mut c => c.stop }) { break }
+            _ => {
+                let _ = win.Api.translate_message(msg)
+                let _ = win.Api.dispatch_message(msg)
+            }
+        }
+    }
+    tray.remove()
+    // Quitting means all of Relay, so its window goes too (WM_CLOSE).
+    let window = win.window_titled("BloodUiWindowClass", "Relay")
+    if window != 0 { let _ = win.Api.post_message(window, 0x10, 0, 0) }
+}
+
+/// The engine's work: the connected windows, and in time the audio, network and video.
+priv fn serve(s: Shared, token: str, file: str) needs { win.Os, std.Unsafe, std.sys.Net, std.sys.Fs } {
+    let opened: Option<Clients> = try { .Some(Clients.open(VERSION, token, file)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(clients) = move opened else {
+        s.control.with { mut c => c.stop = true }
+        return
+    }
+    let state = proto.EngineState { version: VERSION }
+    let last_meters = win.now()
+    let last_ping = last_meters
+    let asked: Vec<Asked> = []
+    let hello: Vec<u64> = []
+    while !s.control.with({ mut c => c.quit }) {
+        let now = win.now()
+        clients.poll(now, mut asked, mut hello)
+        for id in hello {
+            clients.send(id, proto.encode_server(.Hello { ipc_version: proto.IPC_VERSION, engine_version: VERSION }), false)
+            clients.send(id, proto.encode_server(.State { state: state.clone() }), false)
+        }
+        hello.clear()
+        for a in asked {
+            if a.msg is .Command { command } {
+                if command is .Quit { s.control.with { mut c => c.stop = true } }
+            }
+        }
+        asked.clear()
+        if now - last_ping >= 10_000_000 {
+            last_ping = now
+            clients.send(0, proto.encode_server(.Ping), false)
+        }
+        // About 30 times a second, while a window shows levels.
+        if now - last_meters >= 33 * 10000 && clients.any_metering() {
+            last_meters = now
+            clients.send(0, proto.encode_server(.Meters { meters: proto.Meters {} }), true)
+        }
+        win.Api.sleep(5)
+    }
+    clients.close()
+}

@@ -1,0 +1,15 @@
+/// `app`: `Relay.exe`, the window. A remote control for the engine; closing it leaves Relay
+/// running in the notification area.
+Package {
+    name: "app"
+    entry: "app.main"
+    deps: [
+        Dep { name: "proto" }
+        Dep { name: "dsp" }
+        Dep { name: "ipc", caps: [.Net, .Fs, .Env, .Random] }
+        Dep { name: "win", allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["*", "@indirect"] }
+}

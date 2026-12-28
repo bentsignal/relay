@@ -1,0 +1,6 @@
+/// `ipc`: the loopback connection between the engine and the window, and where Relay keeps its files.
+Package {
+    name: "ipc"
+    caps: [.Net, .Fs, .Env, .Random]
+    deps: [Dep { name: "proto" }]
+}

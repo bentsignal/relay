@@ -1,0 +1,115 @@
+/// The notification-area icon and the hidden window that the shell's clicks and other programs'
+/// requests arrive at.
+namespace engine
+
+/// The class of the engine's hidden window; others find the engine by it.
+pub const CLASS: str = "RelayEngine"
+
+/// Requests, posted to the hidden window.
+pub const ASK_QUIT: u32 = 0x8001
+pub const ASK_OPEN: u32 = 0x8002
+/// The icon's own messages, passed on by the window procedure.
+pub const FROM_TRAY: u32 = 0x8010
+/// A registered message, such as the taskbar announcing that it restarted.
+pub const FROM_SHELL: u32 = 0x8011
+
+pub const CLICK: u64 = 0x202
+pub const DOUBLE_CLICK: u64 = 0x203
+pub const RIGHT_CLICK: u64 = 0x205
+
+/// The hidden window's procedure. It keeps no state: what arrives is posted to the message loop.
+@c_fn("relay_engine_proc")
+pub fn window_proc(hwnd: u64, msg: u32, w: u64, l: u64) -> u64 needs { win.Api } {
+    if msg >= 0xc000 { let _ = win.Api.post_message(hwnd, FROM_SHELL, msg.to_u64(), 0) }
+    // Windows is shutting down or the user is signing out.
+    if msg == 0x16 && w != 0 { let _ = win.Api.post_message(hwnd, ASK_QUIT, 0, 0) }
+    // The shell sends the icon's clicks here, past the message loop, and so do requests while the
+    // menu is up with a loop of its own. Both close the menu and go in line.
+    let what = l & 0xffff
+    let click = msg == FROM_TRAY && (what == CLICK || what == DOUBLE_CLICK || what == RIGHT_CLICK)
+    if click || msg == ASK_QUIT || msg == ASK_OPEN {
+        let _ = win.Api.end_menu()
+        let _ = win.Api.post_message(hwnd, msg, w, l)
+        return 0
+    }
+    win.Api.def_window_proc(hwnd, msg, w, l)
+}
+
+pub shareable extern service Proc {
+    @c_symbol("relay_engine_proc")
+    fn address() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>;
+}
+
+/// The engine's hidden window, or 0 when no engine runs.
+pub fn engine_window() -> u64 needs { win.Os, std.sys.Env } { win.Api.find_window(0, 0, win.wide(class_name()).view_of(), 0) }
+
+/// Two engines can run side by side for tests (`RELAY_IPC_NAME`); each has its own class.
+pub fn class_name() -> str needs { std.sys.Env } {
+    let name = ipc.ipc_name()
+    if name == "engine" { CLASS } else { "${CLASS}-${name}" }
+}
+
+pub fn create_window() -> u64 needs { win.Os, std.Unsafe, std.sys.Env, Proc } {
+    let class = win.wide(class_name())
+    // The class name must outlive the class.
+    let name = win.zalloc(256)
+    win.put_wide(name, class_name(), 120)
+    let instance = win.Api.module_handle(0)
+    let c = win.zalloc(win.SIZEOF_WNDCLASSEXW)
+    win.wr32(c, 0, win.SIZEOF_WNDCLASSEXW.to_u32())
+    win.wr64(c, win.WNDCLASSEXW_lpfnWndProc, Proc.address().raw())
+    win.wr64(c, win.WNDCLASSEXW_hInstance, instance)
+    win.wr64(c, win.WNDCLASSEXW_lpszClassName, name)
+    let _ = win.Api.register_class(c)
+    // An ordinary window that is never shown, because message-only windows can't be found by
+    // class. WS_EX_TOOLWINDOW keeps it out of Alt+Tab.
+    win.Api.create_window(0x80, class.view_of(), win.wide("Relay").view_of(), 0, 0, 0, 0, 0, 0, 0, instance, 0)
+}
+
+@derive(Copy) pub struct Tray { hwnd: u64, data: u64, icon: u64 }
+
+pub fn Tray.new(hwnd: u64) -> Tray needs { win.Os, std.Unsafe } {
+    let data = win.zalloc(win.SIZEOF_NOTIFYICONDATAW)
+    win.wr32(data, 0, win.SIZEOF_NOTIFYICONDATAW.to_u32())
+    win.wr64(data, 8, hwnd)
+    win.wr32(data, win.NOTIFYICONDATAW_uID, 1)
+    win.wr32(data, win.NOTIFYICONDATAW_uCallbackMessage, FROM_TRAY)
+    // The program's own icon (resource 1), or Windows' plain one in a build without it.
+    let icon = win.Api.load_icon(win.Api.module_handle(0), 1)
+    if icon == 0 { icon = win.Api.load_icon(0, 32512) }
+    Tray { hwnd, data, icon }
+}
+
+/// Shows the icon with `tip`; `again` when the taskbar has restarted and forgotten it.
+pub fn Tray.show(t: Tray, tip: str, again: bool) needs { win.Os, std.Unsafe } {
+    // NIF_MESSAGE | NIF_ICON | NIF_TIP
+    win.wr32(t.data, win.NOTIFYICONDATAW_uFlags, 7)
+    win.wr64(t.data, win.NOTIFYICONDATAW_hIcon, t.icon)
+    win.put_wide(t.data + win.NOTIFYICONDATAW_szTip, tip, 127)
+    // NIM_ADD the first time, NIM_MODIFY after; NIM_ADD again when the taskbar came back.
+    let _ = win.Api.notify_icon(if again { 0 } else { 1 }, t.data)
+}
+
+pub fn Tray.remove(t: Tray) needs { win.Os } { let _ = win.Api.notify_icon(2, t.data) }
+
+@derive(Copy, Eq) pub enum Choice { Nothing, Open, Quit }
+
+/// Shows the menu at the pointer and waits for a choice.
+pub fn Tray.menu(t: Tray) -> Choice needs { win.Os } {
+    let menu = win.Api.create_menu()
+    let _ = win.Api.append_menu(menu, 0, 1, win.wide("Open Relay").view_of())
+    let _ = win.Api.append_menu(menu, 0x800, 0, [0u16])
+    let _ = win.Api.append_menu(menu, 0, 2, win.wide("Quit Relay").view_of())
+    // What a click on the icon does, in bold.
+    let _ = win.Api.menu_default(menu, 1, 0)
+    let at: [i32; 2] = [0, 0]
+    let _ = win.Api.cursor_pos(mut at)
+    // Without this the menu stays up when the user clicks elsewhere.
+    let _ = win.Api.set_foreground(t.hwnd)
+    // TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON
+    let picked = win.Api.track_menu(menu, 0x182, at[0], at[1], 0, t.hwnd, 0)
+    let _ = win.Api.destroy_menu(menu)
+    // Windows' advice: lets the next click open the menu again at once.
+    let _ = win.Api.post_message(t.hwnd, 0, 0, 0)
+    match picked { 1 => .Open, 2 => .Quit, _ => .Nothing }
+}

@@ -1,0 +1,12 @@
+/// `engine`: `relay-engine.exe`. Starts with Windows and owns all audio, network and video work,
+/// so closing the window never cuts the sound. It sits in the notification area.
+Package {
+    name: "engine"
+    entry: "engine.main"
+    deps: [
+        Dep { name: "proto" }
+        Dep { name: "ipc", caps: [.Net, .Fs, .Env, .Random] }
+        Dep { name: "win", allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["*", "@indirect"] }
+}

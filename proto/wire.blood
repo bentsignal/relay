@@ -1,0 +1,36 @@
+/// How the engine and the window frame their messages on the loopback connection: a 4-byte
+/// little-endian length, then that many bytes of JSON.
+namespace proto
+
+/// No message is near this; a bigger length means the stream is not ours.
+pub const MOST_BYTES: u64 = 16 * 1024 * 1024
+
+/// Appends one framed message.
+pub fn put_frame(mut out: std.bytes.Bytes, json: str) {
+    out.push_u32_le(json.len().to_u32())
+    out.push_str(json)
+}
+
+/// The message waiting at the front of `buf`, taken off it, or `.None` until all of it is there.
+/// Fails when the length can't be one of ours.
+pub fn take_frame(mut buf: std.bytes.Bytes) -> Option<str> fails { std.Malformed } {
+    if buf.len() < 4 { return .None }
+    let n = buf.byte(0).to_u64() | buf.byte(1).to_u64() << 8 | buf.byte(2).to_u64() << 16 | buf.byte(3).to_u64() << 24
+    if n > MOST_BYTES { fail std.Malformed { at: 0 } }
+    if buf.len() < 4 + n { return .None }
+    let text = buf.to_str_range(4, 4 + n)?
+    buf.consume(4 + n)
+    .Some(text)
+}
+
+pub fn encode_client(m: ClientMsg) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_frame(mut out, std.json.encode(m))
+    out
+}
+
+pub fn encode_server(m: ServerMsg) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_frame(mut out, std.json.encode(m))
+    out
+}
