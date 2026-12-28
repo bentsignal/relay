@@ -1,1 +1,171 @@
+/// Relay's virtual audio devices on Windows.
+///
+/// Each device is a user-mode USB Audio 2.0 device served over USB/IP on loopback and attached
+/// through the Microsoft-signed usbip-win2 virtual host controller. Windows' own USB audio driver
+/// then exposes a "Relay" speaker and a "Line (Relay)" input. No custom kernel driver is
+/// involved.
+///
+/// The engine runs it like this (`serve.blood` is a complete example):
+///
+///     let va = usbip.VirtualAudio.start(usbip.DEFAULT_PORT, [usbip.Identity { .. }])
+///     let listener = usbip.listen(va.port)?
+///     defer std.sys.Net.close_quiet(move listener)
+///     scope {
+///         let server = fork { va.serve(listener) }
+///         let plugged = try { va.attach_all()?; true } catch { usbip.AttachError { why } => false }
+///         // Mixer threads read va.connect_playback(i) and write va.connect_capture(i).
+///         va.detach_all()
+///         va.stop()
+///         server.join_ok()
+///     }
+///
+/// Nothing detaches or stops by itself when `va` goes away: call `detach_all` and `stop`.
+///
+/// Audio crosses through two `Ring`s per device: `playback` holds what apps play to the device
+/// (the device writes, the engine reads) and `capture` what the line input records (the engine
+/// writes, the device reads). Both are 48 kHz stereo `f32`, half a second long. `stats` and
+/// `VirtualAudio.stats` say whether Windows has the device and is streaming.
 namespace usbip
+
+/// TCP port our USB/IP server listens on (loopback only).
+pub const DEFAULT_PORT: u16 = 3250
+
+pub struct VirtualAudio {
+    pub port: u16
+    pub devices: Vec<Device>
+    /// The usbip-win2 client (`usbip.exe`), if one was found.
+    pub client: Option<str>
+    priv stopping: Atomic<bool>
+    /// Hub ports we plugged in (bit n = port n).
+    priv attached: Atomic<u64>
+}
+
+/// The devices, numbered from bus 1-1, without looking for the client. Call `serve` to answer
+/// USB/IP, then `attach_all` to plug them in.
+pub fn VirtualAudio.new(port: u16, identities: Vec<Identity>, move client: Option<str>) -> VirtualAudio {
+    let devices: Vec<Device> = []
+    for i in 0..identities.len() { devices.push(Device.new(i, identities[i])) }
+    VirtualAudio { port, devices, client, stopping: Atomic.new(false), attached: Atomic.new(0u64) }
+}
+
+/// The devices, with the client found the usual way (`find_client`).
+pub fn VirtualAudio.start(port: u16, identities: Vec<Identity>) -> VirtualAudio needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    VirtualAudio.new(port, identities, find_client())
+}
+
+pub fn VirtualAudio.client_found(va: VirtualAudio) -> bool { va.client is .Some }
+
+/// Device `index`'s counters.
+pub fn VirtualAudio.stats(va: VirtualAudio, index: u64) -> Stats { va.devices[index].stats.read() }
+
+/// Device `index`: its rings and stats.
+pub fn VirtualAudio.device(va: VirtualAudio, index: u64) -> view Device from { va } { va.devices[index] }
+
+/// What apps play to device `index`, for a new reader: drops what the last reader left.
+/// Call it from the thread that will read.
+pub fn VirtualAudio.connect_playback(va: VirtualAudio, index: u64) -> view Ring from { va } {
+    let _ = va.devices[index].playback.skip(va.devices[index].playback.fill_frames())
+    va.devices[index].playback
+}
+
+/// Feeds device `index`'s line input, for a new writer: the device drops what queued up before.
+pub fn VirtualAudio.connect_capture(va: VirtualAudio, index: u64) -> view Ring from { va } {
+    va.devices[index].flush_capture()
+    va.devices[index].capture
+}
+
+/// Answers USB/IP on `listener` (from `listen`) until `stop`. Run it in a task of its own;
+/// stopping ends every connection, attached or not.
+pub fn VirtualAudio.serve(va: VirtualAudio, listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.Log, std.tasks.Tasks } {
+    let conns: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(16)
+    race { va.wait_stop(), va.accept_all(listener, conns) }
+    std.sync.Channel.close_drain(move conns) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+/// Ends `serve`.
+pub fn VirtualAudio.stop(va: VirtualAudio) { va.stopping.store(true, .Relaxed) }
+
+priv fn VirtualAudio.wait_stop(va: VirtualAudio) needs { std.sys.Clock } {
+    while !va.stopping.load(.Relaxed) { std.sys.Clock.sleep(std.time.millis(20)) }
+}
+
+priv fn VirtualAudio.accept_all(va: VirtualAudio, listener: std.os.Fd, conns: std.sync.Channel<std.os.Fd>) needs { std.sys.Net, std.sys.Clock, std.Log, std.tasks.Tasks } {
+    // One worker per device for its session, and two for listings and retries.
+    let n = va.devices.len() + 2
+    scope {
+        let workers = [fork { va.work(conns) } for _ in 0..n]
+        loop {
+            let fd = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => break }
+            // Loopback only, enforced by the bind address.
+            match conns.try_send(move fd) {
+                .Ok(()) => {}
+                .Err(e) => match move e {
+                    .Full { item } => std.sys.Net.close_quiet(move item)
+                    .Closed { item } => std.sys.Net.close_quiet(move item)
+                }
+            }
+            if va.stopping.load(.Relaxed) { break }
+        }
+        std.sync.Channel.close(conns)
+        for w in move workers { w.join_ok() }
+    }
+}
+
+priv fn VirtualAudio.work(va: VirtualAudio, conns: std.sync.Channel<std.os.Fd>) needs { std.sys.Net, std.sys.Clock, std.Log, std.tasks.Tasks } {
+    while (try conns.recv()).ok() is .Some(fd) {
+        handle_conn(va, fd)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn VirtualAudio.note_attached(va: VirtualAudio, port: u8) {
+    if port < 64 { let _ = va.attached.fetch_or(1u64 << port, .Relaxed) }
+}
+
+/// Plugs every device in. Detaches stale attachments of our server from a previous run first.
+pub fn VirtualAudio.attach_all(va: VirtualAudio) needs { std.sys.Process, std.sys.Clock, std.Log } fails { AttachError } {
+    let .Some(client) = va.client else { fail AttachError { why: "usbip client not found" } }
+    stop_reattach_attempts(client)
+    for stale in our_ports(client, va.port) { quiet_detach(client, stale) }
+    // A reconnect left over from a previous run may plug a device in by itself.
+    std.sys.Clock.sleep(std.time.millis(300))
+    for i in 0..va.devices.len() { va.attach_one(client, va.devices[i])? }
+    for p in our_ports(client, va.port) { va.note_attached(p) }
+}
+
+priv fn VirtualAudio.attach_one(va: VirtualAudio, client: str, d: Device) needs { std.sys.Process, std.sys.Clock, std.Log } fails { AttachError } {
+    if d.stats.connected.load(.Relaxed) {
+        std.Log.log(.Info, "usbip", "virtual device ${d.busid} already attached")
+        return
+    }
+    let r = try { Result<u8, str>.Ok(attach(client, va.port, d.busid)?) } catch { AttachError { why } => Result<u8, str>.Err(why) }
+    match r {
+        .Ok(port) => {
+            std.Log.log(.Info, "usbip", "virtual device ${d.busid} attached at port $port")
+            va.note_attached(port)
+        }
+        .Err(why) => {
+            // The import may have been taken by that leftover reconnect.
+            let t = std.sys.Clock.now()
+            while !d.stats.connected.load(.Relaxed) && std.sys.Clock.now() - t < 3_000_000_000 {
+                std.sys.Clock.sleep(std.time.millis(100))
+            }
+            if !d.stats.connected.load(.Relaxed) { fail AttachError { why } }
+            std.Log.log(.Info, "usbip", "virtual device ${d.busid} attached by an earlier request")
+        }
+    }
+}
+
+/// Unplugs every device `attach_all` plugged in.
+pub fn VirtualAudio.detach_all(va: VirtualAudio) needs { std.sys.Process, std.Log } {
+    let .Some(client) = va.client else { return }
+    let ports = va.attached.swap(0, .Relaxed)
+    for p in 0..64 {
+        if ports >> p & 1 == 1 { quiet_detach(client, p.to_u8()) }
+    }
+}
+
+/// Detaching only fails when the port is already gone.
+priv fn quiet_detach(client: str, port: u8) needs { std.sys.Process, std.Log } {
+    try { detach(client, port)? } catch { AttachError { why } => std.Log.log(.Debug, "usbip", why) }
+}

@@ -1,0 +1,139 @@
+/// Drives the signed usbip-win2 client to plug our loopback devices into the Windows USB/IP
+/// virtual host controller. Its commands run without a console window (output is captured).
+namespace usbip
+
+@derive(Eq, Show)
+pub struct AttachError {
+    pub why: str
+}
+
+priv fn is_sep(c: u8) -> bool { c == '/' || c == '\\' }
+
+/// `dir` and `name` joined with the separator `dir` already uses.
+pub fn join_path(dir: str, name: str) -> str {
+    if dir.is_empty() { return name.clone() }
+    let sep = if dir.contains("\\") || std.os.target() is .Windows { "\\" } else { "/" }
+    if is_sep(dir.byte(dir.len() - 1)) { "$dir$name" } else { "$dir$sep$name" }
+}
+
+/// The folder holding `path`, if it has one.
+pub fn parent_dir(path: str) -> Option<str> {
+    let end = path.len()
+    // A trailing separator belongs to the folder itself.
+    while end > 1 && is_sep(path.byte(end - 1)) { end -= 1 }
+    let i = end
+    while i > 0 && !is_sep(path.byte(i - 1)) { i -= 1 }
+    if i == 0 { return .None }
+    let cut = if i > 1 && !(i == 3 && path.byte(1) == ':') { i - 1 } else { i }
+    .Some(path[0..cut].clone())
+}
+
+/// Where to look for the client (usbip.exe + libusbip.dll + resources.dll), in order.
+pub fn client_dirs(env_dir: Option<str>, exe: Option<str>) -> Vec<str> {
+    let dirs: Vec<str> = []
+    if env_dir is .Some(d) { dirs.push(d.clone()) }
+    if exe is .Some(e) && parent_dir(e) is .Some(dir) {
+        dirs.push(join_path(dir, "usbip"))
+        dirs.push(dir.clone())
+        // Development builds: target/<profile>/ -> repo/vendor/usbip
+        let up: Option<str> = .Some(dir.clone())
+        for _ in 0..4 {
+            let .Some(u) = up else { break }
+            dirs.push(join_path(join_path(u, "vendor"), "usbip"))
+            up = parent_dir(u)
+        }
+    }
+    dirs
+}
+
+/// Where the usbip-win2 client lives: `RELAY_USBIP_DIR`, next to this program, or a repository's
+/// `vendor/usbip` above it.
+pub fn find_client() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let exe: Option<str> = try { .Some(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => .None }
+    for d in client_dirs(std.sys.Env.var("RELAY_USBIP_DIR"), exe) {
+        let p = join_path(d, "usbip.exe")
+        if std.sys.Fs.exists(p) ?? false { return .Some(p) }
+    }
+    .None
+}
+
+priv fn run(program: str, args: [str]) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { cmd.args.push(a.clone()) }
+    try { .Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn succeeded(o: std.sys.Output) -> bool { o.status is .Code { code: 0 } }
+
+/// True if the usbip-win2 virtual host controller driver is installed and running.
+pub fn driver_running() -> bool needs { std.sys.Process } {
+    let .Some(o) = run("sc", ["query", "usbip2_ude"]) else { return false }
+    o.stdout.contains("RUNNING")
+}
+
+/// True if the driver service exists (possibly stopped).
+pub fn driver_installed() -> bool needs { std.sys.Process } {
+    let .Some(o) = run("sc", ["query", "usbip2_ude"]) else { return false }
+    succeeded(o)
+}
+
+/// The first word of `usbip attach --terse` output that is a port number.
+pub fn parse_attach_port(stdout: str) -> Option<u8> {
+    for w in stdout.split_whitespace() {
+        let n = std.num.parse_u64(w) ?? 256
+        if n <= 255 { return .Some(n.to_u8()) }
+    }
+    .None
+}
+
+/// Attaches one device; returns the hub port it was plugged into.
+pub fn attach(client: str, tcp_port: u16, busid: str) -> u8 needs { std.sys.Process } fails { AttachError } {
+    let .Some(out) = run(client, ["--tcp-port", "$tcp_port", "attach", "--remote", "127.0.0.1", "--bus-id", busid.clone(), "--once", "--terse"]) else {
+        fail AttachError { why: "couldn't run usbip attach" }
+    }
+    if !succeeded(out) { fail AttachError { why: "usbip attach failed: ${out.stdout.trim()} ${out.stderr.trim()}" } }
+    let .Some(port) = parse_attach_port(out.stdout) else { fail AttachError { why: "usbip attach printed no port: ${out.stdout}" } }
+    port
+}
+
+pub fn detach(client: str, port: u8) needs { std.sys.Process } fails { AttachError } {
+    let .Some(out) = run(client, ["detach", "--port", "$port"]) else { fail AttachError { why: "couldn't run usbip detach" } }
+    if !succeeded(out) { fail AttachError { why: "usbip detach failed: ${out.stderr.trim()}" } }
+}
+
+/// Ports imported from our server, from `usbip port` output.
+pub fn parse_ports(text: str, tcp_port: u16) -> Vec<u8> {
+    let needle = "127.0.0.1:$tcp_port"
+    let ports: Vec<u8> = []
+    let current: Option<u8> = .None
+    for line in text.lines() {
+        let l = line.trim()
+        if l.starts_with("Port ") {
+            let n: u64 = 0
+            let digits: u64 = 0
+            for i in 5..l.len() {
+                let c = l.byte(i)
+                if c < '0' || c > '9' { break }
+                n = n * 10 + (c - '0').to_u64()
+                digits += 1
+            }
+            current = if digits > 0 && n <= 255 { .Some(n.to_u8()) } else { .None }
+        }
+        if l.contains(needle) && current is .Some(p) { ports.push(p) }
+    }
+    ports
+}
+
+/// Ports currently imported from our server, from `usbip port`.
+pub fn our_ports(client: str, tcp_port: u16) -> Vec<u8> needs { std.sys.Process } {
+    let .Some(out) = run(client, ["port"]) else { return [] }
+    parse_ports(out.stdout, tcp_port)
+}
+
+/// Cancels pending automatic re-attach attempts. usbip-win2 starts one when an attached
+/// device's server goes away (e.g. the engine crashed); left running, they keep re-importing and
+/// reset the device Windows is using. Attached devices are unaffected. (The per-device `--stop`
+/// form isn't accepted.)
+pub fn stop_reattach_attempts(client: str) needs { std.sys.Process } {
+    let _ = run(client, ["attach", "--stop-all"])
+}

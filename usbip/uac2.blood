@@ -1,0 +1,282 @@
+/// A full-speed USB Audio Class 2.0 device with one stereo playback path (host -> device, what
+/// apps send to "Relay") and one stereo capture path (device -> host, "Line (Relay)"). Windows
+/// binds its in-box usbaudio2.sys class driver to it.
+namespace usbip
+
+pub const RATE: u32 = 48_000
+pub const CHANNELS: u64 = 2
+/// Bytes per sample (PCM16).
+pub const SUBSLOT: u64 = 2
+pub const FRAME_BYTES: u64 = 4
+/// Nominal frames per 1 ms full-speed frame.
+pub const FRAMES_PER_MS: u64 = 48
+/// Playback packets are exactly 48 frames (adaptive endpoint).
+pub const OUT_MAX_PACKET: u16 = 192
+/// Capture packets may carry one extra frame (asynchronous endpoint).
+pub const IN_MAX_PACKET: u16 = 196
+
+pub const EP_OUT: u32 = 1
+pub const EP_IN: u32 = 2
+
+pub const IF_CONTROL: u8 = 0
+pub const IF_PLAYBACK: u8 = 1
+pub const IF_CAPTURE: u8 = 2
+
+pub const CLOCK_ID: u8 = 10
+priv const IT_USB: u8 = 1
+priv const OT_SPEAKER: u8 = 3
+priv const IT_MIC: u8 = 4
+priv const OT_USB: u8 = 5
+
+/// pid.codes open-source vendor ID.
+pub const VENDOR_ID: u16 = 0x1209
+
+/// USB terminal type of the capture side. 0x0603 ("Line connector") rather than 0x0201
+/// ("Microphone"): Windows attaches voice processing (noise suppression that erases steady
+/// sounds) to microphones without their own effects, which would damage music and other audio
+/// routed through Relay.
+pub const LINE_TERMINAL: u16 = 0x0603
+
+/// What Windows calls the device and how it tells two apart.
+@derive(Eq, Show)
+pub struct Identity {
+    pub product: str
+    pub serial: str
+    pub product_id: u16
+    /// See `LINE_TERMINAL`; `mic_terminal_type` reads the development override.
+    pub mic_terminal: u16 = LINE_TERMINAL
+}
+
+/// `LINE_TERMINAL`, or the hex value in `RELAY_MIC_TERMINAL` (development only).
+pub fn mic_terminal_type() -> u16 needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var("RELAY_MIC_TERMINAL") else { return LINE_TERMINAL }
+    let t: view str = if v.starts_with("0x") { v[2..] } else { v[0..] }
+    parse_hex16(t) ?? LINE_TERMINAL
+}
+
+priv fn parse_hex16(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 4 { return .None }
+    let n: u16 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        n = n << 4 | d.to_u16()
+    }
+    .Some(n)
+}
+
+@derive(Eq, Show)
+pub struct Descriptors {
+    pub device: Vec<u8>
+    pub config: Vec<u8>
+    pub strings: Vec<Vec<u8>>
+}
+
+priv fn push_all(mut v: Vec<u8>, bytes: [u8]) { for b in bytes { v.push(b) } }
+
+priv fn push_le16(mut v: Vec<u8>, x: u16) {
+    v.push((x & 0xff).to_u8())
+    v.push((x >> 8).to_u8())
+}
+
+priv fn string_desc(s: str) -> Vec<u8> {
+    let units = std.utf16.utf8_to_utf16(s)
+    let b: Vec<u8> = [(2 + units.len() * 2).to_u8(), 3]
+    for c in units { push_le16(mut b, c) }
+    b
+}
+
+/// Input terminal. Terminal names (string 4: playback, 5: capture) become endpoint names.
+priv fn input_terminal(mut c: Vec<u8>, id: u8, ttype: u16, name: u8) {
+    push_all(mut c, [17, 0x24, 0x02, id])
+    push_le16(mut c, ttype)
+    push_all(mut c, [0, CLOCK_ID, CHANNELS.to_u8(), 3, 0, 0, 0, 0, 0, 0, name])
+}
+
+priv fn output_terminal(mut c: Vec<u8>, id: u8, ttype: u16, src: u8, name: u8) {
+    push_all(mut c, [12, 0x24, 0x03, id])
+    push_le16(mut c, ttype)
+    push_all(mut c, [0, src, CLOCK_ID, 0, 0, name])
+}
+
+priv fn streaming(mut c: Vec<u8>, iface: u8, terminal: u8, ep_addr: u8, attrs: u8, max: u16) {
+    push_all(mut c, [9, 4, iface, 0, 0, 1, 2, 0x20, 0])
+    push_all(mut c, [9, 4, iface, 1, 1, 1, 2, 0x20, 0])
+    push_all(mut c, [16, 0x24, 0x01, terminal, 0, 0x01, 0x01, 0, 0, 0, CHANNELS.to_u8(), 3, 0, 0, 0, 0])
+    push_all(mut c, [6, 0x24, 0x02, 0x01, SUBSLOT.to_u8(), (SUBSLOT * 8).to_u8()])
+    push_all(mut c, [7, 5, ep_addr, attrs])
+    push_le16(mut c, max)
+    c.push(1)
+    push_all(mut c, [8, 0x25, 0x01, 0, 0, 0, 0, 0])
+}
+
+pub fn Descriptors.new(id: Identity) -> Descriptors {
+    // bLength, DEVICE, bcdUSB 2.00, misc / IAD, bMaxPacketSize0
+    let device: Vec<u8> = [18, 1, 0x00, 0x02, 0xEF, 0x02, 0x01, 64]
+    push_le16(mut device, VENDOR_ID)
+    push_le16(mut device, id.product_id)
+    // bcdDevice 1.00; iManufacturer, iProduct, iSerial, bNumConfigurations
+    push_all(mut device, [0x00, 0x01, 1, 2, 3, 1])
+
+    let c: Vec<u8> = []
+    // Configuration header, wTotalLength patched below.
+    push_all(mut c, [9, 2, 0, 0, 3, 1, 0, 0x80, 50])
+    // Interface association: interfaces 0..2 form one audio function.
+    push_all(mut c, [8, 11, 0, 3, 1, 0, 0x20, 2])
+    // Interface 0: AudioControl.
+    push_all(mut c, [9, 4, IF_CONTROL, 0, 0, 1, 1, 0x20, 2])
+    let ac_start = c.len()
+    // Header, bcdADC 2.0, category I/O box; then the internal fixed clock.
+    push_all(mut c, [9, 0x24, 1, 0x00, 0x02, 0x08, 0, 0, 0])
+    push_all(mut c, [8, 0x24, 0x0A, CLOCK_ID, 0x01, 0x05, 0, 0])
+    input_terminal(mut c, IT_USB, 0x0101, 0)
+    output_terminal(mut c, OT_SPEAKER, 0x0301, IT_USB, 4)
+    input_terminal(mut c, IT_MIC, id.mic_terminal, 5)
+    output_terminal(mut c, OT_USB, 0x0101, IT_MIC, 0)
+    let ac_len = (c.len() - ac_start).to_u16()
+    c[ac_start + 6] = (ac_len & 0xff).to_u8()
+    c[ac_start + 7] = (ac_len >> 8).to_u8()
+
+    // Interface 1: playback, isochronous adaptive OUT.
+    streaming(mut c, IF_PLAYBACK, IT_USB, EP_OUT.to_u8(), 0x09, OUT_MAX_PACKET)
+    // Interface 2: capture, isochronous asynchronous IN.
+    streaming(mut c, IF_CAPTURE, OT_USB, 0x80 | EP_IN.to_u8(), 0x05, IN_MAX_PACKET)
+
+    let total = c.len().to_u16()
+    c[2] = (total & 0xff).to_u8()
+    c[3] = (total >> 8).to_u8()
+
+    let strings: Vec<Vec<u8>> = [
+        [4, 3, 0x09, 0x04]
+        string_desc("Relay")
+        string_desc(id.product)
+        string_desc(id.serial)
+        string_desc(id.product)
+        string_desc("${id.product} Mic")
+    ]
+    Descriptors { device, config: c, strings }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Setup {
+    pub request_type: u8
+    pub request: u8
+    pub value: u16
+    pub index: u16
+    pub length: u16
+}
+
+/// Reads a setup packet (little-endian fields).
+pub fn Setup.parse(b: [u8]) -> Setup {
+    Setup { request_type: b[0], request: b[1], value: le_u16(b, 2), index: le_u16(b, 4), length: le_u16(b, 6) }
+}
+
+/// Mutable USB state of one device (configuration, alternate settings).
+@derive(Copy, Eq, Show)
+pub struct UsbState {
+    pub configuration: u8 = 0
+    pub playback_alt: u8 = 0
+    pub capture_alt: u8 = 0
+}
+
+@derive(Eq, Show)
+pub enum ControlResult {
+    Data(Vec<u8>)
+    Ack
+    Stall
+}
+
+priv fn trunc(move v: Vec<u8>, len: u16) -> ControlResult {
+    v.truncate(len.to_u64())
+    .Data(v)
+}
+
+priv fn le32(x: u32) -> Vec<u8> { [(x & 0xff).to_u8(), (x >> 8 & 0xff).to_u8(), (x >> 16 & 0xff).to_u8(), (x >> 24).to_u8()] }
+
+/// Handles a control transfer.
+pub fn control(desc: Descriptors, mut st: UsbState, s: Setup) -> ControlResult {
+    let kind = s.request_type & 0x60
+    if kind == 0x00 { return standard(desc, mut st, s) }
+    if kind == 0x20 {
+        // UAC2 class requests to an entity: wIndex = entity << 8 | interface.
+        let entity = (s.index >> 8).to_u8()
+        let selector = (s.value >> 8).to_u8()
+        let get = s.request_type & 0x80 != 0
+        if entity == CLOCK_ID {
+            // CUR SAM_FREQ
+            if get && s.request == 0x01 && selector == 0x01 { return trunc(le32(RATE), s.length) }
+            if get && s.request == 0x02 && selector == 0x01 {
+                // RANGE: one subrange [48000, 48000, 0]
+                let v: Vec<u8> = [1, 0]
+                for x in [RATE, RATE, 0] { push_all(mut v, le32(x)) }
+                return trunc(v, s.length)
+            }
+            // CLOCK_VALID
+            if get && s.request == 0x01 && selector == 0x02 { return trunc([1], s.length) }
+            // SET CUR SAM_FREQ (only 48k exists)
+            if !get && s.request == 0x01 && selector == 0x01 { return .Ack }
+            return .Stall
+        }
+        return .Stall
+    }
+    .Stall
+}
+
+priv fn standard(desc: Descriptors, mut st: UsbState, s: Setup) -> ControlResult {
+    match s.request {
+        // GET_DESCRIPTOR
+        0x06 => {
+            let ty = (s.value >> 8).to_u8()
+            let idx = (s.value & 0xff).to_u8()
+            if ty == 1 { return trunc(desc.device.clone(), s.length) }
+            if ty == 2 && idx == 0 { return trunc(desc.config.clone(), s.length) }
+            if ty == 3 {
+                return match desc.strings.get_view(idx.to_u64()) {
+                    .Some(d) => trunc(d.to_owned(), s.length)
+                    .None => .Stall
+                }
+            }
+            // Qualifier, BOS, MS OS: not supported.
+            .Stall
+        }
+        // SET_ADDRESS
+        0x05 => .Ack
+        // SET_CONFIGURATION
+        0x09 => {
+            if s.value > 1 { return .Stall }
+            st.configuration = s.value.to_u8()
+            st.playback_alt = 0
+            st.capture_alt = 0
+            .Ack
+        }
+        0x08 => trunc([st.configuration], s.length)
+        // SET_INTERFACE
+        0x0B => {
+            let iface = (s.index & 0xff).to_u8()
+            let alt = (s.value & 0xff).to_u8()
+            if st.configuration != 1 || alt > 1 { return .Stall }
+            if iface == IF_CONTROL && alt == 0 {
+            } else if iface == IF_PLAYBACK {
+                st.playback_alt = alt
+            } else if iface == IF_CAPTURE {
+                st.capture_alt = alt
+            } else {
+                return .Stall
+            }
+            .Ack
+        }
+        // GET_INTERFACE
+        0x0A => {
+            let iface = (s.index & 0xff).to_u8()
+            let alt = if iface == IF_CONTROL { 0 } else if iface == IF_PLAYBACK { st.playback_alt } else if iface == IF_CAPTURE { st.capture_alt } else { return .Stall }
+            trunc([alt], s.length)
+        }
+        // GET_STATUS
+        0x00 => trunc([0, 0], s.length)
+        // CLEAR/SET_FEATURE
+        0x01 | 0x03 => .Ack
+        // SYNCH_FRAME
+        0x0C => trunc([0, 0], s.length)
+        _ => .Stall
+    }
+}

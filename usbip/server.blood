@@ -1,0 +1,248 @@
+/// The USB/IP server hosting Relay's virtual audio devices on loopback.
+///
+/// A few worker threads take connections from the accept loop. A connection either lists the
+/// devices or imports one; an import becomes a session: the worker reads URBs (`device.blood`)
+/// while a scheduler thread completes isochronous ones when their slot ends.
+namespace usbip
+
+/// How long a new connection may take to say what it wants.
+priv const OP_TIMEOUT_MS: i64 = 10_000
+
+/// Binds the loopback listener the server accepts on (see `VirtualAudio.serve`).
+pub fn listen(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001), port), std.sys.ListenOptions {})?
+}
+
+/// Bytes read from a connection and not used yet.
+priv struct Inbox {
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv at: u64 = 0
+}
+
+/// The next `n` bytes from `fd`.
+priv fn Inbox.take(mut r: Inbox, fd: std.os.Fd, n: u64) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, WireError } {
+    if r.buf.len() - r.at < n {
+        r.buf.consume(r.at)
+        r.at = 0
+        while r.buf.len() < n {
+            if std.sys.Net.recv_upto(fd, mut r.buf, 64 * 1024)? == 0 { fail WireError { what: "connection closed" } }
+        }
+    }
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for i in r.at..r.at + n { v.push(r.buf.view_of()[i]) }
+    r.at += n
+    v
+}
+
+/// One imported device's connection: the reader and the scheduler share it.
+priv struct Session {
+    priv queues: std.sync.Mutex<Queues>
+    priv wake: std.sync.Semaphore
+    priv writer: std.sync.Mutex<u64>
+}
+
+priv fn Session.send(s: Session, fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    s.writer.with { mut sent =>
+        std.sys.Net.send(fd, bytes)?
+        sent += bytes.len()
+    }
+}
+
+priv fn Session.notify(s: Session) {
+    if s.wake.available_permits() == 0 { s.wake.release(1) }
+}
+
+/// A new connection's request: its 8-byte header and, for an import, the 32-byte bus ID. It gets
+/// `OP_TIMEOUT_MS` to send them.
+priv fn read_request(fd: std.os.Fd) -> (Vec<u8>, Vec<u8>, Inbox) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, WireError, std.tasks.Timeout } {
+    with_timeout(std.time.millis(OP_TIMEOUT_MS)) {
+        let r = Inbox {}
+        let head = r.take(fd, 8)?
+        let busid: Vec<u8> = []
+        if be_u16(head, 2) == OP_REQ_IMPORT { busid = r.take(fd, 32)? }
+        (head, busid, r)
+    }
+}
+
+/// What a connection asked for and how it went, for the log.
+priv fn conn_ended(e: str) needs { std.Log } { std.Log.log(.Debug, "usbip", "usbip connection ended: $e") }
+
+/// Serves one connection until it ends.
+priv fn handle_conn(va: VirtualAudio, fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.Log, std.tasks.Tasks } {
+    let op: Result<(Vec<u8>, Vec<u8>, Inbox), str> = try {
+        .Ok(read_request(fd)?)
+    } catch {
+        std.tasks.Timeout { .. } => .Err("no request in time")
+        std.sys.IoError { kind, .. } => .Err("$kind")
+        WireError { what } => .Err(what)
+    }
+    let (head, busid, r) = match move op {
+        .Ok(got) => got
+        .Err(e) => { conn_ended(e); return }
+    }
+    let code = be_u16(head, 2)
+    let done: Result<(), str> = try {
+        if code == OP_REQ_DEVLIST {
+            std.sys.Net.send(fd, va.devlist())?
+        } else if code == OP_REQ_IMPORT {
+            va.import(fd, mut r, until_nul(busid))?
+        }
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("$kind")
+    }
+    if done is .Err(e) { conn_ended(e) }
+}
+
+/// A NUL-padded text field.
+priv fn until_nul(b: [u8]) -> str {
+    let n: u64 = 0
+    while n < b.len() && b[n] != 0 { n += 1 }
+    std.text.from_utf8_lossy(b[0..n])
+}
+
+/// The OP_REP_DEVLIST answer.
+pub fn VirtualAudio.devlist(va: VirtualAudio) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    op_header(mut out, OP_REP_DEVLIST, 0)
+    out.push_u32_be(va.devices.len().to_u32())
+    for i in 0..va.devices.len() {
+        write_device(mut out, va.devices[i])
+        for (class, sub) in [(1u8, 1u8), (1, 2), (1, 2)] {
+            out.push_byte(class)
+            out.push_byte(sub)
+            out.push_byte(0x20)
+            out.push_byte(0)
+        }
+    }
+    out
+}
+
+/// The device record both OP_REP_DEVLIST and OP_REP_IMPORT carry.
+pub fn write_device(mut out: std.bytes.Bytes, d: Device) {
+    let dd = d.desc.device
+    fixed_str(mut out, "/sys/devices/platform/relay/${d.busid}", 256)
+    fixed_str(mut out, d.busid, 32)
+    out.push_u32_be(1)
+    out.push_u32_be(d.number)
+    out.push_u32_be(SPEED_FULL)
+    // idVendor, idProduct, bcdDevice (the descriptor stores them little-endian).
+    for off in [8u64, 10, 12] { out.push_u16_be(le_u16(dd, off)) }
+    for b in [dd[4], dd[5], dd[6], 1, dd[17], 3] { out.push_byte(b) }
+}
+
+priv fn VirtualAudio.import(va: VirtualAudio, fd: std.os.Fd, mut r: Inbox, busid: str) needs { std.sys.Net, std.sys.Clock, std.Log, std.tasks.Tasks } fails { std.sys.IoError } {
+    let refused = std.bytes.Bytes.new()
+    op_header(mut refused, OP_REP_IMPORT, 1)
+    let found: Option<u64> = .None
+    for i in 0..va.devices.len() { if va.devices[i].busid == busid { found = .Some(i) } }
+    let .Some(i) = found else {
+        std.sys.Net.send(fd, refused)?
+        return
+    }
+    va.import_device(va.devices[i], fd, mut r, refused)?
+}
+
+priv fn VirtualAudio.import_device(va: VirtualAudio, dev: Device, fd: std.os.Fd, mut r: Inbox, refused: [u8]) needs { std.sys.Net, std.sys.Clock, std.Log, std.tasks.Tasks } fails { std.sys.IoError } {
+    let busid = dev.busid
+    if !dev.claim() {
+        std.Log.log(.Warn, "usbip", "rejected duplicate import of $busid")
+        std.sys.Net.send(fd, refused)?
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    op_header(mut out, OP_REP_IMPORT, 0)
+    write_device(mut out, dev)
+    let sent = try { std.sys.Net.send(fd, out)?; true } catch { std.sys.IoError { .. } => false }
+    if !sent {
+        dev.release()
+        return
+    }
+    std.Log.log(.Info, "usbip", "virtual device $busid imported")
+    dev.stats.connected.store(true, .Relaxed)
+    let _ = dev.stats.sessions.fetch_add(1, .Relaxed)
+    let res = run_session(va, dev, fd, mut r)
+    dev.release()
+    match res {
+        .None => std.Log.log(.Info, "usbip", "virtual device $busid session ended")
+        .Some(e) => std.Log.log(.Info, "usbip", "virtual device $busid session ended: $e")
+    }
+}
+
+/// Runs an imported device until the connection ends; the reason it ended, if not a stop.
+priv fn run_session(va: VirtualAudio, dev: Device, fd: std.os.Fd, mut r: Inbox) -> Option<str> needs { std.sys.Net, std.sys.Clock, std.Log, std.tasks.Tasks } {
+    let s = Session { queues: std.sync.Mutex.new(Queues {}), wake: std.sync.Semaphore.new(0), writer: std.sync.Mutex.new(0u64) }
+    let result: Option<str> = .None
+    scope {
+        let sched = fork { scheduler(s, dev, fd) }
+        result = try { reader(va, s, dev, fd, mut r)?; .None } catch {
+            std.sys.IoError { kind, .. } => .Some("$kind")
+            WireError { what } => .Some(what)
+        }
+        s.queues.with { mut q => q.closed = true }
+        s.notify()
+        let _ = try std.sys.Net.shutdown_write(fd)
+        sched.join_ok()
+    }
+    let Session { queues, writer, .. } = move s
+    let _ = queues.into_inner()
+    let _ = writer.into_inner()
+    result
+}
+
+priv fn reader(va: VirtualAudio, s: Session, dev: Device, fd: std.os.Fd, mut r: Inbox) needs { std.sys.Net, std.sys.Clock, std.Log } fails { std.sys.IoError, WireError } {
+    loop {
+        if va.stopping.load(.Relaxed) { return }
+        let head = r.take(fd, URB_HEAD)?
+        let h = Header.parse(head)
+        if h.command == CMD_SUBMIT {
+            let extra = r.take(fd, submit_extra(head)?)?
+            match dev.submit(Submit.parse(head, extra)) {
+                .Reply(b) => s.send(fd, b)?
+                .Later(p) => {
+                    let now = std.sys.Clock.now()
+                    s.queues.with { mut q => q.schedule(p, now) }
+                    s.notify()
+                }
+            }
+        } else if h.command == CMD_UNLINK {
+            let target = unlink_target(head)
+            let found = s.queues.with { mut q => q.unlink(target) }
+            s.send(fd, ret_unlink(h.seq, if found { ST_CONNRESET } else { ST_OK }))?
+        } else {
+            fail WireError { what: "unknown command ${h.command}" }
+        }
+    }
+}
+
+/// Completes URBs as their slots end, until the session closes.
+priv fn scheduler(s: Session, dev: Device, fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.Log } {
+    loop {
+        let now = std.sys.Clock.now()
+        let (closed, due, next) = s.queues.with { mut q =>
+            let none: Vec<Pending> = []
+            if q.closed { (true, none, Option<u64>.None) } else {
+                let due = q.take_due(now)
+                (false, due, q.next_deadline())
+            }
+        }
+        if closed { return }
+        if due.is_empty() {
+            match next {
+                .None => { let _ = s.wake.acquire_timeout(1, std.time.millis(100)) }
+                // Each endpoint's queue is in deadline order; look again at least every 2 ms.
+                .Some(t) => sleep_until(std.num.min(t, now + 2 * MS))
+            }
+            continue
+        }
+        for p in move due {
+            let ok = try { s.send(fd, dev.complete(p))?; true } catch { std.sys.IoError { .. } => false }
+            if !ok { return }
+        }
+    }
+}
+
+priv fn sleep_until(t: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if t > now { std.sys.Clock.sleep(std.time.nanos(t - now)) }
+}

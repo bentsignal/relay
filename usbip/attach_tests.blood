@@ -1,0 +1,50 @@
+namespace usbip
+
+test "attach prints its port" {
+    assert parse_attach_port("1\n") is .Some(1)
+    assert parse_attach_port("  port 3 attached\n") is .Some(3)
+    assert parse_attach_port("nothing here") is .None
+}
+
+test "ports of our server are found in usbip port output" {
+    let text = """
+        Imported USB devices
+        ====================
+        Port 01: <device in use> at Full Speed(12Mbps)
+               pid.codes : unknown product (1209:0001)
+               ?-? -> usbip://127.0.0.1:3250/1-1
+        Port 02: <device in use> at Full Speed(12Mbps)
+               pid.codes : unknown product (1209:0001)
+               ?-? -> usbip://192.168.1.4:3240/1-1
+        Port 10: <device in use> at Full Speed(12Mbps)
+               ?-? -> usbip://127.0.0.1:3250/1-2
+        """
+    assert parse_ports(text, 3250) == [1, 10]
+    assert parse_ports(text, 3251) == []
+    assert parse_ports("", 3250) == []
+}
+
+test "paths join and split on either separator" {
+    assert join_path("C:\\Relay", "usbip") == "C:\\Relay\\usbip"
+    assert join_path("C:\\Relay\\", "usbip.exe") == "C:\\Relay\\usbip.exe"
+    assert parent_dir("C:\\Relay\\engine.exe") is .Some("C:\\Relay")
+    assert parent_dir("C:\\engine.exe") is .Some("C:\\")
+    assert parent_dir("C:\\") is .None
+    assert parent_dir("/opt/relay/engine") is .Some("/opt/relay")
+    assert parent_dir("/engine") is .Some("/")
+    assert parent_dir("engine") is .None
+}
+
+test "the client is looked for next to the program, then in vendor folders above it" {
+    let dirs = client_dirs(.Some("D:\\usbip"), .Some("S:\\dev\\relay\\target\\release\\relay-engine.exe"))
+    assert dirs == [
+        "D:\\usbip"
+        "S:\\dev\\relay\\target\\release\\usbip"
+        "S:\\dev\\relay\\target\\release"
+        "S:\\dev\\relay\\target\\release\\vendor\\usbip"
+        "S:\\dev\\relay\\target\\vendor\\usbip"
+        "S:\\dev\\relay\\vendor\\usbip"
+        "S:\\dev\\vendor\\usbip"
+    ]
+    assert client_dirs(.None, .None).is_empty()
+}

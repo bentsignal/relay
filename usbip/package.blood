@@ -1,3 +1,7 @@
+/// `usbip`: Relay's Windows virtual audio. A USB Audio 2.0 device served from user mode over USB/IP
+/// on loopback and plugged into the usbip-win2 controller. Builds anywhere; attaching needs Windows.
 Package {
     name: "usbip"
+    entry: "usbip.serve.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
 }

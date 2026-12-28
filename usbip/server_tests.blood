@@ -1,0 +1,162 @@
+namespace usbip
+
+priv fn loopback(port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001), port) }
+
+/// Exactly `n` bytes from `fd` (the test client's side).
+priv fn recv_exact(fd: std.os.Fd, n: u64) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError, WireError } {
+    let b = std.bytes.Bytes.new()
+    while b.len() < n {
+        if std.sys.Net.recv_upto(fd, mut b, n - b.len())? == 0 { fail WireError { what: "server closed" } }
+    }
+    b
+}
+
+priv fn request(op: u16, busid: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    op_header(mut b, op, 0)
+    if op == OP_REQ_IMPORT { fixed_str(mut b, busid, 32) }
+    b
+}
+
+priv fn urb(seq: u32, direction: u32, ep: u32, setup: [u8], data: [u8], iso: [IsoDesc], length: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for v in [CMD_SUBMIT, seq, 0x0001_0001, direction, ep, 0, length, 0, if iso.is_empty() { NO_ISO } else { iso.len().to_u32() }, 1] { b.push_u32_be(v) }
+    b.push_bytes(setup)
+    b.push_bytes(data)
+    for d in iso {
+        for v in [d.offset, d.length, 0, 0] { b.push_u32_be(v) }
+    }
+    b
+}
+
+priv fn control_urb(c: std.os.Fd, seq: u32, setup: [u8], want: u64) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError, WireError } {
+    std.sys.Net.send(c, urb(seq, if setup[0] & 0x80 != 0 { DIR_IN } else { DIR_OUT }, 0, setup, [], [], want.to_u32()))?
+    let head = recv_exact(c, 48)?
+    assert be_u32(head, 0) == RET_SUBMIT && be_u32(head, 4) == seq
+    let n = be_u32(head, 24).to_u64()
+    if n > 0 { head.push_bytes(recv_exact(c, n)?) }
+    head
+}
+
+/// Waits up to a second for `f` to become `want`.
+priv fn await_flag(f: Atomic<bool>, want: bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..100 {
+        if f.load(.Relaxed) == want { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn client_script(va: VirtualAudio, port: u16) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, WireError } {
+    let dev: view Device = va.device(0)
+    // The list.
+    let l = std.sys.Net.connect(loopback(port), .None)?
+    defer std.sys.Net.close_quiet(move l)
+    std.sys.Net.send(l, request(OP_REQ_DEVLIST, ""))?
+    let list = recv_exact(l, 8 + 4 + 312 + 12)?
+    assert be_u16(list, 2) == OP_REP_DEVLIST && be_u32(list, 8) == 1
+    assert until_nul(list.view_range(12 + 256, 12 + 288)) == "1-1"
+    assert be_u16(list, 12 + 300) == VENDOR_ID && list.view_of()[12 + 311] == 3
+    assert list.view_range(12 + 312, 12 + 324) == [1, 1, 0x20, 0, 1, 2, 0x20, 0, 1, 2, 0x20, 0]
+
+    // An unknown bus ID is refused.
+    let u = std.sys.Net.connect(loopback(port), .None)?
+    defer std.sys.Net.close_quiet(move u)
+    std.sys.Net.send(u, request(OP_REQ_IMPORT, "9-9"))?
+    assert be_u32(recv_exact(u, 8)?, 4) == 1
+
+    // The import, and a second one that is refused while it lasts.
+    let c = std.sys.Net.connect(loopback(port), .None)?
+    defer std.sys.Net.close_quiet(move c)
+    std.sys.Net.send(c, request(OP_REQ_IMPORT, "1-1"))?
+    let rep = recv_exact(c, 8 + 312)?
+    assert be_u32(rep, 4) == 0
+    assert await_flag(dev.stats.connected, true)
+    let c2 = std.sys.Net.connect(loopback(port), .None)?
+    defer std.sys.Net.close_quiet(move c2)
+    std.sys.Net.send(c2, request(OP_REQ_IMPORT, "1-1"))?
+    assert be_u32(recv_exact(c2, 8)?, 4) == 1
+
+    // Enumeration and streaming setup.
+    let d = control_urb(c, 1, [0x80, 0x06, 0x00, 0x01, 0, 0, 18, 0], 18)?
+    assert d.view_range(48, 66) == dev.desc.device
+    let _ = control_urb(c, 2, [0x00, 0x09, 1, 0, 0, 0, 0, 0], 0)?
+    let _ = control_urb(c, 3, [0x01, 0x0B, 1, 0, 1, 0, 0, 0], 0)?
+    let _ = control_urb(c, 4, [0x01, 0x0B, 1, 0, 2, 0, 0, 0], 0)?
+    assert await_flag(dev.stats.capture_active, true)
+
+    // Four 1 ms capture URBs complete about a millisecond apart.
+    let none: Vec<u8> = []
+    let t0 = std.sys.Clock.now()
+    for seq in 10u32..14 { std.sys.Net.send(c, urb(seq, DIR_IN, EP_IN, [0, 0, 0, 0, 0, 0, 0, 0], none, [IsoDesc { offset: 0, length: 196 }], 196))? }
+    for seq in 10u32..14 {
+        let r = recv_exact(c, 48 + 192 + 16)?
+        assert be_u32(r, 4) == seq && be_u32(r, 24) == 192
+    }
+    let ms = (std.sys.Clock.now() - t0) / 1_000_000
+    assert ms >= 3 && ms < 100
+
+    // A playback URB is delivered at once; unlinking it cancels the acknowledgement.
+    let pcm = Vec.filled(192, 0x40u8)
+    std.sys.Net.send(c, urb(20, DIR_OUT, EP_OUT, [0, 0, 0, 0, 0, 0, 0, 0], pcm, [IsoDesc { offset: 0, length: 192 }], 192))?
+    let unlink = std.bytes.Bytes.new()
+    for v in [CMD_UNLINK, 21, 0x0001_0001, DIR_OUT, EP_OUT, 20, 0, 0, 0, 0, 0, 0] { unlink.push_u32_be(v) }
+    std.sys.Net.send(c, unlink)?
+    let ur = recv_exact(c, 48)?
+    assert be_u32(ur, 0) == RET_UNLINK && be_u32(ur, 4) == 21 && be_u32(ur, 20).to_i32() == ST_CONNRESET
+    assert dev.playback.fill_frames() == 48
+    std.sys.Net.send(c, urb(22, DIR_IN, EP_IN, [0, 0, 0, 0, 0, 0, 0, 0], none, [IsoDesc { offset: 0, length: 196 }], 196))?
+    assert be_u32(recv_exact(c, 48 + 192 + 16)?, 4) == 22
+}
+
+test "a USB/IP client lists, imports and streams over loopback" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let va = VirtualAudio.new(DEFAULT_PORT, [Identity { product: "Relay Blood", serial: "RB-1", product_id: 1 }], .None)
+        let listener = listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { va.serve(listener) }
+            let outcome = try { client_script(va, port)?; "" } catch {
+                std.sys.IoError { kind, .. } => "$kind"
+                WireError { what } => what
+            }
+            // The client hung up: the device is free again.
+            let freed = await_flag(va.devices[0].stats.connected, false)
+            va.stop()
+            server.join_ok()
+            assert outcome == ""
+            assert freed
+        }
+        assert va.stats(0).sessions == 1
+        assert va.device(0).usb() == UsbState {}
+    }
+}
+
+test "stopping ends a session the client keeps open" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let va = VirtualAudio.new(DEFAULT_PORT, [Identity { product: "Relay Blood", serial: "RB-1", product_id: 1 }], .None)
+        let listener = listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let c = std.sys.Net.connect(loopback(port), .None)?
+        defer std.sys.Net.close_quiet(move c)
+        let t0: u64 = 0
+        scope {
+            let server = fork { va.serve(listener) }
+            let imported = try {
+                std.sys.Net.send(c, request(OP_REQ_IMPORT, "1-1"))?
+                be_u32(recv_exact(c, 8 + 312)?, 4) == 0
+            } catch {
+                std.sys.IoError { .. } => false
+                WireError { .. } => false
+            }
+            assert imported
+            t0 = std.sys.Clock.now()
+            va.stop()
+            server.join_ok()
+        }
+        assert (std.sys.Clock.now() - t0) / 1_000_000 < 1000
+        assert !va.stats(0).connected
+    }
+}

@@ -1,0 +1,100 @@
+namespace usbip
+
+priv fn test_identity() -> Identity { Identity { product: "Relay", serial: "R1", product_id: 1 } }
+
+/// (descriptor type, first byte after it) for each descriptor in a configuration.
+priv fn walk(config: [u8]) -> Vec<(u8, u8)> {
+    let out: Vec<(u8, u8)> = []
+    let p: u64 = 0
+    while p < config.len() {
+        let len = config[p].to_u64()
+        assert len >= 2 && p + len <= config.len()
+        out.push((config[p + 1], if p + 2 < config.len() { config[p + 2] } else { 0 }))
+        p += len
+    }
+    out
+}
+
+test "descriptor tree is well formed" {
+    let d = Descriptors.new(test_identity())
+    assert d.device.len() == 18
+    assert le_u16(d.config, 2).to_u64() == d.config.len()
+    let items = walk(d.config)
+    let interfaces: u64 = 0
+    let endpoints: u64 = 0
+    for (t, _) in items {
+        if t == 4 { interfaces += 1 }
+        if t == 5 { endpoints += 1 }
+    }
+    // AC + 2 alts each for playback and capture.
+    assert interfaces == 5
+    assert endpoints == 2
+}
+
+test "the capture side is a line input unless overridden" {
+    let line = Descriptors.new(test_identity())
+    let mic = Descriptors.new(Identity { mic_terminal: 0x0201, ..test_identity() })
+    // The capture input terminal is the third terminal: type at bytes 4..6 of it.
+    let at: u64 = 9 + 8 + 9 + 9 + 8 + 17 + 12
+    assert line.config[at + 2] == 0x02 && line.config[at + 3] == 4
+    assert le_u16(line.config, at + 4) == 0x0603
+    assert le_u16(mic.config, at + 4) == 0x0201
+}
+
+test "hex terminal overrides parse" {
+    assert parse_hex16("0201") is .Some(0x0201)
+    assert parse_hex16("603") is .Some(0x0603)
+    assert parse_hex16("zz") is .None
+    assert parse_hex16("") is .None
+}
+
+test "clock range request" {
+    let d = Descriptors.new(test_identity())
+    let st = UsbState {}
+    let s = Setup { request_type: 0xA1, request: 2, value: 0x0100, index: CLOCK_ID.to_u16() << 8, length: 14 }
+    let .Data(v) = control(d, mut st, s) else { assert false; return }
+    assert v == [1, 0, 0x80, 0xBB, 0, 0, 0x80, 0xBB, 0, 0, 0, 0, 0, 0]
+}
+
+test "clock requests answer only 48 kHz" {
+    let d = Descriptors.new(test_identity())
+    let st = UsbState {}
+    let idx = CLOCK_ID.to_u16() << 8
+    assert control(d, mut st, Setup { request_type: 0xA1, request: 1, value: 0x0100, index: idx, length: 4 }) == .Data([0x80, 0xBB, 0, 0])
+    assert control(d, mut st, Setup { request_type: 0xA1, request: 1, value: 0x0200, index: idx, length: 1 }) == .Data([1])
+    assert control(d, mut st, Setup { request_type: 0x21, request: 1, value: 0x0100, index: idx, length: 4 }) == .Ack
+    assert control(d, mut st, Setup { request_type: 0xA1, request: 1, value: 0x0100, index: 3 << 8, length: 4 }) == .Stall
+    assert control(d, mut st, Setup { request_type: 0xC0, request: 1, value: 0, index: 0, length: 4 }) == .Stall
+}
+
+test "descriptors are cut to the requested length" {
+    let d = Descriptors.new(test_identity())
+    let st = UsbState {}
+    let .Data(head) = control(d, mut st, Setup { request_type: 0x80, request: 6, value: 0x0200, index: 0, length: 9 }) else { assert false; return }
+    assert head.len() == 9 && head[0] == 9 && head[1] == 2
+    let .Data(dev) = control(d, mut st, Setup { request_type: 0x80, request: 6, value: 0x0100, index: 0, length: 64 }) else { assert false; return }
+    assert dev == d.device
+    assert control(d, mut st, Setup { request_type: 0x80, request: 6, value: 0x0306, index: 0x0409, length: 255 }) == .Stall
+    // Device qualifier: full speed only.
+    assert control(d, mut st, Setup { request_type: 0x80, request: 6, value: 0x0600, index: 0, length: 10 }) == .Stall
+}
+
+test "configuration and alternate settings" {
+    let d = Descriptors.new(test_identity())
+    let st = UsbState {}
+    // SET_INTERFACE before SET_CONFIGURATION stalls.
+    assert control(d, mut st, Setup { request_type: 0x01, request: 0x0B, value: 1, index: 1, length: 0 }) == .Stall
+    assert control(d, mut st, Setup { request_type: 0x00, request: 0x09, value: 1, index: 0, length: 0 }) == .Ack
+    assert control(d, mut st, Setup { request_type: 0x80, request: 0x08, value: 0, index: 0, length: 1 }) == .Data([1])
+    assert control(d, mut st, Setup { request_type: 0x01, request: 0x0B, value: 1, index: 1, length: 0 }) == .Ack
+    assert control(d, mut st, Setup { request_type: 0x01, request: 0x0B, value: 1, index: 2, length: 0 }) == .Ack
+    assert st == UsbState { configuration: 1, playback_alt: 1, capture_alt: 1 }
+    assert control(d, mut st, Setup { request_type: 0x81, request: 0x0A, value: 0, index: 2, length: 1 }) == .Data([1])
+    assert control(d, mut st, Setup { request_type: 0x01, request: 0x0B, value: 1, index: 0, length: 0 }) == .Stall
+    assert control(d, mut st, Setup { request_type: 0x01, request: 0x0B, value: 2, index: 1, length: 0 }) == .Stall
+    assert control(d, mut st, Setup { request_type: 0x01, request: 0x0B, value: 0, index: 3, length: 0 }) == .Stall
+    // A new configuration resets the alternate settings.
+    assert control(d, mut st, Setup { request_type: 0x00, request: 0x09, value: 1, index: 0, length: 0 }) == .Ack
+    assert st == UsbState { configuration: 1 }
+    assert control(d, mut st, Setup { request_type: 0x00, request: 0x09, value: 2, index: 0, length: 0 }) == .Stall
+}

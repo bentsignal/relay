@@ -1,0 +1,94 @@
+namespace usbip
+
+priv fn push_head(mut b: std.bytes.Bytes, command: u32, seq: u32, direction: u32, ep: u32) {
+    b.push_u32_be(command)
+    b.push_u32_be(seq)
+    b.push_u32_be(0x0001_0001)
+    b.push_u32_be(direction)
+    b.push_u32_be(ep)
+}
+
+/// A CMD_SUBMIT as usbip-win2 sends it.
+priv fn submit_bytes(seq: u32, direction: u32, ep: u32, setup: [u8], data: [u8], iso: [IsoDesc], length: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    push_head(mut b, CMD_SUBMIT, seq, direction, ep)
+    b.push_u32_be(0)
+    b.push_u32_be(length)
+    b.push_u32_be(77)
+    b.push_u32_be(if iso.is_empty() { NO_ISO } else { iso.len().to_u32() })
+    b.push_u32_be(1)
+    b.push_bytes(setup)
+    b.push_bytes(data)
+    for d in iso {
+        b.push_u32_be(d.offset)
+        b.push_u32_be(d.length)
+        b.push_u32_be(d.actual)
+        b.push_u32_be(d.status.to_u32())
+    }
+    b
+}
+
+priv fn decode(b: std.bytes.Bytes) -> Submit fails { WireError } {
+    let head = b.view_range(0, URB_HEAD)
+    let extra = submit_extra(head)?
+    assert URB_HEAD + extra == b.len()
+    Submit.parse(head, b.view_range(URB_HEAD, b.len()))
+}
+
+test "a control submit decodes with its setup packet" {
+    let b = submit_bytes(5, DIR_IN, 0, [0x80, 6, 0, 1, 0, 0, 18, 0], [], [], 18)
+    let s = decode(b)?
+    assert s.header == Header { command: CMD_SUBMIT, seq: 5, devid: 0x0001_0001, direction: DIR_IN, ep: 0 }
+    assert s.length == 18 && s.start_frame == 77 && s.interval == 1
+    assert !s.is_iso()
+    assert s.data.is_empty()
+    assert Setup.parse(s.setup) == Setup { request_type: 0x80, request: 6, value: 0x0100, index: 0, length: 18 }
+}
+
+test "an iso OUT submit carries its data and packets" {
+    let data: Vec<u8> = []
+    for i in 0..384 { data.push((i % 251).to_u8()) }
+    let iso = [IsoDesc { offset: 0, length: 192 }, IsoDesc { offset: 192, length: 192 }]
+    let s = decode(submit_bytes(9, DIR_OUT, EP_OUT, [0, 0, 0, 0, 0, 0, 0, 0], data, iso, 384))?
+    assert s.is_iso() && s.packets == 2
+    assert s.data == data
+    assert s.iso == iso
+}
+
+test "an iso IN submit has no data, only packets" {
+    let iso = [IsoDesc { offset: 0, length: 196 }, IsoDesc { offset: 196, length: 196 }, IsoDesc { offset: 392, length: 196 }]
+    let b = submit_bytes(10, DIR_IN, EP_IN, [0, 0, 0, 0, 0, 0, 0, 0], [], iso, 588)
+    assert submit_extra(b.view_range(0, URB_HEAD))? == 48
+    let s = decode(b)?
+    assert s.data.is_empty() && s.iso == iso
+}
+
+test "oversized transfers and packet counts are refused" {
+    let big = submit_bytes(1, DIR_IN, EP_IN, [0, 0, 0, 0, 0, 0, 0, 0], [], [], 4 * 1024 * 1024 + 1)
+    let refused = try { let _ = submit_extra(big.view_range(0, URB_HEAD))?; "" } catch { WireError { what } => what }
+    assert refused == "transfer too large"
+    let many = std.bytes.Bytes.new()
+    push_head(mut many, CMD_SUBMIT, 1, DIR_IN, EP_IN)
+    for v in [0u32, 0, 0, 1025, 0, 0, 0] { many.push_u32_be(v) }
+    let refused2 = try { let _ = submit_extra(many)?; "" } catch { WireError { what } => what }
+    assert refused2 == "too many iso packets"
+}
+
+test "an unlink names its target" {
+    let b = std.bytes.Bytes.new()
+    push_head(mut b, CMD_UNLINK, 12, DIR_OUT, EP_OUT)
+    b.push_u32_be(11)
+    for _ in 0..6 { b.push_u32_be(0) }
+    assert b.len() == URB_HEAD
+    assert Header.parse(b).command == CMD_UNLINK
+    assert unlink_target(b) == 11
+}
+
+test "iso replies count failed packets" {
+    let iso = [IsoDesc { offset: 0, length: 4, status: ST_PIPE }, IsoDesc { offset: 4, length: 4, status: ST_PIPE }, IsoDesc { offset: 8, length: 4 }]
+    let r = ret_submit_iso(3, ST_PIPE, 0, 5, iso, [])
+    assert r.len() == 48 + 3 * 16
+    assert be_u32(r, 32) == 3
+    assert be_u32(r, 36) == 2
+    assert be_u32(r, 20).to_i32() == ST_PIPE
+}

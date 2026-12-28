@@ -1,0 +1,105 @@
+namespace usbip
+
+test "roundtrip and priming" {
+    let r = Ring.new(48000, 1024)
+    r.set_prime_frames(100)
+    let l = Vec.filled(50, 0.5f32)
+    let rr = Vec.filled(50, -0.5f32)
+    assert r.write_planar(l, rr) == 50
+    let ol = Vec.filled(10, 0.0f32)
+    let or = Vec.filled(10, 0.0f32)
+    // Not primed yet.
+    assert r.read_planar(mut ol.view_of_mut(), mut or.view_of_mut()) == 0
+    let _ = r.write_planar(l, rr)
+    assert r.read_planar(mut ol.view_of_mut(), mut or.view_of_mut()) == 10
+    assert ol[0] == 0.5 && or[9] == -0.5
+    assert r.take_min_fill() is .Some(90)
+    assert r.take_min_fill() is .None
+    // Drain and underrun.
+    let big = Vec.filled(200, 1.0f32)
+    let big2 = Vec.filled(200, 1.0f32)
+    assert r.read_planar(mut big.view_of_mut(), mut big2.view_of_mut()) == 90
+    assert big[89] == 0.5 && big[90] == 0.0 && big2[199] == 0.0
+    assert r.underruns() == 1
+    assert !r.is_primed()
+}
+
+test "interleaved frames wrap around the end" {
+    let r = Ring.new(48000, 8)
+    r.set_prime_frames(1)
+    let out = Vec.filled(10, 0.0f32)
+    for round in 0..7 {
+        let base = round.to_f32() * 10.0
+        let data: Vec<f32> = [base, base + 1.0, base + 2.0, base + 3.0, base + 4.0, base + 5.0, base + 6.0, base + 7.0, base + 8.0, base + 9.0]
+        assert r.write_interleaved(data) == 5
+        assert r.fill_frames() == 5 && r.free_frames() == 3
+        assert r.read_interleaved(mut out.view_of_mut()) == 5
+        assert out == data
+    }
+    assert r.underruns() == 0
+}
+
+test "a write that doesn't fit drops the rest" {
+    let r = Ring.new(48000, 4)
+    let data = Vec.filled(12, 0.25f32)
+    assert r.write_interleaved(data) == 4
+    assert r.overruns() == 1
+    assert r.write_interleaved(data) == 0
+    assert r.overruns() == 2
+    assert r.skip(3) == 3
+    assert r.fill_frames() == 1
+    assert r.skip(9) == 1
+    assert r.fill_frames() == 0
+}
+
+test "prime frames start at 5 ms and stay under half the ring" {
+    let r = Ring.new(48000, 1000)
+    assert r.prime_frames() == 240
+    r.set_prime_frames(900)
+    assert r.prime_frames() == 500
+    assert Ring.new(8000, 1000).prime_frames() == 64
+}
+
+test "one writer and one reader on different threads" {
+    let r = Ring.new(48000, 256)
+    r.set_prime_frames(1)
+    let total: u64 = 100_000
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        scope {
+            let w = fork { ring_writer(r, total) }
+            let got = ring_reader(r, total)
+            w.join_ok()
+            assert got == total
+        }
+    }
+}
+
+priv fn ring_writer(r: Ring, total: u64) needs { std.sys.Clock } {
+    let next: u64 = 0
+    let chunk: Vec<f32> = []
+    while next < total {
+        chunk.clear()
+        let n = std.num.min(37, total - next)
+        for i in 0..n {
+            chunk.push((next + i).to_f32())
+            chunk.push(-(next + i).to_f32())
+        }
+        if r.free_frames() >= n { next += r.write_interleaved(chunk) } else { std.sys.Clock.sleep(std.time.nanos(10_000)) }
+    }
+}
+
+/// Reads until `total` frames came through in order; returns how many did.
+priv fn ring_reader(r: Ring, total: u64) -> u64 needs { std.sys.Clock } {
+    let seen: u64 = 0
+    while seen < total {
+        let want = std.num.min(29, r.fill_frames())
+        if want == 0 { std.sys.Clock.sleep(std.time.nanos(10_000)); continue }
+        let out = Vec.filled(want * 2, 0.0f32)
+        let n = r.read_interleaved(mut out.view_of_mut())
+        for f in 0..n {
+            if out[f * 2] != (seen + f).to_f32() || out[f * 2 + 1] != -(seen + f).to_f32() { return seen + f }
+        }
+        seen += n
+    }
+    seen
+}

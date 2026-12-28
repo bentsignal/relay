@@ -1,0 +1,194 @@
+/// USB/IP wire protocol (version 1.1.1). All integers are big-endian.
+namespace usbip
+
+pub const VERSION: u16 = 0x0111
+pub const OP_REQ_DEVLIST: u16 = 0x8005
+pub const OP_REP_DEVLIST: u16 = 0x0005
+pub const OP_REQ_IMPORT: u16 = 0x8003
+pub const OP_REP_IMPORT: u16 = 0x0003
+
+pub const CMD_SUBMIT: u32 = 1
+pub const CMD_UNLINK: u32 = 2
+pub const RET_SUBMIT: u32 = 3
+pub const RET_UNLINK: u32 = 4
+
+pub const DIR_OUT: u32 = 0
+pub const DIR_IN: u32 = 1
+
+pub const SPEED_FULL: u32 = 2
+
+/// Sent as `number_of_packets` for non-isochronous URBs.
+pub const NO_ISO: u32 = 0xffff_ffff
+
+pub const ST_OK: i32 = 0
+pub const ST_PIPE: i32 = -32
+pub const ST_CONNRESET: i32 = -104
+pub const ST_INVAL: i32 = -22
+
+/// Every URB command starts with 48 bytes: the 20-byte header and 28 bytes that depend on the
+/// command. A submit may be followed by OUT data and isochronous packet descriptors.
+pub const URB_HEAD: u64 = 48
+
+/// The other side sent something we can't take.
+@derive(Eq, Show)
+pub struct WireError {
+    pub what: str
+}
+
+pub fn be_u16(b: [u8], at: u64) -> u16 { b[at].to_u16() << 8 | b[at + 1].to_u16() }
+
+pub fn be_u32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() << 24 | b[at + 1].to_u32() << 16 | b[at + 2].to_u32() << 8 | b[at + 3].to_u32()
+}
+
+pub fn le_u16(b: [u8], at: u64) -> u16 { b[at].to_u16() | b[at + 1].to_u16() << 8 }
+
+@derive(Copy, Eq, Show)
+pub struct Header {
+    pub command: u32
+    pub seq: u32
+    pub devid: u32
+    pub direction: u32
+    pub ep: u32
+}
+
+/// Reads the header from the first 20 bytes of `b`.
+pub fn Header.parse(b: [u8]) -> Header {
+    Header { command: be_u32(b, 0), seq: be_u32(b, 4), devid: be_u32(b, 8), direction: be_u32(b, 12), ep: be_u32(b, 16) }
+}
+
+@derive(Copy, Eq, Show)
+pub struct IsoDesc {
+    pub offset: u32
+    pub length: u32
+    pub actual: u32 = 0
+    pub status: i32 = 0
+}
+
+@derive(Eq, Show)
+pub struct Submit {
+    pub header: Header
+    pub flags: u32 = 0
+    pub length: u32 = 0
+    pub start_frame: u32 = 0
+    pub packets: u32 = NO_ISO
+    pub interval: u32 = 0
+    pub setup: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    /// OUT payload.
+    pub data: Vec<u8> = []
+    pub iso: Vec<IsoDesc> = []
+}
+
+pub fn Submit.is_iso(s: Submit) -> bool { s.packets != NO_ISO && s.packets != 0 }
+
+/// How many bytes follow a CMD_SUBMIT's 48-byte head: OUT data, then 16 bytes per iso packet.
+pub fn submit_extra(head: [u8]) -> u64 fails { WireError } {
+    let h = Header.parse(head)
+    let length = be_u32(head, 24)
+    let packets = be_u32(head, 32)
+    if length > 4 * 1024 * 1024 { fail WireError { what: "transfer too large" } }
+    let n: u64 = if h.direction == DIR_OUT { length.to_u64() } else { 0 }
+    if packets != NO_ISO && packets != 0 {
+        if packets > 1024 { fail WireError { what: "too many iso packets" } }
+        n += packets.to_u64() * 16
+    }
+    n
+}
+
+/// Decodes a CMD_SUBMIT from its head and the `submit_extra` bytes after it.
+pub fn Submit.parse(head: [u8], extra: [u8]) -> Submit {
+    let header = Header.parse(head)
+    let length = be_u32(head, 24)
+    let packets = be_u32(head, 32)
+    let setup: Vec<u8> = []
+    for i in 40..48 { setup.push(head[i]) }
+    let data: Vec<u8> = []
+    let at: u64 = 0
+    if header.direction == DIR_OUT && length > 0 {
+        data = extra[0..length.to_u64()].to_vec()
+        at = length.to_u64()
+    }
+    let iso: Vec<IsoDesc> = []
+    if packets != NO_ISO && packets != 0 {
+        for i in 0..packets.to_u64() {
+            let p = at + i * 16
+            iso.push(IsoDesc { offset: be_u32(extra, p), length: be_u32(extra, p + 4), actual: be_u32(extra, p + 8), status: be_u32(extra, p + 12).to_i32() })
+        }
+    }
+    Submit {
+        header
+        flags: be_u32(head, 20)
+        length
+        start_frame: be_u32(head, 28)
+        packets
+        interval: be_u32(head, 36)
+        setup
+        data
+        iso
+    }
+}
+
+/// The seqnum a CMD_UNLINK cancels.
+pub fn unlink_target(head: [u8]) -> u32 { be_u32(head, 20) }
+
+priv fn reply_head(mut out: std.bytes.Bytes, command: u32, seq: u32) {
+    out.push_u32_be(command)
+    out.push_u32_be(seq)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+}
+
+priv fn submit_reply(seq: u32, status: i32, actual: u32, start_frame: u32, n: u32, errors: u32, data: [u8], iso: [IsoDesc]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(48 + data.len() + iso.len() * 16)
+    reply_head(mut out, RET_SUBMIT, seq)
+    out.push_u32_be(status.to_u32())
+    out.push_u32_be(actual)
+    out.push_u32_be(start_frame)
+    out.push_u32_be(n)
+    out.push_u32_be(errors)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_bytes(data)
+    for d in iso {
+        out.push_u32_be(d.offset)
+        out.push_u32_be(d.length)
+        out.push_u32_be(d.actual)
+        out.push_u32_be(d.status.to_u32())
+    }
+    out
+}
+
+/// Encodes a RET_SUBMIT for a non-isochronous URB. Reply headers carry zero devid/direction/ep.
+pub fn ret_submit(seq: u32, status: i32, actual: u32, start_frame: u32, data: [u8]) -> std.bytes.Bytes {
+    let none: Vec<IsoDesc> = []
+    submit_reply(seq, status, actual, start_frame, NO_ISO, 0, data, none)
+}
+
+/// Encodes a RET_SUBMIT for an isochronous URB, with one descriptor per packet.
+pub fn ret_submit_iso(seq: u32, status: i32, actual: u32, start_frame: u32, iso: [IsoDesc], data: [u8]) -> std.bytes.Bytes {
+    let errors: u32 = 0
+    for d in iso { if d.status != 0 { errors += 1 } }
+    submit_reply(seq, status, actual, start_frame, iso.len().to_u32(), errors, data, iso)
+}
+
+pub fn ret_unlink(seq: u32, status: i32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(48)
+    reply_head(mut out, RET_UNLINK, seq)
+    out.push_u32_be(status.to_u32())
+    for _ in 0..6 { out.push_u32_be(0) }
+    out
+}
+
+pub fn op_header(mut out: std.bytes.Bytes, code: u16, status: u32) {
+    out.push_u16_be(VERSION)
+    out.push_u16_be(code)
+    out.push_u32_be(status)
+}
+
+/// Writes `s` into a NUL-padded field of `n` bytes, always leaving room for one NUL.
+pub fn fixed_str(mut out: std.bytes.Bytes, s: str, n: u64) {
+    let len = std.num.min(s.len(), n - 1)
+    for i in 0..len { out.push_byte(s.byte(i)) }
+    for _ in len..n { out.push_byte(0) }
+}

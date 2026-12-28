@@ -1,0 +1,187 @@
+/// Lock-free stereo audio rings between the USB/IP threads and the engine.
+///
+/// A ring carries interleaved stereo `f32` frames from one producer thread to one consumer
+/// thread, each on its own clock. The engine's mixer corrects the drift. The calls and their
+/// meaning are those of `relay-mixer`'s pipes (`PipeWriter`/`PipeReader`): a reader primes
+/// before it starts, reads always fill their output (silence where nothing has arrived) and
+/// count an underrun when short, and a write that doesn't fit drops the rest and counts an
+/// overrun.
+///
+/// Keep to one writer and one reader at a time; both only borrow the ring.
+namespace usbip
+
+pub struct Ring {
+    pub rate: u32
+    /// `capacity * 2` samples, each an `f32`'s bits.
+    priv cells: Vec<Atomic<u32>>
+    /// Frames.
+    priv capacity: u64
+    /// Samples written and read since the start; their difference is what is buffered.
+    priv written: Atomic<u64>
+    priv taken: Atomic<u64>
+    priv underruns: Atomic<u32>
+    priv overruns: Atomic<u32>
+    /// Smallest fill observed right after a read since the last `take_min_fill`.
+    priv min_fill: Atomic<u32>
+    /// Frames that must be buffered before reading starts (or restarts after an underrun).
+    priv prime_frames: Atomic<u32>
+    /// Largest single read seen, used to size `prime_frames`.
+    priv max_read: Atomic<u32>
+    priv primed: Atomic<bool>
+}
+
+/// A ring holding up to `capacity_frames` stereo frames at `rate` Hz.
+pub fn Ring.new(rate: u32, capacity_frames: u64) -> Ring {
+    Ring {
+        rate
+        cells: Vec.zeroed_atomic_u32(capacity_frames * 2)
+        capacity: capacity_frames
+        written: Atomic.new(0u64)
+        taken: Atomic.new(0u64)
+        underruns: Atomic.new(0u32)
+        overruns: Atomic.new(0u32)
+        min_fill: Atomic.new(std.u32.MAX)
+        prime_frames: Atomic.new(std.num.max(rate / 200, 64))
+        max_read: Atomic.new(0u32)
+        primed: Atomic.new(false)
+    }
+}
+
+pub fn Ring.capacity(r: Ring) -> u32 { r.capacity.to_u32() }
+pub fn Ring.underruns(r: Ring) -> u32 { r.underruns.load(.Relaxed) }
+pub fn Ring.overruns(r: Ring) -> u32 { r.overruns.load(.Relaxed) }
+pub fn Ring.max_read(r: Ring) -> u32 { r.max_read.load(.Relaxed) }
+pub fn Ring.prime_frames(r: Ring) -> u32 { r.prime_frames.load(.Relaxed) }
+pub fn Ring.set_prime_frames(r: Ring, frames: u32) { r.prime_frames.store(std.num.min(frames, r.capacity.to_u32() / 2), .Relaxed) }
+pub fn Ring.is_primed(r: Ring) -> bool { r.primed.load(.Relaxed) }
+
+/// The minimum post-read fill since the last call, if any read happened.
+pub fn Ring.take_min_fill(r: Ring) -> Option<u32> {
+    let v = r.min_fill.swap(std.u32.MAX, .Relaxed)
+    if v == std.u32.MAX { .None } else { .Some(v) }
+}
+
+/// Frames buffered.
+pub fn Ring.fill_frames(r: Ring) -> u64 { (r.written.load(.Acquire) - r.taken.load(.Acquire)) / 2 }
+
+/// Frames that can be written without dropping any.
+pub fn Ring.free_frames(r: Ring) -> u64 { r.capacity - r.fill_frames() }
+
+// ------------------------------------------------------------------ Writer side
+
+/// Writes interleaved stereo frames. Returns frames written; the rest is dropped.
+pub fn Ring.write_interleaved(r: Ring, data: [f32]) -> u64 {
+    let frames = data.len() / 2
+    let n = std.num.min(frames, r.free_frames())
+    if n < frames { let _ = r.overruns.fetch_add(1, .Relaxed) }
+    if n == 0 { return 0 }
+    let cells: [Atomic<u32>] = r.cells.view_of()
+    let size = r.capacity * 2
+    let w = r.written.load(.Relaxed)
+    for i in 0..n * 2 { cells[(w + i) % size].store(data[i].to_bits(), .Relaxed) }
+    r.written.store(w + n * 2, .Release)
+    n
+}
+
+/// Writes planar stereo frames. Returns frames written.
+pub fn Ring.write_planar(r: Ring, left: [f32], right: [f32]) -> u64 {
+    let frames = std.num.min(left.len(), right.len())
+    let n = std.num.min(frames, r.free_frames())
+    if n < frames { let _ = r.overruns.fetch_add(1, .Relaxed) }
+    if n == 0 { return 0 }
+    let cells: [Atomic<u32>] = r.cells.view_of()
+    let size = r.capacity * 2
+    let w = r.written.load(.Relaxed)
+    for f in 0..n {
+        cells[(w + f * 2) % size].store(left[f].to_bits(), .Relaxed)
+        cells[(w + f * 2 + 1) % size].store(right[f].to_bits(), .Relaxed)
+    }
+    r.written.store(w + n * 2, .Release)
+    n
+}
+
+// ------------------------------------------------------------------ Reader side
+
+/// Discards up to `frames` buffered frames.
+pub fn Ring.skip(r: Ring, frames: u64) -> u64 {
+    let n = std.num.min(frames, r.fill_frames())
+    let _ = r.taken.fetch_add(n * 2, .Release)
+    n
+}
+
+priv fn note_read(r: Ring, wanted: u64, fill_after: u64) {
+    if wanted.to_u32() > r.max_read.load(.Relaxed) { r.max_read.store(wanted.to_u32(), .Relaxed) }
+    // Only the reader lowers it, so a plain compare and store is enough.
+    if fill_after.to_u32() < r.min_fill.load(.Relaxed) { r.min_fill.store(fill_after.to_u32(), .Relaxed) }
+}
+
+/// Checks the priming gate. Returns false if the reader should output silence.
+priv fn gate(r: Ring, wanted: u64) -> bool {
+    if r.primed.load(.Relaxed) { return true }
+    let threshold = std.num.max(r.prime_frames.load(.Relaxed).to_u64(), wanted)
+    if r.fill_frames() >= threshold {
+        r.primed.store(true, .Relaxed)
+        // Reset drift measurement so priming doesn't look like excess.
+        r.min_fill.store(std.u32.MAX, .Relaxed)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn underrun(r: Ring) {
+    let _ = r.underruns.fetch_add(1, .Relaxed)
+    r.primed.store(false, .Relaxed)
+}
+
+/// Reads interleaved stereo frames into `out` (length = frames * 2). Always fills `out`
+/// completely (silence where no data is available) and returns the number of real frames read.
+pub fn Ring.read_interleaved(r: Ring, mut out: [f32]) -> u64 {
+    let wanted = out.len() / 2
+    if !gate(r, wanted) {
+        for x in mut out { x = 0.0 }
+        return 0
+    }
+    let avail = r.fill_frames()
+    let n = std.num.min(wanted, avail)
+    let cells: [Atomic<u32>] = r.cells.view_of()
+    let size = r.capacity * 2
+    let t = r.taken.load(.Relaxed)
+    for i in 0..n * 2 { out[i] = std.f32.from_bits(cells[(t + i) % size].load(.Relaxed)) }
+    r.taken.store(t + n * 2, .Release)
+    if n < wanted {
+        for i in n * 2..out.len() { out[i] = 0.0 }
+        underrun(r)
+    }
+    note_read(r, wanted, avail - n)
+    n
+}
+
+/// Reads planar stereo. Same semantics as `read_interleaved`.
+pub fn Ring.read_planar(r: Ring, mut left: [f32], mut right: [f32]) -> u64 {
+    let wanted = std.num.min(left.len(), right.len())
+    if !gate(r, wanted) {
+        for x in mut left { x = 0.0 }
+        for x in mut right { x = 0.0 }
+        return 0
+    }
+    let avail = r.fill_frames()
+    let n = std.num.min(wanted, avail)
+    let cells: [Atomic<u32>] = r.cells.view_of()
+    let size = r.capacity * 2
+    let t = r.taken.load(.Relaxed)
+    for f in 0..n {
+        left[f] = std.f32.from_bits(cells[(t + f * 2) % size].load(.Relaxed))
+        right[f] = std.f32.from_bits(cells[(t + f * 2 + 1) % size].load(.Relaxed))
+    }
+    r.taken.store(t + n * 2, .Release)
+    if n < wanted {
+        for f in n..wanted {
+            left[f] = 0.0
+            right[f] = 0.0
+        }
+        underrun(r)
+    }
+    note_read(r, wanted, avail - n)
+    n
+}

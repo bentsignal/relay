@@ -1,0 +1,283 @@
+/// One virtual device and what its URBs do, apart from the sockets (`server.blood`).
+///
+/// Control transfers are answered at once. Isochronous URBs are given a slot on a per-endpoint
+/// timeline (1 ms per packet) and completed when their slot ends, which is what paces Windows'
+/// audio engine. Playback (OUT) audio is handed to the engine as soon as it arrives rather than
+/// at completion, which removes the host's URB queue from the latency.
+namespace usbip
+
+priv const MS: u64 = 1_000_000
+
+/// Live counters for one device, shown in the UI's details view.
+pub struct DeviceStats {
+    pub connected: Atomic<bool>
+    pub playback_active: Atomic<bool>
+    pub capture_active: Atomic<bool>
+    pub out_packets: Atomic<u64>
+    pub in_packets: Atomic<u64>
+    pub sessions: Atomic<u32>
+}
+
+/// `DeviceStats` read at one moment.
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub connected: bool
+    pub playback_active: bool
+    pub capture_active: bool
+    pub out_packets: u64
+    pub in_packets: u64
+    pub sessions: u32
+}
+
+pub fn DeviceStats.read(s: DeviceStats) -> Stats {
+    Stats {
+        connected: s.connected.load(.Relaxed)
+        playback_active: s.playback_active.load(.Relaxed)
+        capture_active: s.capture_active.load(.Relaxed)
+        out_packets: s.out_packets.load(.Relaxed)
+        in_packets: s.in_packets.load(.Relaxed)
+        sessions: s.sessions.load(.Relaxed)
+    }
+}
+
+priv fn DeviceStats.new() -> DeviceStats {
+    DeviceStats {
+        connected: Atomic.new(false)
+        playback_active: Atomic.new(false)
+        capture_active: Atomic.new(false)
+        out_packets: Atomic.new(0u64)
+        in_packets: Atomic.new(0u64)
+        sessions: Atomic.new(0u32)
+    }
+}
+
+pub struct Device {
+    pub name: str
+    pub busid: str
+    pub number: u32
+    pub desc: Descriptors
+    /// Apps -> Relay: the device writes what apps play, the engine reads it.
+    pub playback: Ring
+    /// Relay -> apps: the engine writes what the line input records, the device reads it.
+    pub capture: Ring
+    pub stats: DeviceStats
+    /// USB state (see `UsbState`). Only the session that claimed the device changes it.
+    priv configuration: Atomic<u8>
+    priv playback_alt: Atomic<u8>
+    priv capture_alt: Atomic<u8>
+    /// Exactly one import may be active at a time.
+    priv claimed: Atomic<bool>
+    priv flush_capture: Atomic<bool>
+}
+
+/// Device `index` (from 0) is bus ID `1-<index + 1>`. Each ring holds half a second.
+pub fn Device.new(index: u64, id: Identity) -> Device {
+    Device {
+        name: id.product.clone()
+        busid: "1-${index + 1}"
+        number: (index + 1).to_u32()
+        desc: Descriptors.new(id)
+        playback: Ring.new(RATE, RATE.to_u64() / 2)
+        capture: Ring.new(RATE, RATE.to_u64() / 2)
+        stats: DeviceStats.new()
+        configuration: Atomic.new(0u8)
+        playback_alt: Atomic.new(0u8)
+        capture_alt: Atomic.new(0u8)
+        claimed: Atomic.new(false)
+        flush_capture: Atomic.new(true)
+    }
+}
+
+pub fn Device.usb(d: Device) -> UsbState {
+    UsbState { configuration: d.configuration.load(.Relaxed), playback_alt: d.playback_alt.load(.Relaxed), capture_alt: d.capture_alt.load(.Relaxed) }
+}
+
+priv fn Device.set_usb(d: Device, st: UsbState) {
+    d.configuration.store(st.configuration, .Relaxed)
+    d.playback_alt.store(st.playback_alt, .Relaxed)
+    d.capture_alt.store(st.capture_alt, .Relaxed)
+}
+
+/// Takes the device for one import; false if another import has it.
+pub fn Device.claim(d: Device) -> bool { !d.claimed.swap(true, .AcqRel) }
+
+/// Ends an import: the device looks unplugged until the next one.
+pub fn Device.release(d: Device) {
+    d.stats.connected.store(false, .Relaxed)
+    d.stats.playback_active.store(false, .Relaxed)
+    d.stats.capture_active.store(false, .Relaxed)
+    d.set_usb(UsbState {})
+    d.claimed.store(false, .Release)
+}
+
+/// Drops line-input audio that queued up while nobody was listening, at the next completion.
+pub fn Device.flush_capture(d: Device) { d.flush_capture.store(true, .Relaxed) }
+
+/// An isochronous URB waiting for the end of its slot.
+@derive(Eq, Show)
+pub struct Pending {
+    pub seq: u32
+    pub ep: u32
+    /// `std.sys.Clock` nanoseconds.
+    pub deadline: u64 = 0
+    pub start_frame: u32
+    pub iso: Vec<IsoDesc>
+    /// For OUT: total length to acknowledge.
+    pub out_len: u32 = 0
+}
+
+/// What to do with a submitted URB.
+pub enum Urb {
+    /// Send this now.
+    Reply(std.bytes.Bytes)
+    /// Complete it on the timeline (`Queues.schedule`).
+    Later(Pending)
+}
+
+/// Handles a CMD_SUBMIT.
+pub fn Device.submit(d: Device, move sub: Submit) -> Urb needs { std.Log } {
+    let h = sub.header
+    if h.ep == 0 { return .Reply(d.control_urb(sub)) }
+    let valid = (h.ep == EP_OUT && h.direction == DIR_OUT) || (h.ep == EP_IN && h.direction == DIR_IN)
+    if !valid || !sub.is_iso() {
+        if !sub.is_iso() { return .Reply(ret_submit(h.seq, ST_PIPE, 0, sub.start_frame, [])) }
+        let iso: Vec<IsoDesc> = []
+        for x in sub.iso { iso.push(IsoDesc { actual: 0, status: ST_PIPE, ..x }) }
+        return .Reply(ret_submit_iso(h.seq, ST_PIPE, 0, sub.start_frame, iso, []))
+    }
+    let Submit { iso, data, start_frame, .. } = move sub
+    let out_len: u32 = 0
+    if h.direction == DIR_OUT {
+        // Deliver playback audio now; acknowledge on the timeline.
+        let active = d.playback_alt.load(.Relaxed) == 1
+        let pcm: Vec<f32> = Vec.with_capacity(data.len() / SUBSLOT)
+        for x in mut iso {
+            let start = x.offset.to_u64()
+            let end = std.num.min(start + x.length.to_u64(), data.len())
+            if start < end && active {
+                // Whole samples only.
+                for i in 0..(end - start) / 2 {
+                    let p = start + i * 2
+                    pcm.push((data[p].to_u16() | data[p + 1].to_u16() << 8).to_i16().to_f32() / 32768.0)
+                }
+            }
+            x.actual = x.length
+            x.status = ST_OK
+            out_len += x.length
+        }
+        if !pcm.is_empty() {
+            let _ = d.playback.write_interleaved(pcm)
+            let _ = d.stats.out_packets.fetch_add(iso.len(), .Relaxed)
+        }
+    }
+    .Later(Pending { seq: h.seq, ep: h.ep, start_frame, iso, out_len })
+}
+
+priv fn Device.control_urb(d: Device, sub: Submit) -> std.bytes.Bytes needs { std.Log } {
+    let h = sub.header
+    let setup = Setup.parse(sub.setup)
+    let prev = d.usb()
+    let st = prev
+    let result = control(d.desc, mut st, setup)
+    d.set_usb(st)
+    if st.playback_alt != prev.playback_alt || st.capture_alt != prev.capture_alt {
+        std.Log.log(.Info, "usbip", "interface change: playback ${st.playback_alt}, capture ${st.capture_alt}")
+    }
+    if setup.request_type & 0x60 != 0 {
+        std.Log.log(.Debug, "usbip", "class request: rt ${setup.request_type} req ${setup.request} value ${setup.value} index ${setup.index}")
+    }
+    d.stats.playback_active.store(st.playback_alt == 1, .Relaxed)
+    d.stats.capture_active.store(st.capture_alt == 1, .Relaxed)
+    if st.capture_alt == 1 && prev.capture_alt != 1 { d.flush_capture() }
+    match result {
+        .Data(v) => ret_submit(h.seq, ST_OK, v.len().to_u32(), 0, v)
+        .Ack => ret_submit(h.seq, ST_OK, if h.direction == DIR_OUT { sub.data.len().to_u32() } else { 0 }, 0, [])
+        .Stall => ret_submit(h.seq, ST_PIPE, 0, 0, [])
+    }
+}
+
+/// Completes a URB whose slot has ended.
+pub fn Device.complete(d: Device, move p: Pending) -> std.bytes.Bytes needs { std.Log } {
+    if p.ep == EP_OUT { return ret_submit_iso(p.seq, ST_OK, p.out_len, p.start_frame, p.iso, []) }
+    // Capture: fill each packet with 48 frames of the newest line-input audio.
+    let Pending { seq, start_frame, iso, .. } = move p
+    let frames = FRAMES_PER_MS
+    let per_packet = frames * FRAME_BYTES
+    let active = d.capture_alt.load(.Relaxed) == 1
+    let floats = Vec.filled(frames * 2 * iso.len(), 0.0f32)
+    if active {
+        if d.flush_capture.swap(false, .Relaxed) {
+            // Discard audio queued while nobody was listening; keep ~10 ms.
+            let fill = d.capture.fill_frames()
+            let _ = d.capture.skip(fill - std.num.min(fill, 480))
+        }
+        let _ = d.capture.read_interleaved(mut floats.view_of_mut())
+    }
+    let data = std.bytes.Bytes.with_capacity(per_packet * iso.len())
+    for i in 0..iso.len() {
+        let n = std.num.min(per_packet, iso[i].length.to_u64())
+        let first = i * frames * 2
+        for k in 0..n / 2 {
+            let v = (std.num.clamp(floats[first + k], -1.0, 1.0) * 32767.0).to_i16()
+            data.push_u16_le(v.to_u16())
+        }
+        iso[i].actual = n.to_u32()
+        iso[i].status = ST_OK
+    }
+    let count = iso.len()
+    let n = d.stats.in_packets.fetch_add(count, .Relaxed)
+    if n / 1000 != (n + count) / 1000 && std.Log.enabled(.Debug, "usbip") {
+        let peak: f32 = 0.0
+        for s in floats { peak = std.num.max(peak, std.f32.abs(s)) }
+        std.Log.log(.Debug, "usbip", "capture completion: packets $count, fill ${d.capture.fill_frames()}, underruns ${d.capture.underruns()}, primed ${d.capture.is_primed()}, peak $peak")
+    }
+    ret_submit_iso(seq, ST_OK, data.len().to_u32(), start_frame, iso, data)
+}
+
+/// URBs waiting on one connection's timeline.
+pub struct Queues {
+    pub pending: Vec<Pending> = []
+    /// Where each endpoint's timeline ends.
+    pub slot_out: Option<u64> = .None
+    pub slot_in: Option<u64> = .None
+    pub closed: bool = false
+}
+
+/// Gives `p` the next slot on its endpoint's timeline, one millisecond per packet. A timeline
+/// that has fallen more than 20 ms behind catches up, and one idle for 250 ms starts over now.
+pub fn Queues.schedule(mut q: Queues, move p: Pending, now: u64) {
+    let slot = if p.ep == EP_OUT { q.slot_out } else { q.slot_in }
+    let base = now
+    if slot is .Some(t) && now - std.num.min(now, t) < 250 * MS { base = std.num.max(t, now - std.num.min(now, 20 * MS)) }
+    p.deadline = base + p.iso.len() * MS
+    if p.ep == EP_OUT { q.slot_out = .Some(p.deadline) } else { q.slot_in = .Some(p.deadline) }
+    q.pending.push(p)
+}
+
+/// Takes every URB whose slot has ended, oldest first.
+pub fn Queues.take_due(mut q: Queues, now: u64) -> Vec<Pending> {
+    let due: Vec<Pending> = []
+    let keep: Vec<Pending> = []
+    for p in move std.mem.take(mut q.pending) {
+        if p.deadline <= now { due.push(p) } else { keep.push(p) }
+    }
+    q.pending = keep
+    due
+}
+
+/// The earliest deadline across endpoints.
+pub fn Queues.next_deadline(q: Queues) -> Option<u64> {
+    let next: Option<u64> = .None
+    for p in q.pending {
+        if next is .Some(t) && t <= p.deadline { continue }
+        next = .Some(p.deadline)
+    }
+    next
+}
+
+/// Cancels a waiting URB; false if it already completed.
+pub fn Queues.unlink(mut q: Queues, seq: u32) -> bool {
+    let before = q.pending.len()
+    q.pending.retain { p => p.seq != seq }
+    q.pending.len() != before
+}

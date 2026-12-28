@@ -1,0 +1,95 @@
+/// Manual test: plugs in a "Relay Test" device, plays a tone into its line input and prints the
+/// level of whatever apps play to its speaker.
+///
+///     blood run usbip.serve.main -- [seconds]
+///
+/// `PRODUCT` and `SERIAL` rename the device, `TONE` sets the tone's pitch in Hz.
+namespace usbip.serve
+
+/// Prints log lines at `Info` and above.
+priv layer Print: std.Log needs { std.sys.Stdio } {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level.severity() >= std.log.Level.Info.severity() }
+    fn emit(level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        std.sys.Stdio.eprintln("${level.as_str()} $target: $msg")
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        provide { Print } { run() }
+    }
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$s\n")) }
+
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Env, std.sys.Stdio, std.Log, std.tasks.Tasks } {
+    let args = std.os.args()
+    let secs: u64 = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 30 } else { 30 }
+    say("driver installed: ${usbip.driver_installed()}, running: ${usbip.driver_running()}")
+    let id = usbip.Identity {
+        product: std.sys.Env.var("PRODUCT") ?? "Relay Test"
+        serial: std.sys.Env.var("SERIAL") ?? "RELAY-TEST-1"
+        product_id: 0x0001
+        mic_terminal: usbip.mic_terminal_type()
+    }
+    let va = usbip.VirtualAudio.start(usbip.DEFAULT_PORT, [id])
+    say("client found: ${va.client_found()}")
+    let listener = try { usbip.listen(va.port)? } catch { std.sys.IoError { kind, .. } => { say("listen failed: $kind"); return 1 } }
+    defer std.sys.Net.close_quiet(move listener)
+    let code: u8 = 0
+    scope {
+        let server = fork { va.serve(listener) }
+        let attached = try { va.attach_all()?; true } catch { usbip.AttachError { why } => { say("attach failed: $why"); false } }
+        if attached { play(va, secs) } else { code = 1 }
+        va.detach_all()
+        va.stop()
+        server.join_ok()
+    }
+    code
+}
+
+/// Feeds the line input a tone at real time and prints the speaker's level once a second.
+priv fn play(va: usbip.VirtualAudio, secs: u64) needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let mic: view usbip.Ring = va.connect_capture(0)
+    let speaker: view usbip.Ring = va.connect_playback(0)
+    let tone = (std.num.parse_f64(std.sys.Env.var("TONE") ?? "440") ?? 440.0).to_f32()
+    let start = std.sys.Clock.now()
+    let phase: f32 = 0.0
+    let written: u64 = 0
+    let buf = Vec.filled(960, 0.0f32)
+    let out_l = Vec.filled(480, 0.0f32)
+    let out_r = Vec.filled(480, 0.0f32)
+    let last_print = start
+    let peak: f32 = 0.0
+    while std.sys.Clock.now() - start < secs * 1_000_000_000 {
+        // Produce line-input audio at real time.
+        let due = (std.sys.Clock.now() - start) * 48 / 1_000_000
+        while written + 480 <= due + 960 {
+            for f in 0..480 {
+                let s = std.f32.sin(phase * 6.2831855) * 0.3
+                phase += tone / 48000.0
+                if phase >= 1.0 { phase -= 1.0 }
+                buf[f * 2] = s
+                buf[f * 2 + 1] = s
+            }
+            let _ = mic.write_interleaved(buf)
+            written += 480
+        }
+        while speaker.fill_frames() >= 480 {
+            let _ = speaker.read_planar(mut out_l.view_of_mut(), mut out_r.view_of_mut())
+            for s in out_l { peak = std.num.max(peak, std.f32.abs(s)) }
+            for s in out_r { peak = std.num.max(peak, std.f32.abs(s)) }
+        }
+        if std.sys.Clock.now() - last_print > 1_000_000_000 {
+            let s = va.stats(0)
+            say("connected=${s.connected} play=${s.playback_active} cap=${s.capture_active} out_pkts=${s.out_packets} in_pkts=${s.in_packets} playback_peak=$peak mic_free=${mic.free_frames()} mic_underruns=${mic.underruns()}")
+            peak = 0.0
+            last_print = std.sys.Clock.now()
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
