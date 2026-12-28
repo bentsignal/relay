@@ -5,6 +5,8 @@ namespace win
 @target(os: "windows")
 pub shareable extern service Spawn {
     fn create_process(app: u64, @ptr mut line: [u16], pa: u64, ta: u64, inherit: i32, flags: u32, env: u64, dir: u64, startup: u64, info: u64) -> i32 = "CreateProcessW";
+    fn set_env(@ptr name: [u16], @ptr value: [u16]) -> i32 = "SetEnvironmentVariableW";
+    fn command_line() -> u64 = "GetCommandLineW";
 }
 
 /// CREATE_NO_WINDOW
@@ -33,6 +35,22 @@ pub fn run_hidden(line: str, ms: u32) -> Ran needs { Os, Spawn, std.Unsafe } {
     let code: u32 = 0
     let _ = Api.exit_code(process, mut code)
     .Exited { code }
+}
+
+/// Starts this program again, with the same command line and `name` set to `value` in its environment, and
+/// doesn't wait for it. False when it couldn't.
+pub fn restart_with_env(name: str, value: str) -> bool needs { Os, Spawn, std.Unsafe } {
+    if Spawn.set_env(wide(name).view_of(), wide(value).view_of()) == 0 { return false }
+    let startup = zalloc(104)
+    defer Api.mem_free(startup)
+    wr32(startup, 0, 104)
+    let info = zalloc(24)
+    defer Api.mem_free(info)
+    let text = wide(narrow_at(Spawn.command_line()))
+    if Spawn.create_process(0, mut text.view_of_mut(), 0, 0, 0, 0, 0, 0, startup, info) == 0 { return false }
+    let _ = Api.close(rd64(info, 0))
+    let _ = Api.close(rd64(info, 8))
+    true
 }
 
 /// `s` quoted for a command line, when it needs to be.

@@ -7,9 +7,11 @@
 namespace engine
 
 pub const VERSION: str = "0.2.0"
+/// How many tasks may run at once: streams, the mixer, the network and the window link.
+priv const TASK_SLOTS: u32 = 96
 
 pub fn main() -> u8 {
-    provide { std.Unsafe } { provide { win.Api, win.Call, Proc, std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { win.Api, win.Call, win.Spawn, Proc, std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         let first = if args.len() > 0 { args[0].clone() } else { "" }
         // The installer runs the program around installs and expects it to finish at once.
@@ -24,6 +26,10 @@ pub fn main() -> u8 {
             return 0
         }
         if first == "quit" { return if ask(ASK_QUIT) { 0 } else { 1 } }
+        // Every audio stream and the mixer wait inside Windows, and each such wait holds one of Blood's task
+        // slots, of which there are only as many as processors. The slot count is read as the program starts,
+        // so the engine starts itself again with more.
+        if std.sys.Env.var_non_empty("BLOOD_THREADS").is_none() && win.restart_with_env("BLOOD_THREADS", "${TASK_SLOTS}") { return 0 }
         // One engine per user. The handle stays open until the process ends.
         let _ = win.Api.create_mutex(0, 1, win.wide("Local\\${class_name()}").view_of())
         if win.Api.last_error() == 183 {
