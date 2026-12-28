@@ -31,10 +31,12 @@ One folder per package at the top of the repository (`workspace.blood` lists the
 | --- | --- | --- |
 | `dsp` | `relay-dsp` | EQ, dynamics, meters, gain smoothing, resampler. Pure, tested. |
 | `mixer` | `relay-mixer` | Graph, clock bridges, pipes between threads. Pure, tested. |
-| `proto` | `relay-proto`, `relay-ipc` | Engine and window messages, and their framing. |
+| `proto` | `relay-proto` | Engine and window messages, and their framing. |
+| `ipc` | `relay-ipc` | The loopback link between the window and the engine. |
 | `usbip` | `relay-usbip` | The USB Audio 2.0 device served over USB/IP. |
 | `net` | `relay-net` | Discovery, identity, pairing, the encrypted transport, audio and video streams. |
 | `codec` | `opus`, `nnnoiseless` | Opus and noise suppression. |
+| `video` | `relay-video` | Screen and camera capture, encoding, decoding, the video window, Relay Camera. |
 | `win` | `windows` crate code everywhere | Win32, COM, WASAPI, Media Foundation, the shell. |
 | `engine` | `relay-engine`, `relay-update` | `relay-engine.exe`: audio, network, video, the tray. |
 | `app` | `relay-app` | `Relay.exe`: the window (`pkg/ui`). |
@@ -61,7 +63,13 @@ on `win`; what they need from the system comes through `std.sys` or an argument.
   Blood's crypto is unaudited; that is accepted for a LAN tool before 1.0.
 - **Opus and noise suppression are C libraries**, built from pinned, hash-checked sources into static
   libraries with the LLVM above, and called through Blood's FFI. Everything else is Blood.
-- **Updates and installs use Velopack**, as Vial does: `Relay-Setup.exe`, channels `stable` and `dev`.
+- **Updates and installs use Velopack**, as Vial does: `Relay-Setup.exe`. Relay's channels `stable` and
+  `dev` are Velopack channels `win` and `win-dev`. Each channel's feed (`releases.<channel>.json`) sits
+  on the fixed GitHub release `channels`; each package is a file of the release `v<version>`. Versions
+  are three numbers for both channels. Changing channel installs the newest build of the new channel,
+  even when it is older. `bash pack.sh VERSION FOLDER [CHANNEL]` makes a signed release.
+- **The engine starts with Windows** through the `Run` key, set when Velopack installs or updates Relay
+  and removed when it uninstalls.
 - **Signing**: every program and the installer are signed with the owner's Azure Artifact Signing
   certificate by the script `git config relay.sign` names (on this machine,
   `S:/dev/N-LOG/scripts/sign-files.ps1`).
@@ -69,3 +77,14 @@ on `win`; what they need from the system comes through `std.sys` or an argument.
   it can't, keeping the old file as `config.json.bak`.
 - Blood files stay under 1,000 lines. Comments are plain and short, saying what isn't obvious, like the
   Rust code's.
+
+## Things Blood does differently
+
+- A task blocked in a C call (a Windows wait) keeps one of the task pool's slots, of which there are as
+  many as processors, and the count is read only as a program starts. The engine starts itself again
+  with `BLOOD_THREADS` raised, since every audio stream and the mixer wait inside Windows.
+- `std.sys.Env` can't be used inside `fork`: read the environment first and pass the values in.
+- Linear values can't be moved into `fork`; they go through a `std.sync.Channel`.
+- On Windows, `Net.recv_upto` blocks even on a nonblocking socket, so reads first ask `Net.readable`
+  how much is waiting. Links send a ping every second and give up after 5 s of silence.
+- A broken file in any package stops every build in the workspace; agents build in their own worktree.
