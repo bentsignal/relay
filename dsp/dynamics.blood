@@ -1,0 +1,198 @@
+/// Stereo-linked gate, compressor and lookahead limiter.
+namespace dsp
+
+priv fn coef(ms: f32, sample_rate: f32) -> f32 {
+    if ms <= 0.0 { 0.0 } else { std.f32.exp(-1.0 / (ms * 0.001 * sample_rate)) }
+}
+
+priv fn lin_to_db(x: f32) -> f32 {
+    if x <= 1e-9 { -180.0 } else { 20.0 * std.f32.log10(x) }
+}
+
+priv fn db_to_lin(db: f32) -> f32 { std.f32.pow(10.0, db * 0.05) }
+
+// ---------------------------------------------------------------- Gate
+
+@derive(Copy)
+pub struct Gate {
+    priv params: GateParams
+    priv sample_rate: f32
+    priv env: f32 = 0.0
+    priv gain: f32 = 1.0
+    priv hold_left: u32 = 0
+    priv att: f32 = 0.0
+    priv rel: f32 = 0.0
+    priv env_rel: f32 = 0.0
+}
+
+pub fn Gate.new(sample_rate: f32) -> Gate {
+    let g = Gate { params: GateParams {}, sample_rate }
+    g.set_params(GateParams {})
+    g
+}
+
+pub fn Gate.set_params(mut g: Gate, p: GateParams) {
+    g.params = p
+    g.att = coef(p.attack_ms, g.sample_rate)
+    g.rel = coef(p.release_ms, g.sample_rate)
+    g.env_rel = coef(20.0, g.sample_rate)
+}
+
+/// Current gain reduction in dB (positive), for display.
+pub fn Gate.reduction_db(g: Gate) -> f32 { 0.0 - std.f32.min(lin_to_db(g.gain), 0.0) }
+
+pub fn Gate.process(mut g: Gate, mut left: [f32], mut right: [f32]) {
+    if !g.params.enabled {
+        g.gain = 1.0
+        return
+    }
+    let thr = db_to_lin(g.params.threshold_db)
+    let floor = db_to_lin(0.0 - std.f32.abs(g.params.range_db))
+    let hold = (g.params.hold_ms * 0.001 * g.sample_rate).to_u32()
+    for i in 0..left.len() {
+        let x = std.f32.max(std.f32.abs(left[i]), std.f32.abs(right[i]))
+        g.env = if x > g.env { x } else { x + g.env_rel * (g.env - x) }
+        let target: f32 = if g.env >= thr {
+            g.hold_left = hold
+            1.0
+        } else if g.hold_left > 0 {
+            g.hold_left -= 1
+            1.0
+        } else {
+            floor
+        }
+        let c = if target > g.gain { g.att } else { g.rel }
+        g.gain = target + c * (g.gain - target)
+        left[i] *= g.gain
+        right[i] *= g.gain
+    }
+}
+
+// ---------------------------------------------------------------- Compressor
+
+@derive(Copy)
+pub struct Compressor {
+    priv params: CompressorParams
+    priv sample_rate: f32
+    priv att: f32 = 0.0
+    priv rel: f32 = 0.0
+    /// Smoothed gain reduction in dB (>= 0).
+    priv gr_db: f32 = 0.0
+}
+
+pub fn Compressor.new(sample_rate: f32) -> Compressor {
+    let c = Compressor { params: CompressorParams {}, sample_rate }
+    c.set_params(CompressorParams {})
+    c
+}
+
+pub fn Compressor.set_params(mut c: Compressor, p: CompressorParams) {
+    c.params = p
+    c.att = coef(p.attack_ms, c.sample_rate)
+    c.rel = coef(p.release_ms, c.sample_rate)
+}
+
+pub fn Compressor.reduction_db(c: Compressor) -> f32 { c.gr_db }
+
+/// Static gain computer: input level (dB) to gain reduction (dB, >= 0).
+pub fn Compressor.static_reduction(p: CompressorParams, level_db: f32) -> f32 {
+    let ratio = std.f32.max(p.ratio, 1.0)
+    let slope = 1.0 - 1.0 / ratio
+    let over = level_db - p.threshold_db
+    let knee = std.f32.max(p.knee_db, 0.0)
+    if knee > 0.0 && std.f32.abs(over) <= knee / 2.0 {
+        let k = over + knee / 2.0
+        slope * k * k / (2.0 * knee)
+    } else if over > 0.0 {
+        slope * over
+    } else {
+        0.0
+    }
+}
+
+pub fn Compressor.process(mut c: Compressor, mut left: [f32], mut right: [f32]) {
+    if !c.params.enabled {
+        c.gr_db = 0.0
+        return
+    }
+    let p = c.params
+    for i in 0..left.len() {
+        let x = std.f32.max(std.f32.abs(left[i]), std.f32.abs(right[i]))
+        let target = Compressor.static_reduction(p, lin_to_db(x))
+        let k = if target > c.gr_db { c.att } else { c.rel }
+        c.gr_db = target + k * (c.gr_db - target)
+        let g = db_to_lin(p.makeup_db - c.gr_db)
+        left[i] *= g
+        right[i] *= g
+    }
+}
+
+// ---------------------------------------------------------------- Limiter
+
+/// 1 ms at 48 kHz.
+pub const LIMITER_LOOKAHEAD: u64 = 48
+
+/// Brickwall limiter with 1 ms lookahead. Adds exactly `LIMITER_LOOKAHEAD` samples of latency
+/// while enabled.
+pub struct Limiter {
+    priv params: LimiterParams
+    priv sample_rate: f32
+    priv rel: f32 = 0.0
+    priv delay_l: [f32; 48]
+    priv delay_r: [f32; 48]
+    priv need: [f32; 48]
+    priv pos: u64 = 0
+    priv gain: f32 = 1.0
+}
+
+pub fn Limiter.new(sample_rate: f32) -> Limiter {
+    let l = Limiter {
+        params: LimiterParams {}
+        sample_rate
+        delay_l: [0.0; 48]
+        delay_r: [0.0; 48]
+        need: [1.0; 48]
+    }
+    l.set_params(LimiterParams {})
+    l
+}
+
+pub fn Limiter.set_params(mut l: Limiter, p: LimiterParams) {
+    if p.enabled != l.params.enabled {
+        l.delay_l = [0.0; 48]
+        l.delay_r = [0.0; 48]
+        l.need = [1.0; 48]
+        l.gain = 1.0
+    }
+    l.params = p
+    l.rel = coef(p.release_ms, l.sample_rate)
+}
+
+pub fn Limiter.reduction_db(l: Limiter) -> f32 { 0.0 - std.f32.min(lin_to_db(l.gain), 0.0) }
+
+pub fn Limiter.process(mut l: Limiter, mut left: [f32], mut right: [f32]) {
+    if !l.params.enabled {
+        l.gain = 1.0
+        return
+    }
+    let ceil = db_to_lin(l.params.ceiling_db)
+    // Per-sample attack that reaches any target within the lookahead window.
+    let att = coef(LIMITER_LOOKAHEAD.to_f32() / l.sample_rate * 1000.0 / 5.0, l.sample_rate)
+    for i in 0..left.len() {
+        let xl = left[i]
+        let xr = right[i]
+        let peak = std.f32.max(std.f32.abs(xl), std.f32.abs(xr))
+        l.need[l.pos] = if peak > ceil { ceil / peak } else { 1.0 }
+        let target: f32 = 1.0
+        for v in l.need { target = std.f32.min(target, v) }
+        let c = if target < l.gain { att } else { l.rel }
+        l.gain = target + c * (l.gain - target)
+        let dl = l.delay_l[l.pos]
+        let dr = l.delay_r[l.pos]
+        l.delay_l[l.pos] = xl
+        l.delay_r[l.pos] = xr
+        l.pos = (l.pos + 1) % LIMITER_LOOKAHEAD
+        left[i] = std.f32.clamp(dl * l.gain, 0.0 - ceil, ceil)
+        right[i] = std.f32.clamp(dr * l.gain, 0.0 - ceil, ceil)
+    }
+}

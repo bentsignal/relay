@@ -1,0 +1,12 @@
+/// Gain conversions shared by every processor.
+namespace dsp
+
+/// Decibels to a linear gain; -120 dB and below is silence.
+pub fn db_to_gain(db: f32) -> f32 {
+    if db <= -120.0 { 0.0 } else { std.f32.pow(10.0, db / 20.0) }
+}
+
+/// A linear gain to decibels; floors at -120 dB.
+pub fn gain_to_db(gain: f32) -> f32 {
+    if gain <= 0.000001 { -120.0 } else { 20.0 * std.f32.log10(gain) }
+}

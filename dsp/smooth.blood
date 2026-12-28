@@ -1,0 +1,32 @@
+/// Gain smoothing.
+namespace dsp
+
+/// A gain that ramps linearly to its target over one block to avoid zipper noise.
+@derive(Copy)
+pub struct SmoothedGain {
+    priv current: f32 = 1.0
+}
+
+pub fn SmoothedGain.new(gain: f32) -> SmoothedGain { SmoothedGain { current: gain } }
+
+pub fn SmoothedGain.current(g: SmoothedGain) -> f32 { g.current }
+
+/// Multiplies the block by a ramp from the current gain to `target`.
+pub fn SmoothedGain.apply(mut g: SmoothedGain, target: f32, mut left: [f32], mut right: [f32]) {
+    let n = left.len()
+    if n == 0 { return }
+    if std.f32.abs(target - g.current) < 0.000001 {
+        if std.f32.abs(target - 1.0) < 0.000001 { return }
+        for s in mut left { s *= target }
+        for s in mut right { s *= target }
+    } else {
+        let step = (target - g.current) / n.to_f32()
+        let k = g.current
+        for i in 0..n {
+            k += step
+            left[i] *= k
+            right[i] *= k
+        }
+    }
+    g.current = target
+}

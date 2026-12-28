@@ -1,0 +1,110 @@
+namespace mixer
+
+/// Simulates a device at `dev_rate` whose clock runs `drift` times nominal, delivering 10 ms
+/// callbacks into an input bridge the mixer reads every 240 frames, for `seconds` seconds.
+priv fn drive_input(dev_rate: u32, drift: f64, seconds: u64) -> BridgeStats {
+    let (w, r) = pipe(dev_rate, dev_rate.to_u64())
+    let bridge = InputBridge.new(move r, BridgeTuning.device())
+    let out_l: Vec<f32> = Vec.filled(240, 0.0)
+    let out_r: Vec<f32> = Vec.filled(240, 0.0)
+    let dev_period = dev_rate.to_u64() / 100
+    let buf: Vec<f32> = Vec.filled(dev_period * 2, 0.0)
+    let dev_frames: f64 = 0.0
+    let t_mixer: f64 = 0.0
+    let phase: f64 = 0.0
+    for block in 0..seconds * 200 {
+        t_mixer += 240.0 / 48000.0
+        // The device produces in bursts of its period.
+        let dev_should = t_mixer * dev_rate.to_f64() * drift
+        while dev_frames + dev_period.to_f64() <= dev_should {
+            for i in 0..dev_period {
+                let s = (std.f64.sin(phase * 2.0 * std.f64.PI) * 0.25).to_f32()
+                phase += 440.0 / dev_rate.to_f64()
+                buf[i * 2] = s
+                buf[i * 2 + 1] = s
+            }
+            let _ = w.write_interleaved(buf)
+            dev_frames += dev_period.to_f64()
+        }
+        let _ = bridge.read(mut out_l, mut out_r)
+    }
+    let stats = bridge.stats()
+    bridge.close()
+    w.close()
+    stats
+}
+
+test "input bridge tracks a fast device" {
+    let stats = drive_input(44100, 1.0003, 20)
+    assert stats.buffer_ms < 15.0
+    assert stats.underruns <= 1
+    // It steers to consume faster than nominal.
+    assert stats.ratio_ppm > 0.0
+}
+
+test "input bridge tracks a slow device" {
+    let stats = drive_input(48000, 0.9996, 30)
+    assert stats.buffer_ms < 15.0
+    assert stats.underruns <= 2
+    assert stats.ratio_ppm < 0.0
+}
+
+test "input bridge is silent until primed" {
+    let (w, r) = pipe(48000, 4800)
+    let bridge = InputBridge.new(move r, BridgeTuning.device())
+    let l: Vec<f32> = Vec.filled(240, 1.0)
+    let rr: Vec<f32> = Vec.filled(240, 1.0)
+    assert !bridge.read(mut l, mut rr)
+    assert l[0] == 0.0 && rr[239] == 0.0
+    bridge.close()
+    w.close()
+}
+
+/// A mixer feeding an output bridge for a device consuming 10 ms at a time at `drift` times its
+/// nominal rate. Returns the largest pipe fill seen after settling, in ms, and the stats.
+priv fn drive_output(dev_rate: u32, drift: f64, seconds: u64) -> (f64, BridgeStats) {
+    let (w, r) = pipe(dev_rate, dev_rate.to_u64())
+    let bridge = OutputBridge.new(move w, BridgeTuning.device())
+    let in_l: Vec<f32> = Vec.filled(240, 0.1)
+    let in_r: Vec<f32> = Vec.filled(240, 0.1)
+    let dev_period = dev_rate.to_u64() / 100
+    let out: Vec<f32> = Vec.filled(dev_period * 2, 0.0)
+    let dev_frames: f64 = 0.0
+    let t_mixer: f64 = 0.0
+    let worst: f64 = 0.0
+    for block in 0..seconds * 200 {
+        t_mixer += 240.0 / 48000.0
+        bridge.write(in_l, in_r)
+        let dev_should = t_mixer * dev_rate.to_f64() * drift
+        while dev_frames + dev_period.to_f64() <= dev_should {
+            let _ = r.read_interleaved(mut out)
+            dev_frames += dev_period.to_f64()
+        }
+        if block > 2000 {
+            let fill = r.fill_frames().to_f64() / dev_rate.to_f64() * 1000.0
+            worst = std.f64.max(worst, fill)
+        }
+    }
+    let stats = bridge.stats()
+    bridge.close()
+    r.close()
+    (worst, stats)
+}
+
+test "output bridge latency stays bounded under drift" {
+    let (fast_worst, fast) = drive_output(44100, 1.0004, 30)
+    assert fast_worst < 30.0
+    assert fast.underruns <= 2
+    let (slow_worst, slow) = drive_output(48000, 0.9996, 30)
+    assert slow_worst < 30.0
+    assert slow.underruns <= 2
+    assert slow.overruns == 0
+}
+
+test "tunings are ordered" {
+    let d = BridgeTuning.device()
+    let n = BridgeTuning.network()
+    assert d.min_margin_s <= d.margin_s && d.margin_s <= d.max_margin_s
+    assert n.min_margin_s <= n.margin_s && n.margin_s <= n.max_margin_s
+    assert n.margin_s > d.margin_s
+}

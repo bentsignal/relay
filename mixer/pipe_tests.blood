@@ -1,0 +1,125 @@
+namespace mixer
+
+test "roundtrip and priming" {
+    let (w, r) = pipe(48000, 1024)
+    r.with { p => p.set_prime_frames(100) }
+    let l: Vec<f32> = Vec.filled(50, 0.5)
+    let rr: Vec<f32> = Vec.filled(50, -0.5)
+    let _ = w.write_planar(l, rr)
+    let ol: Vec<f32> = Vec.filled(10, 0.0)
+    let or: Vec<f32> = Vec.filled(10, 0.0)
+    // Not primed yet.
+    assert r.read_planar(mut ol, mut or) == 0
+    let _ = w.write_planar(l, rr)
+    assert r.read_planar(mut ol, mut or) == 10
+    assert ol[0] == 0.5 && or[9] == -0.5
+    assert r.with({ p => p.take_min_fill() }) == .Some(90)
+    // Drain and underrun.
+    let big: Vec<f32> = Vec.filled(200, 0.0)
+    let big2: Vec<f32> = Vec.filled(200, 0.0)
+    assert r.read_planar(mut big, mut big2) == 90
+    assert r.with({ p => p.underruns() }) == 1
+    assert !r.with({ p => p.is_primed() })
+    w.close()
+    assert !r.with({ p => p.is_active() })
+    r.close()
+}
+
+test "wraps around and counts overruns" {
+    let (w, r) = pipe(48000, 100)
+    r.with { p => p.set_prime_frames(0) }
+    let data: Vec<f32> = Vec.with_capacity(140)
+    for i in 0..140u64 { data.push(i.to_f32()) }
+    let out: Vec<f32> = Vec.filled(140, 0.0)
+    for round in 0..5u64 {
+        assert w.write_interleaved(data) == 70
+        assert r.read_interleaved(mut out) == 70
+        assert out[0] == 0.0 && out[139] == 139.0
+    }
+    // 150 frames into a 100-frame ring: 100 go in, one overrun.
+    let more: Vec<f32> = Vec.filled(300, 1.0)
+    assert w.write_interleaved(more) == 100
+    assert w.free_frames() == 0 && r.fill_frames() == 100
+    assert r.with({ p => p.overruns() }) == 1
+    assert r.skip(30) == 30 && w.fill_frames() == 70
+    w.close()
+    r.close()
+}
+
+test "shared state outlives both ends" {
+    let (w, r) = pipe(44100, 64)
+    let st = w.state()
+    assert std.sync.Shared.with(st) { p => p.rate } == 44100
+    w.close()
+    r.close()
+    assert !std.sync.Shared.with(st) { p => p.is_active() }
+    std.sync.Shared.release(move st)
+}
+
+priv fn producer(move w: PipeWriter, frames: u64) {
+    let block: Vec<f32> = Vec.filled(64, 0.0)
+    let sent: u64 = 0
+    while sent < frames {
+        let n = std.num.min(32, frames - sent)
+        for i in 0..n {
+            block[i * 2] = (sent + i).to_f32()
+            block[i * 2 + 1] = 0.0 - (sent + i).to_f32()
+        }
+        sent += w.write_interleaved(block[0..n * 2])
+    }
+    w.close()
+}
+
+priv fn consumer(move r: PipeReader, frames: u64) -> bool {
+    let l: Vec<f32> = Vec.filled(17, 0.0)
+    let rr: Vec<f32> = Vec.filled(17, 0.0)
+    let got: u64 = 0
+    let ok = true
+    r.with { p => p.set_prime_frames(0) }
+    while got < frames {
+        let want = std.num.min(17, frames - got)
+        let avail = r.fill_frames()
+        if avail < want { continue }
+        let n = r.read_planar(mut l, mut rr)
+        for i in 0..n {
+            if l[i] != (got + i).to_f32() || rr[i] != 0.0 - (got + i).to_f32() { ok = false }
+        }
+        got += n
+    }
+    r.close()
+    ok
+}
+
+priv fn produce_into(readers: std.sync.Channel<PipeReader>, frames: u64) {
+    let (w, r) = pipe(48000, 256)
+    match readers.send(move r) {
+        .Ok(_) => producer(move w, frames)
+        .Err(e) => {
+            match move e {
+                .Full { item } => item.close()
+                .Closed { item } => item.close()
+            }
+            w.close()
+        }
+    }
+}
+
+priv fn consume_from(readers: std.sync.Channel<PipeReader>, frames: u64) -> bool {
+    let r = readers.recv() catch { std.sync.ChannelClosed { .. } => return false }
+    consumer(move r, frames)
+}
+
+test "frames cross threads in order" {
+    let frames: u64 = 17 * 3000
+    let readers: std.sync.Channel<PipeReader> = std.sync.Channel.new(1)
+    let ok = provide { std.tasks.PoolTasks } {
+        scope {
+            let a = fork { produce_into(readers, frames) }
+            let b = fork { consume_from(readers, frames) }
+            a.join_ok()
+            b.join_ok()
+        }
+    }
+    std.sync.Channel.close_drain(move readers) { move r => r.close() }
+    assert ok
+}

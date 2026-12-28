@@ -1,0 +1,136 @@
+/// What strips read from and buses write to, and the per-strip and per-bus effects.
+namespace mixer
+
+/// Where a strip's audio comes from.
+pub linear enum Source {
+    /// Delivers nothing.
+    Silence
+    /// A pipe on a foreign clock.
+    Bridge(InputBridge)
+    /// A constant level on both channels, for tests and calibration.
+    Constant(f32)
+}
+
+/// Fills both channels completely. Returns false if nothing real was delivered.
+pub fn Source.read(mut s: Source, mut left: [f32], mut right: [f32]) -> bool {
+    match move s {
+        .Silence => {
+            s = .Silence
+            for x in mut left { x = 0.0 }
+            for x in mut right { x = 0.0 }
+            false
+        }
+        .Bridge(b) => {
+            let ok = b.read(mut left, mut right)
+            s = .Bridge(move b)
+            ok
+        }
+        .Constant(v) => {
+            s = .Constant(v)
+            for x in mut left { x = v }
+            for x in mut right { x = v }
+            true
+        }
+    }
+}
+
+/// Closes whatever pipe the source holds.
+pub fn Source.close(move s: Source) {
+    match move s {
+        .Silence => {}
+        .Bridge(b) => b.close()
+        .Constant(_) => {}
+    }
+}
+
+/// Where a bus's audio goes.
+pub linear enum Sink {
+    /// Drops it.
+    Discard
+    /// A pipe consumed on a foreign clock.
+    Bridge(OutputBridge)
+    /// A pipe whose reader runs on the mixer clock (e.g. a network encoder), so no drift
+    /// correction is needed.
+    Direct(PipeWriter)
+}
+
+pub fn Sink.write(mut s: Sink, left: [f32], right: [f32]) {
+    match move s {
+        .Discard => s = .Discard
+        .Bridge(b) => {
+            b.write(left, right)
+            s = .Bridge(move b)
+        }
+        .Direct(w) => {
+            let _ = w.write_planar(left, right)
+            s = .Direct(move w)
+        }
+    }
+}
+
+/// Closes whatever pipe the sink holds.
+pub fn Sink.close(move s: Sink) {
+    match move s {
+        .Discard => {}
+        .Bridge(b) => b.close()
+        .Direct(w) => w.close()
+    }
+}
+
+/// An extra processor a strip can run first, such as noise suppression. The engine supplies
+/// one type for every strip; `close` disposes of it on the control thread.
+pub trait Processor {
+    fn process(mut p: Self, mut left: [f32], mut right: [f32]);
+    fn close(move p: Self);
+}
+
+/// A processor that is never used, for graphs without one.
+@derive(Copy)
+pub struct NoProcessor {}
+
+impl Processor for NoProcessor {
+    fn process(mut p: NoProcessor, mut left: [f32], mut right: [f32]) {}
+    fn close(move p: NoProcessor) {}
+}
+
+/// Per-strip and per-bus effect processors.
+pub struct EffectsRt {
+    priv eq: dsp.Equalizer
+    priv eq_on: bool = false
+    priv gate: dsp.Gate
+    priv comp: dsp.Compressor
+    priv limiter: dsp.Limiter
+}
+
+pub fn EffectsRt.new(effects: proto.Effects) -> EffectsRt {
+    let rate = dsp.ENGINE_RATE.to_f32()
+    let e = EffectsRt {
+        eq: dsp.Equalizer.new(rate)
+        gate: dsp.Gate.new(rate)
+        comp: dsp.Compressor.new(rate)
+        limiter: dsp.Limiter.new(rate)
+    }
+    e.apply(effects)
+    e
+}
+
+/// Takes new settings without resetting filter state.
+pub fn EffectsRt.apply(mut e: EffectsRt, fx: proto.Effects) {
+    e.eq.set_bands(fx.eq)
+    e.eq_on = fx.eq_enabled
+    e.gate.set_params(fx.gate)
+    e.comp.set_params(fx.compressor)
+    e.limiter.set_params(fx.limiter)
+}
+
+pub fn EffectsRt.process(mut e: EffectsRt, mut l: [f32], mut r: [f32]) {
+    e.gate.process(mut l, mut r)
+    if e.eq_on { e.eq.process(mut l, mut r) }
+    e.comp.process(mut l, mut r)
+    e.limiter.process(mut l, mut r)
+}
+
+/// The deepest gain reduction any dynamics stage is applying, in dB.
+pub fn EffectsRt.reduction_db(e: EffectsRt) -> f32 {
+    std.f32.max(std.f32.max(e.gate.reduction_db(), e.comp.reduction_db()), e.limiter.reduction_db())
+}

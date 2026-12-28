@@ -1,0 +1,163 @@
+/// Variable-ratio windowed-sinc resampler.
+///
+/// Used for both sample-rate conversion (e.g. 44.1 kHz devices) and clock-drift correction, where
+/// the ratio is nudged continuously by a few hundred ppm. The ratio is "input frames consumed per
+/// output frame".
+namespace dsp
+
+priv const HALF_TAPS: u64 = 16
+priv const TAPS: u64 = 32
+priv const PHASES: u64 = 256
+/// Input history kept in front of the read position.
+pub const RESAMPLER_CAPACITY: u64 = 16384
+
+pub struct Resampler {
+    priv table: Vec<f32>
+    priv buf_l: Vec<f32>
+    priv buf_r: Vec<f32>
+    /// Number of valid frames in the buffers.
+    priv len: u64 = 0
+    /// Read position, in input frames, relative to the start of the buffers.
+    priv pos: f64 = 0.0
+    priv nominal: f64
+    priv ratio: f64
+}
+
+priv fn bessel_i0(x: f64) -> f64 {
+    let sum: f64 = 1.0
+    let term: f64 = 1.0
+    let q = x * x / 4.0
+    for k in 1..50u64 {
+        let kf = k.to_f64()
+        term *= q / (kf * kf)
+        sum += term
+        if term < 1e-12 * sum { break }
+    }
+    sum
+}
+
+/// `nominal_ratio` is input rate / output rate.
+pub fn Resampler.new(nominal_ratio: f64) -> Resampler {
+    let nominal = std.f64.clamp(nominal_ratio, 0.1, 10.0)
+    // Cutoff relative to the input Nyquist; lower it when downsampling.
+    let cutoff = 0.94 * std.f64.min(1.0 / nominal, 1.0)
+    let beta: f64 = 8.0
+    let i0b = bessel_i0(beta)
+    let table: Vec<f32> = Vec.filled((PHASES + 1) * TAPS, 0.0)
+    for p in 0..PHASES + 1 {
+        let frac = p.to_f64() / PHASES.to_f64()
+        let row = p * TAPS
+        let sum: f64 = 0.0
+        for k in 0..TAPS {
+            let t = k.to_f64() - (HALF_TAPS.to_f64() - 1.0) - frac
+            let x = std.f64.PI * cutoff * t
+            let sinc = if std.f64.abs(x) < 1e-9 { 1.0 } else { std.f64.sin(x) / x }
+            let w_arg = t / HALF_TAPS.to_f64()
+            let w = if std.f64.abs(w_arg) >= 1.0 { 0.0 } else { bessel_i0(beta * std.f64.sqrt(1.0 - w_arg * w_arg)) / i0b }
+            let h = cutoff * sinc * w
+            table[row + k] = h.to_f32()
+            sum += h
+        }
+        for k in 0..TAPS {
+            table[row + k] = (table[row + k].to_f64() / sum).to_f32()
+        }
+    }
+    let r = Resampler {
+        table
+        buf_l: Vec.filled(RESAMPLER_CAPACITY, 0.0)
+        buf_r: Vec.filled(RESAMPLER_CAPACITY, 0.0)
+        nominal
+        ratio: nominal
+    }
+    r.reset()
+    r
+}
+
+pub fn Resampler.reset(mut r: Resampler) {
+    // Pre-roll so the first output is centred on the first input frame.
+    r.len = HALF_TAPS - 1
+    for i in 0..r.len {
+        r.buf_l[i] = 0.0
+        r.buf_r[i] = 0.0
+    }
+    r.pos = (HALF_TAPS - 1).to_f64()
+    r.ratio = r.nominal
+}
+
+pub fn Resampler.nominal_ratio(r: Resampler) -> f64 { r.nominal }
+
+pub fn Resampler.ratio(r: Resampler) -> f64 { r.ratio }
+
+/// Sets the instantaneous ratio. Clamped to +-5% of nominal.
+pub fn Resampler.set_ratio(mut r: Resampler, ratio: f64) {
+    r.ratio = std.f64.clamp(ratio, r.nominal * 0.95, r.nominal * 1.05)
+}
+
+/// Frames of input buffered beyond the current position (the resampler's latency).
+pub fn Resampler.buffered_input(r: Resampler) -> f64 { r.len.to_f64() - r.pos }
+
+priv fn compact(mut r: Resampler) {
+    let fl = std.f64.floor(r.pos).to_u64()
+    let keep_from = if fl > HALF_TAPS - 1 { fl - (HALF_TAPS - 1) } else { 0 }
+    if keep_from == 0 { return }
+    for i in keep_from..r.len {
+        r.buf_l[i - keep_from] = r.buf_l[i]
+        r.buf_r[i - keep_from] = r.buf_r[i]
+    }
+    r.len -= keep_from
+    r.pos -= keep_from.to_f64()
+}
+
+/// Space available for `push` without dropping input.
+pub fn Resampler.free_space(r: Resampler) -> u64 { RESAMPLER_CAPACITY - r.len }
+
+/// Appends input frames and returns how many were taken. Excess beyond capacity is discarded.
+pub fn Resampler.push(mut r: Resampler, left: [f32], right: [f32]) -> u64 {
+    if r.len + left.len() > RESAMPLER_CAPACITY { compact(mut r) }
+    let n = std.num.min(left.len(), RESAMPLER_CAPACITY - r.len)
+    let at = r.len
+    for i in 0..n {
+        r.buf_l[at + i] = left[i]
+        r.buf_r[at + i] = right[i]
+    }
+    r.len += n
+    n
+}
+
+/// Input frames that must still be pushed before `n_out` frames can be pulled.
+pub fn Resampler.input_needed(r: Resampler, n_out: u64) -> u64 {
+    let last = r.pos + r.ratio * (std.num.max(n_out, 1) - 1).to_f64()
+    let need = std.f64.floor(last).to_u64() + HALF_TAPS + 1
+    if need > r.len { need - r.len } else { 0 }
+}
+
+/// Produces as many output frames as fit in `out_l`/`out_r` and buffered input allows.
+pub fn Resampler.pull(mut r: Resampler, mut out_l: [f32], mut out_r: [f32]) -> u64 {
+    let produced: u64 = 0
+    let n = std.num.min(out_l.len(), out_r.len())
+    while produced < n {
+        let base = std.f64.floor(r.pos)
+        let ib = base.to_u64()
+        if ib + HALF_TAPS >= r.len { break }
+        let fp = (r.pos - base) * PHASES.to_f64()
+        let p0 = std.f64.floor(fp).to_u64()
+        let t = (fp - p0.to_f64()).to_f32()
+        let r0 = p0 * TAPS
+        let r1 = r0 + TAPS
+        let start = ib + 1 - HALF_TAPS
+        let al: f32 = 0.0
+        let ar: f32 = 0.0
+        for k in 0..TAPS {
+            let h0 = r.table[r0 + k]
+            let h = h0 + (r.table[r1 + k] - h0) * t
+            al += r.buf_l[start + k] * h
+            ar += r.buf_r[start + k] * h
+        }
+        out_l[produced] = al
+        out_r[produced] = ar
+        produced += 1
+        r.pos += r.ratio
+    }
+    if r.pos.to_u64() > RESAMPLER_CAPACITY / 2 { compact(mut r) }
+    produced
+}

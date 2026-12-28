@@ -1,0 +1,290 @@
+/// Lock-free stereo audio pipes between device threads and the mixer.
+///
+/// A pipe carries interleaved stereo `f32` frames at the producer's sample rate. Each side runs on
+/// its own clock; the bridges correct the drift. The ring is single-producer, single-consumer:
+/// samples live in atomic cells and the two cursors publish them with release/acquire.
+namespace mixer
+
+/// The state both ends of a pipe see.
+pub struct PipeShared {
+    pub rate: u32
+    /// Frames the ring holds.
+    priv capacity: u32
+    priv underruns: std.sync.Atomic<u32>
+    priv overruns: std.sync.Atomic<u32>
+    /// Smallest fill observed right after a read since the last `take_min_fill`.
+    priv min_fill: std.sync.Atomic<u32>
+    /// Frames that must be buffered before reading starts (or restarts after an underrun).
+    priv prime_frames: std.sync.Atomic<u32>
+    /// Largest single read seen, used to size `prime_frames`.
+    priv max_read: std.sync.Atomic<u32>
+    /// Set while the producer is alive and delivering.
+    priv active: std.sync.Atomic<bool>
+    priv primed: std.sync.Atomic<bool>
+    /// Samples read and written since the start; the writer owns `tail`, the reader `head`.
+    priv head: std.sync.Atomic<u64>
+    priv tail: std.sync.Atomic<u64>
+    /// `f32` bits, `capacity * 2` of them.
+    priv slots: Vec<std.sync.Atomic<u32>>
+}
+
+pub fn PipeShared.underruns(p: PipeShared) -> u32 { p.underruns.load(.Relaxed) }
+
+pub fn PipeShared.overruns(p: PipeShared) -> u32 { p.overruns.load(.Relaxed) }
+
+pub fn PipeShared.capacity(p: PipeShared) -> u32 { p.capacity }
+
+/// Returns the minimum post-read fill since the last call, if any read happened.
+pub fn PipeShared.take_min_fill(p: PipeShared) -> Option<u32> {
+    let v = p.min_fill.swap(std.u32.MAX, .Relaxed)
+    if v == std.u32.MAX { .None } else { .Some(v) }
+}
+
+pub fn PipeShared.max_read(p: PipeShared) -> u32 { p.max_read.load(.Relaxed) }
+
+pub fn PipeShared.set_prime_frames(p: PipeShared, frames: u32) {
+    p.prime_frames.store(std.num.min(frames, p.capacity / 2), .Relaxed)
+}
+
+pub fn PipeShared.prime_frames(p: PipeShared) -> u32 { p.prime_frames.load(.Relaxed) }
+
+pub fn PipeShared.is_active(p: PipeShared) -> bool { p.active.load(.Relaxed) }
+
+pub fn PipeShared.set_active(p: PipeShared, on: bool) { p.active.store(on, .Relaxed) }
+
+pub fn PipeShared.is_primed(p: PipeShared) -> bool { p.primed.load(.Relaxed) }
+
+/// Frames buffered, as either end sees it.
+pub fn PipeShared.fill_frames(p: PipeShared) -> u64 {
+    let tail = p.tail.load(.Acquire)
+    let head = p.head.load(.Acquire)
+    (tail - head) / 2
+}
+
+/// The writing end. Close it with `PipeWriter.close`, which marks the pipe inactive.
+pub linear struct PipeWriter { priv shared: std.sync.Shared<PipeShared> }
+
+/// The reading end. Close it with `PipeReader.close`.
+pub linear struct PipeReader { priv shared: std.sync.Shared<PipeShared> }
+
+/// Creates a pipe holding up to `capacity_frames` stereo frames at `rate` Hz.
+pub fn pipe(rate: u32, capacity_frames: u64) -> (PipeWriter, PipeReader) {
+    let p = PipeShared {
+        rate
+        capacity: capacity_frames.to_u32()
+        underruns: std.sync.Atomic.new(0u32)
+        overruns: std.sync.Atomic.new(0u32)
+        min_fill: std.sync.Atomic.new(std.u32.MAX)
+        prime_frames: std.sync.Atomic.new(std.num.max(rate / 200, 64))
+        max_read: std.sync.Atomic.new(0u32)
+        active: std.sync.Atomic.new(true)
+        primed: std.sync.Atomic.new(false)
+        head: std.sync.Atomic.new(0u64)
+        tail: std.sync.Atomic.new(0u64)
+        slots: Vec.zeroed_atomic_u32(capacity_frames * 2)
+    }
+    let s = std.sync.Shared.new(move p)
+    let s2 = s.share()
+    (PipeWriter { shared: s }, PipeReader { shared: s2 })
+}
+
+/// Another handle on the pipe's shared state, for watching it from elsewhere. Release it with
+/// `std.sync.Shared.release`.
+pub fn PipeWriter.state(w: PipeWriter) -> std.sync.Shared<PipeShared> { w.shared.share() }
+
+pub fn PipeWriter.rate(w: PipeWriter) -> u32 { std.sync.Shared.with(w.shared) { p => p.rate } }
+
+pub fn PipeWriter.fill_frames(w: PipeWriter) -> u64 { std.sync.Shared.with(w.shared) { p => p.fill_frames() } }
+
+pub fn PipeWriter.free_frames(w: PipeWriter) -> u64 {
+    std.sync.Shared.with(w.shared) { p => p.capacity.to_u64() - p.fill_frames() }
+}
+
+/// Runs `f` with the shared state.
+pub fn PipeWriter.with<R>(w: PipeWriter, f: PipeShared -> R from { f }) -> R { std.sync.Shared.with(w.shared, f) }
+
+/// Marks the pipe inactive and lets go of this end.
+pub fn PipeWriter.close(move w: PipeWriter) {
+    let PipeWriter { shared } = w
+    std.sync.Shared.with(shared) { p => p.set_active(false) }
+    std.sync.Shared.release(move shared)
+}
+
+/// How many of `frames` fit; counts an overrun when not all do.
+priv fn ring_room(p: PipeShared, frames: u64) -> u64 {
+    let free = p.capacity.to_u64() - p.fill_frames()
+    let n = std.num.min(frames, free)
+    if n < frames { let _ = p.overruns.fetch_add(1, .Relaxed) }
+    n
+}
+
+priv fn ring_write_interleaved(p: PipeShared, data: [f32]) -> u64 {
+    let n = ring_room(p, data.len() / 2)
+    if n == 0 { return 0 }
+    let slots: [std.sync.Atomic<u32>] = p.slots.view_of()
+    let cap = slots.len()
+    let tail = p.tail.load(.Relaxed)
+    let at = tail % cap
+    for i in 0..n * 2 {
+        let k = at + i
+        let idx = if k >= cap { k - cap } else { k }
+        slots[idx].store(std.f32.to_bits(data[i]), .Relaxed)
+    }
+    p.tail.store(tail + n * 2, .Release)
+    n
+}
+
+priv fn ring_write_planar(p: PipeShared, left: [f32], right: [f32]) -> u64 {
+    let n = ring_room(p, std.num.min(left.len(), right.len()))
+    if n == 0 { return 0 }
+    let slots: [std.sync.Atomic<u32>] = p.slots.view_of()
+    let cap = slots.len()
+    let tail = p.tail.load(.Relaxed)
+    let at = tail % cap
+    for f in 0..n {
+        let k = at + f * 2
+        let idx = if k >= cap { k - cap } else { k }
+        slots[idx].store(std.f32.to_bits(left[f]), .Relaxed)
+        let idx2 = if idx + 1 == cap { 0 } else { idx + 1 }
+        slots[idx2].store(std.f32.to_bits(right[f]), .Relaxed)
+    }
+    p.tail.store(tail + n * 2, .Release)
+    n
+}
+
+/// Writes interleaved stereo frames. Returns frames written; the rest is dropped.
+pub fn PipeWriter.write_interleaved(mut w: PipeWriter, data: [f32]) -> u64 {
+    std.sync.Shared.with(w.shared) { p => ring_write_interleaved(p, data) }
+}
+
+/// Writes planar stereo frames. Returns frames written; the rest is dropped.
+pub fn PipeWriter.write_planar(mut w: PipeWriter, left: [f32], right: [f32]) -> u64 {
+    std.sync.Shared.with(w.shared) { p => ring_write_planar(p, left, right) }
+}
+
+/// Another handle on the pipe's shared state. Release it with `std.sync.Shared.release`.
+pub fn PipeReader.state(r: PipeReader) -> std.sync.Shared<PipeShared> { r.shared.share() }
+
+pub fn PipeReader.rate(r: PipeReader) -> u32 { std.sync.Shared.with(r.shared) { p => p.rate } }
+
+pub fn PipeReader.fill_frames(r: PipeReader) -> u64 { std.sync.Shared.with(r.shared) { p => p.fill_frames() } }
+
+/// Runs `f` with the shared state.
+pub fn PipeReader.with<R>(r: PipeReader, f: PipeShared -> R from { f }) -> R { std.sync.Shared.with(r.shared, f) }
+
+pub fn PipeReader.close(move r: PipeReader) {
+    let PipeReader { shared } = r
+    std.sync.Shared.release(move shared)
+}
+
+/// Discards up to `frames` buffered frames.
+pub fn PipeReader.skip(mut r: PipeReader, frames: u64) -> u64 {
+    std.sync.Shared.with(r.shared) { p =>
+        let n = std.num.min(frames, p.fill_frames())
+        let head = p.head.load(.Relaxed)
+        p.head.store(head + n * 2, .Release)
+        n
+    }
+}
+
+priv fn note_read(p: PipeShared, wanted: u64, fill_after: u64) {
+    let max = p.max_read.load(.Relaxed)
+    if wanted > max.to_u64() { p.max_read.store(wanted.to_u32(), .Relaxed) }
+    // fetch_min
+    let v = fill_after.to_u32()
+    let cur = p.min_fill.load(.Relaxed)
+    while v < cur {
+        let (seen, ok) = p.min_fill.compare_exchange(cur, v, .Relaxed, .Relaxed)
+        if ok { break }
+        cur = seen
+    }
+}
+
+/// Checks the priming gate. Returns false if the reader should output silence.
+priv fn gate(p: PipeShared, wanted: u64) -> bool {
+    if p.primed.load(.Relaxed) { return true }
+    let prime = p.prime_frames.load(.Relaxed)
+    let threshold = std.num.max(prime.to_u64(), wanted)
+    if p.fill_frames() >= threshold {
+        p.primed.store(true, .Relaxed)
+        // Reset drift measurement so priming doesn't look like excess.
+        p.min_fill.store(std.u32.MAX, .Relaxed)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn underrun(p: PipeShared) {
+    let _ = p.underruns.fetch_add(1, .Relaxed)
+    p.primed.store(false, .Relaxed)
+}
+
+priv fn ring_read_planar(p: PipeShared, mut left: [f32], mut right: [f32]) -> u64 {
+    let wanted = std.num.min(left.len(), right.len())
+    if !gate(p, wanted) {
+        for s in mut left { s = 0.0 }
+        for s in mut right { s = 0.0 }
+        return 0
+    }
+    let avail = p.fill_frames()
+    let n = std.num.min(wanted, avail)
+    let slots: [std.sync.Atomic<u32>] = p.slots.view_of()
+    let cap = slots.len()
+    let head = p.head.load(.Relaxed)
+    let at = head % cap
+    for f in 0..n {
+        let k = at + f * 2
+        let idx = if k >= cap { k - cap } else { k }
+        left[f] = std.f32.from_bits(slots[idx].load(.Relaxed))
+        let idx2 = if idx + 1 == cap { 0 } else { idx + 1 }
+        right[f] = std.f32.from_bits(slots[idx2].load(.Relaxed))
+    }
+    p.head.store(head + n * 2, .Release)
+    if n < wanted {
+        for f in n..wanted {
+            left[f] = 0.0
+            right[f] = 0.0
+        }
+        underrun(p)
+    }
+    note_read(p, wanted, avail - n)
+    n
+}
+
+priv fn ring_read_interleaved(p: PipeShared, mut out: [f32]) -> u64 {
+    let wanted = out.len() / 2
+    if !gate(p, wanted) {
+        for s in mut out { s = 0.0 }
+        return 0
+    }
+    let avail = p.fill_frames()
+    let n = std.num.min(wanted, avail)
+    let slots: [std.sync.Atomic<u32>] = p.slots.view_of()
+    let cap = slots.len()
+    let head = p.head.load(.Relaxed)
+    let at = head % cap
+    for i in 0..n * 2 {
+        let k = at + i
+        let idx = if k >= cap { k - cap } else { k }
+        out[i] = std.f32.from_bits(slots[idx].load(.Relaxed))
+    }
+    p.head.store(head + n * 2, .Release)
+    if n < wanted {
+        for i in n * 2..out.len() { out[i] = 0.0 }
+        underrun(p)
+    }
+    note_read(p, wanted, avail - n)
+    n
+}
+
+/// Reads planar stereo. Always fills the outputs completely (silence where no data is
+/// available) and returns the number of real frames read.
+pub fn PipeReader.read_planar(mut r: PipeReader, mut left: [f32], mut right: [f32]) -> u64 {
+    std.sync.Shared.with(r.shared) { p => ring_read_planar(p, mut left, mut right) }
+}
+
+/// Reads interleaved stereo frames into `out` (frames * 2 samples). Same as `read_planar`.
+pub fn PipeReader.read_interleaved(mut r: PipeReader, mut out: [f32]) -> u64 {
+    std.sync.Shared.with(r.shared) { p => ring_read_interleaved(p, mut out) }
+}

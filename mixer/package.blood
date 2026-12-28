@@ -1,5 +1,8 @@
+/// `mixer`: the realtime mixing graph. Strips feed buses; every device or network stream is
+/// attached through a clock bridge that corrects sample rate and drift.
 Package {
     name: "mixer"
     caps: []
-    deps: [Dep { name: "dsp" }]
+    test_caps: [.Scheduler]
+    deps: [Dep { name: "dsp" }, Dep { name: "proto" }]
 }

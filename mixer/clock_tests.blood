@@ -1,0 +1,65 @@
+namespace mixer
+
+/// Virtual time for the clock: every reading costs a microsecond, sleeping jumps to the
+/// deadline, and once `stall_at` passes, time jumps `stall_ns` ahead once.
+priv struct FakeTime {
+    pub now: std.sync.Atomic<u64>
+    pub stop_at: u64
+    pub stall_at: u64
+    pub stall_ns: u64
+    pub stalled: std.sync.Atomic<bool>
+    pub stop: std.sync.Atomic<bool>
+}
+
+priv layer Pacer.Fake(t: FakeTime): Pacer {
+    fn promote(frames: u32) -> bool { true }
+    fn now_ns() -> u64 {
+        let now = t.now.fetch_add(1000, .Relaxed)
+        if now >= t.stall_at && !t.stalled.load(.Relaxed) {
+            t.stalled.store(true, .Relaxed)
+            let _ = t.now.fetch_add(t.stall_ns, .Relaxed)
+        }
+        now
+    }
+    fn sleep_until(deadline_ns: u64) {
+        if deadline_ns > t.now.load(.Relaxed) { t.now.store(deadline_ns, .Relaxed) }
+        if deadline_ns >= t.stop_at { t.stop.store(true, .Relaxed) }
+    }
+}
+
+priv fn run_with(move g: Graph<NoProcessor>, t: FakeTime) -> Graph<NoProcessor> {
+    provide { Pacer.Fake(t) } { run(move g, t.stop) }
+}
+
+/// Runs a graph for `stop_at` ns of virtual time; returns its cycle and late-cycle counts.
+priv fn run_for(stop_at: u64, stall_at: u64, stall_ns: u64) -> (u64, u32) {
+    let (h, g) = graph<NoProcessor>()
+    let t = FakeTime {
+        now: std.sync.Atomic.new(0u64)
+        stop_at
+        stall_at
+        stall_ns
+        stalled: std.sync.Atomic.new(false)
+        stop: std.sync.Atomic.new(false)
+    }
+    let done = run_with(move g, t)
+    let meters = h.meters()
+    let counts = std.sync.Shared.with(meters) { m => (m.cycles.load(.Relaxed), m.late_cycles.load(.Relaxed)) }
+    std.sync.Shared.release(move meters)
+    done.close()
+    h.close()
+    counts
+}
+
+test "the clock runs one cycle per period until stopped" {
+    let (cycles, late) = run_for(200000000, std.u64.MAX, 0)
+    // 200 ms is 40 periods.
+    assert cycles == 40 && late == 0
+}
+
+test "the clock restarts its cadence after a stall instead of bursting" {
+    let (cycles, late) = run_for(200000000, 100000000, 50000000)
+    assert late == 1
+    // About 20 cycles before the stall, one late one, then about 10 more: no catch-up burst.
+    assert cycles >= 29 && cycles <= 33
+}

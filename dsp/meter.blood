@@ -1,0 +1,57 @@
+/// Peak and RMS metering. The audio thread updates a `Meter`; the engine publishes the readings.
+namespace dsp
+
+@derive(Copy, Eq)
+pub struct MeterReading {
+    pub peak_l: f32 = 0.0
+    pub peak_r: f32 = 0.0
+    pub rms_l: f32 = 0.0
+    pub rms_r: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct Meter {
+    priv peak_l: f32 = 0.0
+    priv peak_r: f32 = 0.0
+    priv sum_sq_l: f64 = 0.0
+    priv sum_sq_r: f64 = 0.0
+    priv count: u64 = 0
+}
+
+pub fn Meter.new() -> Meter { Meter {} }
+
+priv fn peak_of(buf: [f32], start: f32) -> f32 {
+    let p = start
+    for x in buf {
+        let a = std.f32.abs(x)
+        if a > p { p = a }
+    }
+    p
+}
+
+priv fn sum_sq(buf: [f32]) -> f64 {
+    let s: f64 = 0.0
+    for x in buf { s += (x * x).to_f64() }
+    s
+}
+
+pub fn Meter.process(mut m: Meter, left: [f32], right: [f32]) {
+    m.peak_l = peak_of(left, m.peak_l)
+    m.peak_r = peak_of(right, m.peak_r)
+    m.sum_sq_l += sum_sq(left)
+    m.sum_sq_r += sum_sq(right)
+    m.count += left.len()
+}
+
+/// Returns the reading accumulated since the last call and resets.
+pub fn Meter.take(mut m: Meter) -> MeterReading {
+    let n = std.num.max(m.count, 1).to_f64()
+    let r = MeterReading {
+        peak_l: m.peak_l
+        peak_r: m.peak_r
+        rms_l: std.f64.sqrt(m.sum_sq_l / n).to_f32()
+        rms_r: std.f64.sqrt(m.sum_sq_r / n).to_f32()
+    }
+    m = Meter {}
+    r
+}

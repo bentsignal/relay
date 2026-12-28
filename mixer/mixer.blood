@@ -1,1 +1,9 @@
+/// `mixer`: strips feed buses; every device or network stream is attached through a clock bridge
+/// that corrects sample rate and drift.
+///
+/// - `pipe.blood`: lock-free single-producer, single-consumer stereo pipes between threads.
+/// - `bridge.blood`: `InputBridge` and `OutputBridge`, which resample and steer against drift.
+/// - `ports.blood`: what strips read from (`Source`) and buses write to (`Sink`), and their effects.
+/// - `graph.blood`: the audio side (`Graph`) and the control side (`GraphHandle`).
+/// - `clock.blood`: the loop that runs the graph every 5 ms.
 namespace mixer

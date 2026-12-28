@@ -1,0 +1,59 @@
+/// The mixer clock: a loop that runs one graph cycle every `BLOCK` frames on an absolute
+/// cadence. Run it on its own thread; what it needs from the system comes through `Pacer`.
+namespace mixer
+
+/// Realtime scheduling and a precise sleep for the mixer thread. The default uses
+/// `std.sys.Clock`; the engine provides one with MMCSS and a high-resolution waitable timer.
+pub shareable service Pacer default Pacer.Std {
+    /// Asks for low-latency scheduling for the calling thread, which wakes every `frames`
+    /// frames. Returns whether it was granted.
+    fn promote(frames: u32) -> bool;
+    /// Nanoseconds on a monotonic clock.
+    fn now_ns() -> u64;
+    /// Sleeps until `deadline_ns` on that clock.
+    fn sleep_until(deadline_ns: u64);
+}
+
+pub layer Pacer.Std: Pacer needs { std.sys.Clock } {
+    fn promote(frames: u32) -> bool { false }
+    fn now_ns() -> u64 { std.sys.Clock.now() }
+    fn sleep_until(deadline_ns: u64) {
+        let now = std.sys.Clock.now()
+        if deadline_ns > now { std.sys.Clock.sleep(std.time.nanos(deadline_ns - now)) }
+    }
+}
+
+/// One cycle's length: 5 ms at 48 kHz.
+pub const PERIOD_NS: u64 = 5000000
+
+/// Runs the graph until `stop` is set, then hands it back. Counts cycles, busy time and late
+/// cycles in the graph's meters.
+pub fn run<D: ?Discard + std.Storable + Processor>(move g: Graph<D>, stop: std.sync.Atomic<bool>) -> Graph<D> needs { Pacer } {
+    let _ = Pacer.promote(BLOCK.to_u32())
+    let meters = g.meters.share()
+    let epoch = Pacer.now_ns()
+    let cycle: u64 = 0
+    while !stop.load(.Relaxed) {
+        let t0 = Pacer.now_ns()
+        g.process()
+        let busy = Pacer.now_ns() - t0
+        std.sync.Shared.with(meters) { m =>
+            let _ = m.cycles.fetch_add(1, .Relaxed)
+            let _ = m.busy_ns.fetch_add(busy, .Relaxed)
+        }
+        cycle += 1
+        let deadline = epoch + PERIOD_NS * cycle
+        let now = Pacer.now_ns()
+        if now > deadline + PERIOD_NS * 4 {
+            // We fell far behind (a system stall). Restart the cadence rather than bursting;
+            // the bridges absorb the gap.
+            std.sync.Shared.with(meters) { m => { let _ = m.late_cycles.fetch_add(1, .Relaxed) } }
+            epoch = now
+            cycle = 0
+            continue
+        }
+        if deadline > now { Pacer.sleep_until(deadline) }
+    }
+    std.sync.Shared.release(move meters)
+    g
+}

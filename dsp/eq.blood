@@ -1,0 +1,72 @@
+/// Parametric EQ made of up to `MAX_EQ_BANDS` biquads.
+namespace dsp
+
+pub const MAX_EQ_BANDS: u64 = 8
+
+pub fn EqBand.coeffs(b: EqBand, sample_rate: f32) -> BiquadCoeffs {
+    BiquadCoeffs.design(b.kind, b.freq, b.q, b.gain_db, sample_rate)
+}
+
+/// True when the band changes nothing and can be skipped.
+pub fn EqBand.is_neutral(b: EqBand) -> bool {
+    !b.enabled || (b.kind is .Peak | .LowShelf | .HighShelf && std.f32.abs(b.gain_db) < 0.01)
+}
+
+/// Realtime EQ processor. `set_bands` recomputes coefficients without resetting filter state, so
+/// parameter drags don't click.
+pub struct Equalizer {
+    priv sample_rate: f32
+    priv bands: [EqBand; 8]
+    priv filters: [Biquad; 8]
+    priv active: [bool; 8]
+    priv count: u64 = 0
+}
+
+pub fn Equalizer.new(sample_rate: f32) -> Equalizer {
+    Equalizer {
+        sample_rate
+        bands: [EqBand {}; 8]
+        filters: [Biquad {}; 8]
+        active: [false; 8]
+    }
+}
+
+pub fn Equalizer.set_bands(mut e: Equalizer, bands: [EqBand]) {
+    e.count = std.num.min(bands.len(), MAX_EQ_BANDS)
+    for i in 0..MAX_EQ_BANDS {
+        if i < e.count {
+            let b = bands[i]
+            let was_active = e.active[i]
+            e.active[i] = !b.is_neutral()
+            if e.bands[i] != b || !was_active {
+                e.bands[i] = b
+                e.filters[i].coeffs = b.coeffs(e.sample_rate)
+                if !was_active { e.filters[i].reset() }
+            }
+        } else {
+            e.active[i] = false
+        }
+    }
+}
+
+pub fn Equalizer.is_bypassed(e: Equalizer) -> bool {
+    for i in 0..e.count {
+        if e.active[i] { return false }
+    }
+    true
+}
+
+pub fn Equalizer.process(mut e: Equalizer, mut left: [f32], mut right: [f32]) {
+    for i in 0..e.count {
+        if e.active[i] { e.filters[i].process(mut left, mut right) }
+    }
+}
+
+/// Combined magnitude response of `bands` at `freq`, for drawing.
+pub fn Equalizer.response_db(bands: [EqBand], freq: f32, sample_rate: f32) -> f32 {
+    let sum: f32 = 0.0
+    for b in bands {
+        if !b.is_neutral() { sum += b.coeffs(sample_rate).magnitude_db(freq, sample_rate) }
+    }
+    sum
+}

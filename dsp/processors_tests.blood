@@ -1,0 +1,136 @@
+namespace dsp
+
+test "compressor static curve" {
+    let p = CompressorParams { knee_db: 0.0, threshold_db: -20.0, ratio: 4.0 }
+    assert Compressor.static_reduction(p, -30.0) == 0.0
+    assert std.f32.abs(Compressor.static_reduction(p, -10.0) - 7.5) < 0.0001
+}
+
+test "compressor soft knee is continuous at its edges" {
+    let p = CompressorParams { knee_db: 6.0, threshold_db: -20.0, ratio: 4.0 }
+    assert Compressor.static_reduction(p, -23.0) == 0.0
+    assert std.f32.abs(Compressor.static_reduction(p, -17.0) - 0.75 * 3.0) < 0.0001
+    assert std.f32.abs(Compressor.static_reduction(p, -20.0) - 0.75 * 9.0 / 12.0) < 0.0001
+}
+
+test "compressor settles at the static curve plus makeup" {
+    let c = Compressor.new(48000.0)
+    c.set_params(CompressorParams { enabled: true, knee_db: 0.0, threshold_db: -20.0, ratio: 4.0, makeup_db: 3.0 })
+    let l: Vec<f32> = Vec.filled(48000, db_to_gain(-10.0))
+    let r = l.clone()
+    c.process(mut l, mut r)
+    assert std.f32.abs(c.reduction_db() - 7.5) < 0.01
+    assert std.f32.abs(gain_to_db(l[47999]) - (-10.0 - 7.5 + 3.0)) < 0.05
+}
+
+test "limiter never exceeds ceiling" {
+    let lim = Limiter.new(48000.0)
+    lim.set_params(LimiterParams { enabled: true, ceiling_db: -1.0, release_ms: 50.0 })
+    let ceil = std.f32.pow(10.0, -1.0 * 0.05) + 0.000001
+    let l: Vec<f32> = Vec.with_capacity(4800)
+    for i in 0..4800u64 { l.push(if i % 700 < 30 { 1.8 } else { 0.3 }) }
+    let r = l.clone()
+    lim.process(mut l, mut r)
+    for s in l { assert std.f32.abs(s) <= ceil }
+    assert lim.reduction_db() >= 0.0
+}
+
+test "limiter delays by its lookahead and passes quiet audio" {
+    let lim = Limiter.new(48000.0)
+    lim.set_params(LimiterParams { enabled: true })
+    let l: Vec<f32> = Vec.filled(200, 0.0)
+    l[0] = 0.5
+    let r = l.clone()
+    lim.process(mut l, mut r)
+    assert l[LIMITER_LOOKAHEAD] == 0.5 && l[0] == 0.0
+}
+
+test "gate closes on silence" {
+    let g = Gate.new(48000.0)
+    g.set_params(GateParams { enabled: true, hold_ms: 0.0, release_ms: 5.0 })
+    let l: Vec<f32> = Vec.filled(48000, 0.0001)
+    let r = l.clone()
+    g.process(mut l, mut r)
+    assert std.f32.abs(l[47999]) < 0.0001 * 0.01
+    assert g.reduction_db() > 50.0
+}
+
+test "gate stays open above threshold" {
+    let g = Gate.new(48000.0)
+    g.set_params(GateParams { enabled: true })
+    let l: Vec<f32> = Vec.filled(4800, 0.1)
+    let r = l.clone()
+    g.process(mut l, mut r)
+    assert std.f32.abs(l[4799] - 0.1) < 0.000001
+}
+
+test "disabled dynamics pass audio unchanged" {
+    let g = Gate.new(48000.0)
+    let c = Compressor.new(48000.0)
+    let lim = Limiter.new(48000.0)
+    let l: Vec<f32> = Vec.filled(64, 1.5)
+    let r = l.clone()
+    g.process(mut l, mut r)
+    c.process(mut l, mut r)
+    lim.process(mut l, mut r)
+    assert l[63] == 1.5 && r[0] == 1.5
+}
+
+test "eq response sums its bands at a frequency" {
+    let bands = [
+        EqBand { freq: 1000.0, gain_db: 6.0 }
+        EqBand { freq: 1000.0, gain_db: 3.0 }
+        EqBand { enabled: false, freq: 1000.0, gain_db: 12.0 }
+        EqBand { freq: 5000.0, gain_db: 0.0 }
+    ]
+    assert std.f32.abs(Equalizer.response_db(bands, 1000.0, 48000.0) - 9.0) < 0.1
+}
+
+test "eq skips neutral bands and processes active ones" {
+    let e = Equalizer.new(48000.0)
+    e.set_bands(EqBand.default_layout())
+    assert e.is_bypassed()
+    e.set_bands([EqBand { freq: 1000.0, gain_db: -12.0 }])
+    assert !e.is_bypassed()
+    let l: Vec<f32> = Vec.with_capacity(48000)
+    for i in 0..48000u64 { l.push(std.f32.sin(2.0 * std.f32.PI * 1000.0 * i.to_f32() / 48000.0)) }
+    let r = l.clone()
+    e.process(mut l, mut r)
+    let peak: f32 = 0.0
+    for i in 24000..48000u64 { peak = std.f32.max(peak, std.f32.abs(r[i])) }
+    assert std.f32.abs(20.0 * std.f32.log10(peak) + 12.0) < 0.2
+}
+
+test "highpass is not neutral at zero gain" {
+    assert !(EqBand { kind: .HighPass, gain_db: 0.0 }).is_neutral()
+    assert (EqBand { kind: .Peak, gain_db: 0.0 }).is_neutral()
+}
+
+test "smoothed gain ramps over one block then holds" {
+    let g = SmoothedGain.new(1.0)
+    let l: Vec<f32> = Vec.filled(4, 1.0)
+    let r = l.clone()
+    g.apply(0.0, mut l, mut r)
+    assert std.f32.abs(l[0] - 0.75) < 1e-6 && std.f32.abs(l[1] - 0.5) < 1e-6 && l[3] == 0.0
+    assert g.current() == 0.0
+    let l2: Vec<f32> = Vec.filled(4, 1.0)
+    let r2 = l2.clone()
+    g.apply(0.0, mut l2, mut r2)
+    assert l2[0] == 0.0 && r2[3] == 0.0
+    let l3: Vec<f32> = Vec.filled(4, 0.5)
+    let r3 = l3.clone()
+    let unity = SmoothedGain.new(1.0)
+    unity.apply(1.0, mut l3, mut r3)
+    assert l3[2] == 0.5
+}
+
+test "meter reports peak and rms then resets" {
+    let m = Meter.new()
+    m.process([0.5, -1.0, 0.5, 0.0], [0.25, 0.25, 0.25, 0.25])
+    let r = m.take()
+    assert r.peak_l == 1.0 && r.peak_r == 0.25
+    assert std.f32.abs(r.rms_l - std.f32.sqrt(1.5 / 4.0)) < 1e-6
+    assert std.f32.abs(r.rms_r - 0.25) < 1e-6
+    let z = m.take()
+    assert z.peak_l == 0.0 && z.rms_r == 0.0
+}

@@ -1,0 +1,253 @@
+/// Clock bridges: connect a pipe running on a foreign clock (a device, a network stream) to the
+/// mixer clock, converting sample rate and steering a resampler so the pipe's fill stays just
+/// above a safety margin.
+namespace mixer
+
+/// Port statistics shown in the window's details view.
+@derive(Copy, Eq)
+pub struct BridgeStats {
+    /// Average buffered audio in the pipe, milliseconds.
+    pub buffer_ms: f32 = 0.0
+    pub ratio_ppm: f32 = 0.0
+    pub underruns: u32 = 0
+    pub overruns: u32 = 0
+}
+
+/// How a bridge sizes its safety margin. All times are in seconds.
+@derive(Copy, Eq)
+pub struct BridgeTuning {
+    /// Starting safety margin.
+    pub margin_s: f64
+    pub min_margin_s: f64
+    pub max_margin_s: f64
+    /// How much the margin grows after each underrun.
+    pub margin_step_s: f64
+    /// How long without underruns before the margin shrinks a step.
+    pub calm_period_s: f64
+}
+
+/// For local hardware devices.
+pub fn BridgeTuning.device() -> BridgeTuning {
+    BridgeTuning { margin_s: 0.0015, min_margin_s: 0.001, max_margin_s: 0.030, margin_step_s: 0.002, calm_period_s: 20.0 }
+}
+
+/// For network streams, which see much more jitter.
+pub fn BridgeTuning.network() -> BridgeTuning {
+    BridgeTuning { margin_s: 0.008, min_margin_s: 0.003, max_margin_s: 0.250, margin_step_s: 0.005, calm_period_s: 15.0 }
+}
+
+/// How often the controller looks at the pipe.
+priv const WINDOW_S: f64 = 0.25
+/// Time over which excess buffering is drained.
+priv const CORRECTION_TIME: f64 = 1.5
+/// Max steering away from the nominal ratio.
+priv const MAX_ADJUST: f64 = 0.004
+/// Excess beyond which we stop slewing and jump.
+priv const JUMP_EXCESS_S: f64 = 0.060
+
+@derive(Copy)
+priv struct DriftController {
+    rate: f64
+    nominal: f64
+    tuning: BridgeTuning
+    margin_frames: f64
+    /// Mixer-clock time, in seconds, advanced by every read or write.
+    now: f64 = 0.0
+    last_update: f64 = 0.0
+    last_underruns: u32 = 0
+    calm_since: f64 = 0.0
+    smoothed_fill: f64 = 0.0
+}
+
+@derive(Copy)
+priv enum Steer {
+    Keep
+    Ratio(f64)
+    /// Too much buffered: drop this many frames at once.
+    Jump(u64, f64)
+}
+
+priv fn drift_new(rate: u32, nominal: f64, tuning: BridgeTuning) -> DriftController {
+    DriftController { rate: rate.to_f64(), nominal, tuning, margin_frames: tuning.margin_s * rate.to_f64() }
+}
+
+priv fn drift_prime_frames(c: DriftController, p: PipeShared) -> u32 {
+    let m = c.margin_frames.to_u32()
+    let r = p.max_read()
+    if m > std.u32.MAX - r { std.u32.MAX } else { m + r }
+}
+
+/// One step of the controller; returns its next state and what to do.
+priv fn drift_update(c: DriftController, p: PipeShared, mixer_frames: u64) -> (DriftController, Steer) {
+    let ctl = c
+    ctl.now += mixer_frames.to_f64() / dsp.ENGINE_RATE.to_f64()
+    let now = ctl.now
+    if now - ctl.last_update < WINDOW_S { return (ctl, .Keep) }
+    ctl.last_update = now
+
+    let underruns = p.underruns()
+    if underruns != ctl.last_underruns {
+        ctl.last_underruns = underruns
+        ctl.calm_since = now
+        let max = ctl.tuning.max_margin_s * ctl.rate
+        ctl.margin_frames = std.f64.min(ctl.margin_frames + ctl.tuning.margin_step_s * ctl.rate, max)
+        p.set_prime_frames(drift_prime_frames(ctl, p))
+    } else if now - ctl.calm_since > ctl.tuning.calm_period_s {
+        ctl.calm_since = now
+        let min = ctl.tuning.min_margin_s * ctl.rate
+        ctl.margin_frames = std.f64.max(ctl.margin_frames - 0.0005 * ctl.rate, min)
+        p.set_prime_frames(drift_prime_frames(ctl, p))
+    }
+
+    let .Some(min_fill_u) = p.take_min_fill() else { return (ctl, .Keep) }
+    if !p.is_primed() { return (ctl, .Keep) }
+    let min_fill = min_fill_u.to_f64()
+    ctl.smoothed_fill = if ctl.smoothed_fill == 0.0 { min_fill } else { ctl.smoothed_fill * 0.8 + min_fill * 0.2 }
+    let excess = min_fill - ctl.margin_frames
+    if excess > JUMP_EXCESS_S * ctl.rate {
+        ctl.smoothed_fill = ctl.margin_frames
+        return (ctl, .Jump(excess.to_u64(), ctl.nominal))
+    }
+    let adjust = std.f64.clamp(excess / (CORRECTION_TIME * ctl.rate), 0.0 - MAX_ADJUST, MAX_ADJUST)
+    (ctl, .Ratio(ctl.nominal * (1.0 + adjust)))
+}
+
+priv const SCRATCH: u64 = 16384
+
+/// Reads from a pipe on a foreign clock and delivers mixer-rate audio.
+pub linear struct InputBridge {
+    priv reader: PipeReader
+    priv rs: dsp.Resampler
+    priv ctl: DriftController
+    priv scratch_l: Vec<f32>
+    priv scratch_r: Vec<f32>
+}
+
+pub fn InputBridge.new(move reader: PipeReader, tuning: BridgeTuning) -> InputBridge {
+    let rate = reader.rate()
+    let nominal = rate.to_f64() / dsp.ENGINE_RATE.to_f64()
+    let ctl = drift_new(rate, nominal, tuning)
+    let prime = ctl.margin_frames.to_u32() + 512
+    reader.with { p => p.set_prime_frames(prime) }
+    InputBridge {
+        reader
+        rs: dsp.Resampler.new(nominal)
+        ctl
+        scratch_l: Vec.filled(SCRATCH, 0.0)
+        scratch_r: Vec.filled(SCRATCH, 0.0)
+    }
+}
+
+/// Another handle on the pipe's shared state. Release it with `std.sync.Shared.release`.
+pub fn InputBridge.state(b: InputBridge) -> std.sync.Shared<PipeShared> { b.reader.state() }
+
+/// Closes the pipe's reading end.
+pub fn InputBridge.close(move b: InputBridge) {
+    let InputBridge { reader, .. } = b
+    reader.close()
+}
+
+pub fn InputBridge.stats(b: InputBridge) -> BridgeStats {
+    let fill = b.ctl.smoothed_fill + b.rs.buffered_input()
+    let ms = (fill / b.ctl.rate * 1000.0).to_f32()
+    let ppm = ((b.rs.ratio() / b.rs.nominal_ratio() - 1.0) * 1000000.0).to_f32()
+    b.reader.with { p => BridgeStats { buffer_ms: ms, ratio_ppm: ppm, underruns: p.underruns(), overruns: p.overruns() } }
+}
+
+/// Fills `left`/`right` completely; silence where no audio is available. Returns false if the
+/// output is entirely silence because no data flowed.
+pub fn InputBridge.read(mut b: InputBridge, mut left: [f32], mut right: [f32]) -> bool {
+    let n = left.len()
+    let c = b.ctl
+    let (ctl, steer) = b.reader.with { p => drift_update(c, p, n) }
+    b.ctl = ctl
+    match steer {
+        .Keep => {}
+        .Ratio(r) => b.rs.set_ratio(r)
+        .Jump(frames, r) => {
+            let _ = b.reader.skip(frames)
+            b.rs.set_ratio(r)
+        }
+    }
+    let need = std.num.min(std.num.min(b.rs.input_needed(n), b.scratch_l.len()), b.rs.free_space())
+    let got: u64 = 0
+    if need > 0 {
+        got = b.reader.read_planar(mut b.scratch_l.slice_mut(0, need), mut b.scratch_r.slice_mut(0, need))
+        if got == 0 && !b.reader.with({ p => p.is_primed() }) {
+            // Not delivering yet; keep the resampler history clean.
+            for s in mut left { s = 0.0 }
+            for s in mut right { s = 0.0 }
+            return false
+        }
+        // Underrun frames come back as silence; feed them to keep timing.
+        let _ = b.rs.push(b.scratch_l.view_of()[0..need], b.scratch_r.view_of()[0..need])
+    }
+    let produced = b.rs.pull(mut left, mut right)
+    for i in produced..n {
+        left[i] = 0.0
+        right[i] = 0.0
+    }
+    got > 0 || need == 0
+}
+
+/// Takes mixer-rate audio and writes it into a pipe consumed on a foreign clock.
+pub linear struct OutputBridge {
+    priv writer: PipeWriter
+    priv rs: dsp.Resampler
+    priv ctl: DriftController
+    priv scratch_l: Vec<f32>
+    priv scratch_r: Vec<f32>
+}
+
+pub fn OutputBridge.new(move writer: PipeWriter, tuning: BridgeTuning) -> OutputBridge {
+    let rate = writer.rate()
+    let nominal = dsp.ENGINE_RATE.to_f64() / rate.to_f64()
+    let ctl = drift_new(rate, nominal, tuning)
+    let prime = ctl.margin_frames.to_u32() + 480
+    writer.with { p => p.set_prime_frames(prime) }
+    OutputBridge {
+        writer
+        rs: dsp.Resampler.new(nominal)
+        ctl
+        scratch_l: Vec.filled(SCRATCH, 0.0)
+        scratch_r: Vec.filled(SCRATCH, 0.0)
+    }
+}
+
+/// Another handle on the pipe's shared state. Release it with `std.sync.Shared.release`.
+pub fn OutputBridge.state(b: OutputBridge) -> std.sync.Shared<PipeShared> { b.writer.state() }
+
+/// Closes the pipe's writing end, which marks it inactive.
+pub fn OutputBridge.close(move b: OutputBridge) {
+    let OutputBridge { writer, .. } = b
+    writer.close()
+}
+
+pub fn OutputBridge.stats(b: OutputBridge) -> BridgeStats {
+    let ms = (b.ctl.smoothed_fill / b.ctl.rate * 1000.0).to_f32()
+    let ppm = ((b.rs.ratio() / b.rs.nominal_ratio() - 1.0) * 1000000.0).to_f32()
+    b.writer.with { p => BridgeStats { buffer_ms: ms, ratio_ppm: ppm, underruns: p.underruns(), overruns: p.overruns() } }
+}
+
+pub fn OutputBridge.write(mut b: OutputBridge, left: [f32], right: [f32]) {
+    let n_in = left.len()
+    let c = b.ctl
+    let (ctl, steer) = b.writer.with { p => drift_update(c, p, n_in) }
+    b.ctl = ctl
+    match steer {
+        .Keep => {}
+        .Ratio(r) => b.rs.set_ratio(r)
+        .Jump(_, r) => {
+            b.rs.set_ratio(r)
+            // Too much buffered downstream: drop this block.
+            return
+        }
+    }
+    let _ = b.rs.push(left, right)
+    loop {
+        let n = b.rs.pull(mut b.scratch_l, mut b.scratch_r)
+        if n == 0 { break }
+        let _ = b.writer.write_planar(b.scratch_l.view_of()[0..n], b.scratch_r.view_of()[0..n])
+        if n < b.scratch_l.len() { break }
+    }
+}

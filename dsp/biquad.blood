@@ -1,0 +1,147 @@
+/// RBJ cookbook biquads in transposed direct form II.
+namespace dsp
+
+@derive(Copy, Eq)
+pub struct BiquadCoeffs {
+    pub b0: f32 = 1.0
+    pub b1: f32 = 0.0
+    pub b2: f32 = 0.0
+    pub a1: f32 = 0.0
+    pub a2: f32 = 0.0
+}
+
+/// Passes audio through unchanged.
+pub const BIQUAD_IDENTITY: BiquadCoeffs = BiquadCoeffs { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 }
+
+pub fn BiquadCoeffs.design(kind: FilterKind, freq: f32, q: f32, gain_db: f32, sample_rate: f32) -> BiquadCoeffs {
+    let f = std.f32.clamp(freq, 10.0, sample_rate * 0.49)
+    let qq = std.f32.clamp(q, 0.05, 40.0)
+    let w0 = 2.0 * std.f32.PI * f / sample_rate
+    let sin = std.f32.sin(w0)
+    let cos = std.f32.cos(w0)
+    let alpha = sin / (2.0 * qq)
+    let a = std.f32.pow(10.0, gain_db / 40.0)
+    let b0: f32 = 0.0
+    let b1: f32 = 0.0
+    let b2: f32 = 0.0
+    let a0: f32 = 1.0
+    let a1: f32 = 0.0
+    let a2: f32 = 0.0
+    match kind {
+        .Peak => {
+            b0 = 1.0 + alpha * a
+            b1 = -2.0 * cos
+            b2 = 1.0 - alpha * a
+            a0 = 1.0 + alpha / a
+            a1 = -2.0 * cos
+            a2 = 1.0 - alpha / a
+        }
+        .LowShelf => {
+            let sq = 2.0 * std.f32.sqrt(a) * alpha
+            b0 = a * ((a + 1.0) - (a - 1.0) * cos + sq)
+            b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cos)
+            b2 = a * ((a + 1.0) - (a - 1.0) * cos - sq)
+            a0 = (a + 1.0) + (a - 1.0) * cos + sq
+            a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cos)
+            a2 = (a + 1.0) + (a - 1.0) * cos - sq
+        }
+        .HighShelf => {
+            let sq = 2.0 * std.f32.sqrt(a) * alpha
+            b0 = a * ((a + 1.0) + (a - 1.0) * cos + sq)
+            b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cos)
+            b2 = a * ((a + 1.0) + (a - 1.0) * cos - sq)
+            a0 = (a + 1.0) - (a - 1.0) * cos + sq
+            a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cos)
+            a2 = (a + 1.0) - (a - 1.0) * cos - sq
+        }
+        .LowPass => {
+            b0 = (1.0 - cos) / 2.0
+            b1 = 1.0 - cos
+            b2 = (1.0 - cos) / 2.0
+            a0 = 1.0 + alpha
+            a1 = -2.0 * cos
+            a2 = 1.0 - alpha
+        }
+        .HighPass => {
+            b0 = (1.0 + cos) / 2.0
+            b1 = 0.0 - (1.0 + cos)
+            b2 = (1.0 + cos) / 2.0
+            a0 = 1.0 + alpha
+            a1 = -2.0 * cos
+            a2 = 1.0 - alpha
+        }
+        .Notch => {
+            b0 = 1.0
+            b1 = -2.0 * cos
+            b2 = 1.0
+            a0 = 1.0 + alpha
+            a1 = -2.0 * cos
+            a2 = 1.0 - alpha
+        }
+    }
+    BiquadCoeffs { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 }
+}
+
+/// Magnitude response in dB at `freq`, used by the window to draw EQ curves.
+pub fn BiquadCoeffs.magnitude_db(c: BiquadCoeffs, freq: f32, sample_rate: f32) -> f32 {
+    let w = 2.0 * std.f32.PI * freq / sample_rate
+    let s1 = std.f32.sin(w)
+    let c1 = std.f32.cos(w)
+    let s2 = std.f32.sin(2.0 * w)
+    let c2 = std.f32.cos(2.0 * w)
+    let nr = c.b0 + c.b1 * c1 + c.b2 * c2
+    let ni = 0.0 - (c.b1 * s1 + c.b2 * s2)
+    let dr = 1.0 + c.a1 * c1 + c.a2 * c2
+    let di = 0.0 - (c.a1 * s1 + c.a2 * s2)
+    let num = nr * nr + ni * ni
+    let den = std.f32.max(dr * dr + di * di, 1e-20)
+    10.0 * std.f32.log10(std.f32.max(num / den, 1e-20))
+}
+
+/// One stereo biquad section.
+@derive(Copy)
+pub struct Biquad {
+    pub coeffs: BiquadCoeffs = BIQUAD_IDENTITY
+    priv zl0: f32 = 0.0
+    priv zl1: f32 = 0.0
+    priv zr0: f32 = 0.0
+    priv zr1: f32 = 0.0
+}
+
+pub fn Biquad.new(coeffs: BiquadCoeffs) -> Biquad { Biquad { coeffs } }
+
+pub fn Biquad.reset(mut b: Biquad) {
+    b.zl0 = 0.0
+    b.zl1 = 0.0
+    b.zr0 = 0.0
+    b.zr1 = 0.0
+}
+
+/// Flushes a denormal that accumulates in silence.
+priv fn flush(v: f32) -> f32 { if std.f32.abs(v) < 1e-20 { 0.0 } else { v } }
+
+pub fn Biquad.process(mut b: Biquad, mut left: [f32], mut right: [f32]) {
+    let c = b.coeffs
+    let z0 = b.zl0
+    let z1 = b.zl1
+    for s in mut left {
+        let x = s
+        let y = c.b0 * x + z0
+        z0 = c.b1 * x - c.a1 * y + z1
+        z1 = c.b2 * x - c.a2 * y
+        s = y
+    }
+    b.zl0 = flush(z0)
+    b.zl1 = flush(z1)
+    z0 = b.zr0
+    z1 = b.zr1
+    for s in mut right {
+        let x = s
+        let y = c.b0 * x + z0
+        z0 = c.b1 * x - c.a1 * y + z1
+        z1 = c.b2 * x - c.a2 * y
+        s = y
+    }
+    b.zr0 = flush(z0)
+    b.zr1 = flush(z1)
+}

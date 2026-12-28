@@ -1,0 +1,536 @@
+/// The realtime mixing graph.
+///
+/// The control side (`GraphHandle`) owns all allocation. It sends built objects to the audio side
+/// (`Graph`) through a lock-free queue and gets replaced objects back through another queue, so
+/// nothing is freed on the audio thread.
+namespace mixer
+
+/// Frames processed per mixer cycle: 5 ms at 48 kHz.
+pub const BLOCK: u64 = 240
+pub const MAX_STRIPS: u64 = 64
+pub const MAX_BUSES: u64 = 64
+/// Room in each queue between the threads.
+priv const QUEUE: u64 = 4096
+/// Garbage the audio thread can hold while the garbage queue is full.
+priv const SPILL: u64 = 64
+
+/// An input strip on the audio side. `D` is the engine's extra processor type.
+pub linear struct StripRt<D> {
+    priv slot: u64
+    /// False once removed; a removed slot keeps its buffers until a new strip replaces it.
+    priv live: bool = true
+    priv source: Source
+    priv gain: f32
+    priv mute: bool
+    priv routes: u64
+    priv fx: EffectsRt
+    priv denoise: Option<D>
+    priv g_gain: dsp.SmoothedGain
+    priv g_mute: dsp.SmoothedGain
+    priv meter: dsp.Meter = dsp.Meter.new()
+    priv l: Vec<f32>
+    priv r: Vec<f32>
+}
+
+/// Builds a strip on the control thread. `routes` has bit `n` set for each bus slot `n` it feeds.
+pub fn StripRt.new<D: ?Discard>(slot: u64, move source: Source, gain_db: f32, mute: bool, routes: u64, move fx: EffectsRt, move denoise: Option<D>) -> StripRt<D> {
+    StripRt {
+        slot
+        source
+        gain: dsp.db_to_gain(gain_db)
+        mute
+        routes
+        fx
+        denoise
+        g_gain: dsp.SmoothedGain.new(dsp.db_to_gain(gain_db))
+        g_mute: dsp.SmoothedGain.new(if mute { 0.0 } else { 1.0 })
+        l: Vec.filled(BLOCK, 0.0)
+        r: Vec.filled(BLOCK, 0.0)
+    }
+}
+
+priv fn strip_close<D: ?Discard + Processor>(move s: StripRt<D>) {
+    let StripRt { source, denoise, .. } = s
+    source.close()
+    processor_close(move denoise)
+}
+
+priv fn processor_close<D: ?Discard + Processor>(move d: Option<D>) {
+    match move d {
+        .Some(p) => Processor.close<D>(move p)
+        .None => {}
+    }
+}
+
+/// An output bus on the audio side.
+pub linear struct BusRt {
+    priv slot: u64
+    priv live: bool = true
+    priv sink: Sink
+    priv gain: f32
+    priv mute: bool
+    priv fx: EffectsRt
+    priv g_gain: dsp.SmoothedGain
+    priv g_mute: dsp.SmoothedGain
+    priv meter: dsp.Meter = dsp.Meter.new()
+    priv l: Vec<f32>
+    priv r: Vec<f32>
+}
+
+pub fn BusRt.new(slot: u64, move sink: Sink, gain_db: f32, mute: bool, move fx: EffectsRt) -> BusRt {
+    BusRt {
+        slot
+        sink
+        gain: dsp.db_to_gain(gain_db)
+        mute
+        fx
+        g_gain: dsp.SmoothedGain.new(dsp.db_to_gain(gain_db))
+        g_mute: dsp.SmoothedGain.new(if mute { 0.0 } else { 1.0 })
+        l: Vec.filled(BLOCK, 0.0)
+        r: Vec.filled(BLOCK, 0.0)
+    }
+}
+
+priv fn bus_close(move b: BusRt) {
+    let BusRt { sink, .. } = b
+    sink.close()
+}
+
+/// A change for the audio side. Gains are linear.
+pub linear enum MixerCmd<D> {
+    AddStrip(StripRt<D>)
+    RemoveStrip(u64)
+    SetStripSource { slot: u64, source: Source }
+    SetStripGain { slot: u64, gain: f32 }
+    SetStripMute { slot: u64, mute: bool }
+    SetStripRoutes { slot: u64, routes: u64 }
+    SetStripEffects { slot: u64, effects: proto.Effects }
+    SetStripDenoise { slot: u64, denoise: Option<D> }
+    AddBus(BusRt)
+    RemoveBus(u64)
+    SetBusSink { slot: u64, sink: Sink }
+    SetBusGain { slot: u64, gain: f32 }
+    SetBusMute { slot: u64, mute: bool }
+    SetBusEffects { slot: u64, effects: proto.Effects }
+}
+
+/// Objects handed back to the control thread to be dropped there.
+priv linear enum Garbage<D> {
+    Strip(StripRt<D>)
+    Bus(BusRt)
+    Source(Source)
+    Sink(Sink)
+    Effects(proto.Effects)
+    Processor(D)
+}
+
+priv fn garbage_close<D: ?Discard + Processor>(move g: Garbage<D>) {
+    match move g {
+        .Strip(s) => strip_close(move s)
+        .Bus(b) => bus_close(move b)
+        .Source(s) => s.close()
+        .Sink(s) => s.close()
+        .Effects(_) => {}
+        .Processor(p) => Processor.close<D>(move p)
+    }
+}
+
+priv fn cmd_close<D: ?Discard + Processor>(move c: MixerCmd<D>) {
+    match move c {
+        .AddStrip(s) => strip_close(move s)
+        .SetStripSource { source, .. } => source.close()
+        .SetStripDenoise { denoise, .. } => processor_close(move denoise)
+        .AddBus(b) => bus_close(move b)
+        .SetBusSink { sink, .. } => sink.close()
+        .RemoveStrip(_) => {}
+        .SetStripGain { .. } => {}
+        .SetStripMute { .. } => {}
+        .SetStripRoutes { .. } => {}
+        .SetStripEffects { .. } => {}
+        .RemoveBus(_) => {}
+        .SetBusGain { .. } => {}
+        .SetBusMute { .. } => {}
+        .SetBusEffects { .. } => {}
+    }
+}
+
+priv const METER_FIELDS: u64 = 5
+
+/// Meter values shared between the audio thread and readers: per slot, peak and RMS of each
+/// channel and the gain reduction, as `f32` bits.
+pub struct MeterBank {
+    priv strips: Vec<std.sync.Atomic<u32>>
+    priv buses: Vec<std.sync.Atomic<u32>>
+    /// Audio-thread health.
+    pub cycles: std.sync.Atomic<u64>
+    pub busy_ns: std.sync.Atomic<u64>
+    pub late_cycles: std.sync.Atomic<u32>
+}
+
+priv fn meter_bank_new() -> MeterBank {
+    MeterBank {
+        strips: Vec.zeroed_atomic_u32(MAX_STRIPS * METER_FIELDS)
+        buses: Vec.zeroed_atomic_u32(MAX_BUSES * METER_FIELDS)
+        cycles: std.sync.Atomic.new(0u64)
+        busy_ns: std.sync.Atomic.new(0u64)
+        late_cycles: std.sync.Atomic.new(0u32)
+    }
+}
+
+/// Raises `a` to `v` if `v` is larger.
+priv fn atomic_max_f32(a: std.sync.Atomic<u32>, v: f32) {
+    let old = a.load(.Relaxed)
+    while v > std.f32.from_bits(old) {
+        let (seen, ok) = a.compare_exchange(old, std.f32.to_bits(v), .Relaxed, .Relaxed)
+        if ok { break }
+        old = seen
+    }
+}
+
+priv fn publish(arr: [std.sync.Atomic<u32>], slot: u64, r: dsp.MeterReading, reduction: f32) {
+    let base = slot * METER_FIELDS
+    atomic_max_f32(arr[base], r.peak_l)
+    atomic_max_f32(arr[base + 1], r.peak_r)
+    // RMS: one-pole smoothing across blocks.
+    let old_l = std.f32.from_bits(arr[base + 2].load(.Relaxed))
+    arr[base + 2].store(std.f32.to_bits(old_l * 0.8 + r.rms_l * 0.2), .Relaxed)
+    let old_r = std.f32.from_bits(arr[base + 3].load(.Relaxed))
+    arr[base + 3].store(std.f32.to_bits(old_r * 0.8 + r.rms_r * 0.2), .Relaxed)
+    arr[base + 4].store(std.f32.to_bits(reduction), .Relaxed)
+}
+
+/// Reads a slot's level; the peaks reset so each read sees the peak since the last one.
+priv fn read_level(arr: [std.sync.Atomic<u32>], slot: u64) -> proto.Level {
+    let base = slot * METER_FIELDS
+    proto.Level {
+        peak_l: std.f32.from_bits(arr[base].swap(0, .Relaxed))
+        peak_r: std.f32.from_bits(arr[base + 1].swap(0, .Relaxed))
+        rms_l: std.f32.from_bits(arr[base + 2].load(.Relaxed))
+        rms_r: std.f32.from_bits(arr[base + 3].load(.Relaxed))
+        reduction_db: std.f32.from_bits(arr[base + 4].load(.Relaxed))
+    }
+}
+
+priv fn clear_level(arr: [std.sync.Atomic<u32>], slot: u64) {
+    for i in 0..METER_FIELDS { arr[slot * METER_FIELDS + i].store(0, .Relaxed) }
+}
+
+pub fn MeterBank.strip(m: MeterBank, slot: u64) -> proto.Level { read_level(m.strips.view_of(), slot) }
+
+pub fn MeterBank.bus(m: MeterBank, slot: u64) -> proto.Level { read_level(m.buses.view_of(), slot) }
+
+/// The audio-thread side. Run `process` once per `BLOCK` frames.
+pub linear struct Graph<D> {
+    priv strips: Vec<StripRt<D>>
+    priv buses: Vec<BusRt>
+    priv cmds: std.sync.Channel<MixerCmd<D>>
+    priv garbage: std.sync.Sink<Garbage<D>>
+    priv spill: Vec<Garbage<D>>
+    priv meters: std.sync.Shared<MeterBank>
+}
+
+/// The control-thread side.
+pub linear struct GraphHandle<D> {
+    priv cmds: std.sync.Sink<MixerCmd<D>>
+    priv garbage: std.sync.Channel<Garbage<D>>
+    priv meters: std.sync.Shared<MeterBank>
+}
+
+/// An empty slot: a removed strip with nothing to read.
+priv fn idle_strip<D: ?Discard>(slot: u64) -> StripRt<D> {
+    let s = StripRt.new<D>(slot, .Silence, 0.0, false, 0, EffectsRt.new(proto.Effects {}), .None)
+    s.live = false
+    s
+}
+
+priv fn idle_bus(slot: u64) -> BusRt {
+    let b = BusRt.new(slot, .Discard, 0.0, false, EffectsRt.new(proto.Effects {}))
+    b.live = false
+    b
+}
+
+/// Creates both sides of a graph with every slot empty.
+pub fn graph<D: ?Discard>() -> (GraphHandle<D>, Graph<D>) {
+    let cmds: std.sync.Channel<MixerCmd<D>> = std.sync.Channel.new(QUEUE)
+    let garbage: std.sync.Channel<Garbage<D>> = std.sync.Channel.new(QUEUE)
+    let cmd_tx = cmds.sink()
+    let garbage_tx = garbage.sink()
+    let meters = std.sync.Shared.new(meter_bank_new())
+    let meters2 = meters.share()
+    let strips: Vec<StripRt<D>> = Vec.new_linear()
+    for i in 0..MAX_STRIPS { strips.push_linear(idle_strip<D>(i)) }
+    let buses: Vec<BusRt> = Vec.new_linear()
+    for i in 0..MAX_BUSES { buses.push_linear(idle_bus(i)) }
+    let spill: Vec<Garbage<D>> = Vec.new_linear()
+    spill.reserve(SPILL)
+    (
+        GraphHandle { cmds: cmd_tx, garbage, meters: meters2 },
+        Graph { strips, buses, cmds, garbage: garbage_tx, spill, meters },
+    )
+}
+
+/// Queues a command. Hands it back if the audio thread has stalled for a long time.
+pub fn GraphHandle.send<D: ?Discard + Processor>(mut h: GraphHandle<D>, move cmd: MixerCmd<D>) -> Result<(), MixerCmd<D>> {
+    h.collect_garbage()
+    match h.cmds.try_send(move cmd) {
+        .Ok(_) => .Ok(())
+        .Err(e) => match move e {
+            .Full { item } => .Err(move item)
+            .Closed { item } => .Err(move item)
+        }
+    }
+}
+
+/// Queues a command, disposing of it if the audio thread can't take it.
+pub fn GraphHandle.send_or_drop<D: ?Discard + Processor>(mut h: GraphHandle<D>, move cmd: MixerCmd<D>) -> bool {
+    match move h.send(move cmd) {
+        .Ok(_) => true
+        .Err(c) => {
+            cmd_close(move c)
+            false
+        }
+    }
+}
+
+/// Drops what the audio thread handed back.
+pub fn GraphHandle.collect_garbage<D: ?Discard + Processor>(mut h: GraphHandle<D>) {
+    loop {
+        match h.garbage.try_recv() {
+            .Ok(g) => garbage_close(move g)
+            .Err(_) => break
+        }
+    }
+}
+
+/// Another handle on the meters. Release it with `std.sync.Shared.release`.
+pub fn GraphHandle.meters<D: ?Discard>(h: GraphHandle<D>) -> std.sync.Shared<MeterBank> { h.meters.share() }
+
+pub fn GraphHandle.strip_level<D: ?Discard>(h: GraphHandle<D>, slot: u64) -> proto.Level {
+    std.sync.Shared.with(h.meters) { m => m.strip(slot) }
+}
+
+pub fn GraphHandle.bus_level<D: ?Discard>(h: GraphHandle<D>, slot: u64) -> proto.Level {
+    std.sync.Shared.with(h.meters) { m => m.bus(slot) }
+}
+
+/// Closes the control side; the graph sees no more commands.
+pub fn GraphHandle.close<D: ?Discard + Processor>(move h: GraphHandle<D>) {
+    h.collect_garbage()
+    let GraphHandle { cmds, garbage, meters } = h
+    std.sync.Sink.release(move cmds)
+    std.sync.Channel.close_drain(move garbage) { move g => garbage_close(move g) }
+    std.sync.Shared.release(move meters)
+}
+
+/// Disposes of the audio side and everything it holds, on whatever thread calls it.
+pub fn Graph.close<D: ?Discard + Processor>(move g: Graph<D>) {
+    let Graph { strips, buses, cmds, garbage, spill, meters } = g
+    strips.drain_with { move s => strip_close(move s) }
+    buses.drain_with { move b => bus_close(move b) }
+    spill.drain_with { move x => garbage_close(move x) }
+    std.sync.Channel.close_drain(move cmds) { move c => cmd_close(move c) }
+    std.sync.Sink.release(move garbage)
+    std.sync.Shared.release(move meters)
+}
+
+/// Another handle on the meters. Release it with `std.sync.Shared.release`.
+pub fn Graph.meters<D: ?Discard>(g: Graph<D>) -> std.sync.Shared<MeterBank> { g.meters.share() }
+
+priv fn trash<D: ?Discard + Processor>(mut g: Graph<D>, move x: Garbage<D>) {
+    match g.garbage.try_send(move x) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let item = match move e {
+                .Full { item } => item
+                .Closed { item } => item
+            }
+            // The control thread is stuck: hold on to it rather than free it here, unless even
+            // the spill is full.
+            if g.spill.len_linear() < SPILL { g.spill.push_linear(move item) } else { garbage_close(move item) }
+        }
+    }
+}
+
+/// Retries garbage held back while the queue was full.
+priv fn unspill<D: ?Discard + Processor>(mut g: Graph<D>) {
+    while g.spill.len_linear() > 0 {
+        let x = g.spill.pop_linear() catch { NotFound { .. } => return }
+        match g.garbage.try_send(move x) {
+            .Ok(_) => {}
+            .Err(e) => {
+                let item = match move e {
+                    .Full { item } => item
+                    .Closed { item } => item
+                }
+                g.spill.push_linear(move item)
+                return
+            }
+        }
+    }
+}
+
+priv fn apply<D: ?Discard + std.Storable + Processor>(mut g: Graph<D>, move cmd: MixerCmd<D>) {
+    match move cmd {
+        .AddStrip(s) => {
+            let slot = s.slot
+            if slot >= MAX_STRIPS {
+                trash(mut g, .Strip(move s))
+                return
+            }
+            std.sync.Shared.with(g.meters) { m => clear_level(m.strips.view_of(), slot) }
+            let old = std.mem.replace(mut g.strips[slot], move s)
+            trash(mut g, .Strip(move old))
+        }
+        .RemoveStrip(slot) => {
+            if slot >= MAX_STRIPS { return }
+            let old = std.mem.replace(mut g.strips[slot].source, .Silence)
+            trash(mut g, .Source(move old))
+            let d = g.strips[slot].denoise.take()
+            match move d {
+                .Some(p) => trash(mut g, .Processor(move p))
+                .None => {}
+            }
+            g.strips[slot].live = false
+            std.sync.Shared.with(g.meters) { m => clear_level(m.strips.view_of(), slot) }
+        }
+        .SetStripSource { slot, source } => {
+            if slot < MAX_STRIPS && g.strips[slot].live {
+                let old = std.mem.replace(mut g.strips[slot].source, move source)
+                trash(mut g, .Source(move old))
+            } else {
+                trash(mut g, .Source(move source))
+            }
+        }
+        .SetStripGain { slot, gain } => if slot < MAX_STRIPS { g.strips[slot].gain = gain }
+        .SetStripMute { slot, mute } => if slot < MAX_STRIPS { g.strips[slot].mute = mute }
+        .SetStripRoutes { slot, routes } => if slot < MAX_STRIPS { g.strips[slot].routes = routes }
+        .SetStripEffects { slot, effects } => {
+            if slot < MAX_STRIPS { g.strips[slot].fx.apply(effects) }
+            trash(mut g, .Effects(move effects))
+        }
+        .SetStripDenoise { slot, denoise } => {
+            let old = if slot < MAX_STRIPS && g.strips[slot].live {
+                std.mem.replace(mut g.strips[slot].denoise, move denoise)
+            } else {
+                denoise
+            }
+            match move old {
+                .Some(p) => trash(mut g, .Processor(move p))
+                .None => {}
+            }
+        }
+        .AddBus(b) => {
+            let slot = b.slot
+            if slot >= MAX_BUSES {
+                trash(mut g, .Bus(move b))
+                return
+            }
+            std.sync.Shared.with(g.meters) { m => clear_level(m.buses.view_of(), slot) }
+            let old = std.mem.replace(mut g.buses[slot], move b)
+            trash(mut g, .Bus(move old))
+        }
+        .RemoveBus(slot) => {
+            if slot >= MAX_BUSES { return }
+            let old = std.mem.replace(mut g.buses[slot].sink, .Discard)
+            trash(mut g, .Sink(move old))
+            g.buses[slot].live = false
+            std.sync.Shared.with(g.meters) { m => clear_level(m.buses.view_of(), slot) }
+        }
+        .SetBusSink { slot, sink } => {
+            if slot < MAX_BUSES && g.buses[slot].live {
+                let old = std.mem.replace(mut g.buses[slot].sink, move sink)
+                trash(mut g, .Sink(move old))
+            } else {
+                trash(mut g, .Sink(move sink))
+            }
+        }
+        .SetBusGain { slot, gain } => if slot < MAX_BUSES { g.buses[slot].gain = gain }
+        .SetBusMute { slot, mute } => if slot < MAX_BUSES { g.buses[slot].mute = mute }
+        .SetBusEffects { slot, effects } => {
+            if slot < MAX_BUSES { g.buses[slot].fx.apply(effects) }
+            trash(mut g, .Effects(move effects))
+        }
+    }
+}
+
+/// Runs the strip's extra processor in place, if it has one.
+priv fn run_denoise<D: ?Discard + std.Storable + Processor>(mut s: StripRt<D>) {
+    let d = s.denoise.take()
+    match move d {
+        .Some(p) => {
+            p.process(mut s.l, mut s.r)
+            let none = std.mem.replace(mut s.denoise, .Some(move p))
+            processor_close(move none)
+        }
+        .None => {}
+    }
+}
+
+/// Reads, processes and meters one strip. Returns the buses to mix it into (none when muted).
+priv fn run_strip<D: ?Discard + std.Storable + Processor>(mut s: StripRt<D>, meters: std.sync.Shared<MeterBank>) -> u64 {
+    let _ = s.source.read(mut s.l, mut s.r)
+    run_denoise(mut s)
+    s.fx.process(mut s.l, mut s.r)
+    s.g_gain.apply(s.gain, mut s.l, mut s.r)
+    // Meter before mute so a muted input still shows it's alive.
+    s.meter.process(s.l, s.r)
+    let reading = s.meter.take()
+    let reduction = s.fx.reduction_db()
+    let slot = s.slot
+    std.sync.Shared.with(meters) { m => publish(m.strips.view_of(), slot, reading, reduction) }
+    let silent = s.mute && s.g_mute.current() == 0.0
+    s.g_mute.apply(if s.mute { 0.0 } else { 1.0 }, mut s.l, mut s.r)
+    if silent { 0 } else { s.routes }
+}
+
+priv fn clear_bus(mut b: BusRt) {
+    for x in mut b.l { x = 0.0 }
+    for x in mut b.r { x = 0.0 }
+}
+
+/// Processes, meters and delivers one bus.
+priv fn run_bus(mut b: BusRt, meters: std.sync.Shared<MeterBank>) {
+    b.fx.process(mut b.l, mut b.r)
+    b.g_gain.apply(b.gain, mut b.l, mut b.r)
+    b.g_mute.apply(if b.mute { 0.0 } else { 1.0 }, mut b.l, mut b.r)
+    b.meter.process(b.l, b.r)
+    let reading = b.meter.take()
+    let reduction = b.fx.reduction_db()
+    let slot = b.slot
+    std.sync.Shared.with(meters) { m => publish(m.buses.view_of(), slot, reading, reduction) }
+    b.sink.write(b.l, b.r)
+}
+
+/// Runs one mixer cycle of `BLOCK` frames.
+pub fn Graph.process<D: ?Discard + std.Storable + Processor>(mut g: Graph<D>) {
+    unspill(mut g)
+    loop {
+        match g.cmds.try_recv() {
+            .Ok(cmd) => apply(mut g, move cmd)
+            .Err(_) => break
+        }
+    }
+
+    for i in 0..MAX_BUSES {
+        if g.buses[i].live { clear_bus(mut g.buses[i]) }
+    }
+
+    for i in 0..MAX_STRIPS {
+        if !g.strips[i].live { continue }
+        let routes = run_strip(mut g.strips[i], g.meters)
+        while routes != 0 {
+            let bus = std.u64.trailing_zeros(routes)
+            routes &= routes - 1
+            if g.buses[bus].live {
+                for k in 0..BLOCK {
+                    g.buses[bus].l[k] += g.strips[i].l[k]
+                    g.buses[bus].r[k] += g.strips[i].r[k]
+                }
+            }
+        }
+    }
+
+    for i in 0..MAX_BUSES {
+        if g.buses[i].live { run_bus(mut g.buses[i], g.meters) }
+    }
+}
