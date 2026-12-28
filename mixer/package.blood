@@ -1,0 +1,5 @@
+Package {
+    name: "mixer"
+    caps: []
+    deps: [Dep { name: "dsp" }]
+}

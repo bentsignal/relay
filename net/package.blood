@@ -1,0 +1,4 @@
+Package {
+    name: "net"
+    deps: [Dep { name: "proto" }]
+}
