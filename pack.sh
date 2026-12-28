@@ -15,7 +15,7 @@ work="${2:?into which folder?}"
 channel="${3:-win}"
 
 sign="$(git config --get relay.sign)" || { echo "Say what signs files: git config relay.sign PATH" >&2; exit 1; }
-sign() { powershell -NoProfile -ExecutionPolicy Bypass -File "$sign" -NoCache -Path "$@"; }
+sign() { for f in "$@"; do powershell -NoProfile -ExecutionPolicy Bypass -File "$sign" -NoCache -Path "$(cygpath -w "$f")"; done; }
 camera="target/camera/relay-camera.dll"
 [[ -f "$camera" ]] || { echo "Build the camera first: powershell -File scripts/windows/build-camera.ps1" >&2; exit 1; }
 [[ ! -e "$work" ]] || { echo "$work is already there." >&2; exit 1; }
@@ -45,7 +45,11 @@ out="$work/release"
 mkdir -p "$out"
 cp -- "$work"/packed/*Setup.exe "$out/Relay-Setup.exe"
 cp -- "$work"/packed/*-full.nupkg "$work/packed/releases.$channel.json" "$out/"
-for f in "$out/Relay-Setup.exe" "$app/Relay.exe" "$app/relay-engine.exe"; do
+# vpk signs its own copies, so look at what the package holds.
+check="$work/check"
+mkdir -p "$check"
+unzip -q -o "$(ls "$out"/*-full.nupkg)" -d "$check"
+for f in "$out/Relay-Setup.exe" "$check"/lib/app/Relay.exe "$check"/lib/app/relay-engine.exe "$check"/lib/app/camera/relay-camera.dll; do
   powershell -NoProfile -Command "if ((Get-AuthenticodeSignature -LiteralPath '$(cygpath -w "$f")').Status -ne 'Valid') { exit 1 }" \
     || { echo "$f is not signed." >&2; exit 1; }
 done
