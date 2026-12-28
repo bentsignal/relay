@@ -1,0 +1,186 @@
+/// Opus round trips, concealment and denoising, against the linked libraries.
+namespace codec
+
+/// Relay's frame: 5 ms at 48 kHz.
+priv const FRAME: u64 = 240
+
+/// `frames` frames of a stereo sine at `hz` and peak `level`, interleaved.
+priv fn stereo_sine(hz: f64, level: f64, frames: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(frames * FRAME * 2)
+    for i in 0..frames * FRAME {
+        let s = (level * std.f64.sin(2.0 * std.f64.PI * hz * i.to_f64() / 48000.0)).to_f32()
+        out.push(s)
+        out.push(s)
+    }
+    out
+}
+
+/// The left channel's RMS over samples `from..to` per channel.
+priv fn left_rms(pcm: [f32], from: u64, to: u64) -> f64 {
+    let sum: f64 = 0.0
+    for i in from..to {
+        let s = pcm[i * 2].to_f64()
+        sum += s * s
+    }
+    std.f64.sqrt(sum / (to - from).to_f64())
+}
+
+/// Sign changes in the left channel over samples `from..to` per channel.
+priv fn left_crossings(pcm: [f32], from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from + 1..to {
+        if (pcm[i * 2 - 2] < 0.0) != (pcm[i * 2] < 0.0) { n += 1 }
+    }
+    n
+}
+
+/// Encodes `input` frame by frame with Relay's settings and decodes it, dropping frame `lost`
+/// (none when it is past the end) and concealing it with PLC.
+priv fn round_trip(input: [f32], lost: u64) -> Vec<f32> needs { Native } fails { Error } {
+    let enc = OpusEncoder.new(EncoderOptions {})?
+    defer enc.close()
+    let dec = OpusDecoder.new(48000, 2)?
+    defer dec.close()
+    let out: Vec<f32> = Vec.with_capacity(input.len())
+    let packet = Vec.zeroed_u8(MAX_PACKET)
+    let pcm = Vec.filled(MAX_FRAME * 2, 0.0f32)
+    for f in 0..input.len() / (FRAME * 2) {
+        let n = enc.encode(input[f * FRAME * 2..(f + 1) * FRAME * 2], mut packet)?
+        let got = if f == lost {
+            dec.decode_lost(mut pcm[0..FRAME * 2])?
+        } else {
+            dec.decode(packet[0..n], mut pcm)?
+        }
+        for i in 0..got * 2 { out.push(pcm[i]) }
+    }
+    out
+}
+
+test "an Opus round trip keeps a sine's frequency and level" {
+    provide { Native } {
+        // 200 ms of 1 kHz at half scale.
+        let input = stereo_sine(1000.0, 0.5, 40)
+        let out = round_trip(input, std.u64.MAX)?
+        assert out.len() == input.len()
+        // Skip the codec's start-up; then 100 ms holds 200 crossings and an RMS of 0.5 / sqrt 2.
+        let crossings = left_crossings(out, 4800, 9600)
+        assert crossings >= 198 && crossings <= 202
+        let level = left_rms(out, 4800, 9600) / left_rms(input, 4800, 9600)
+        assert level > 0.89 && level < 1.12
+    }
+}
+
+test "Opus packet loss concealment fills the frame" {
+    provide { Native } {
+        let input = stereo_sine(440.0, 0.5, 20)
+        let out = round_trip(input, 10)?
+        assert out.len() == input.len()
+        // The concealed frame continues the tone rather than going silent.
+        assert left_rms(out, 10 * FRAME, 11 * FRAME) > 0.1
+        let dec = OpusDecoder.new(48000, 2)?
+        defer dec.close()
+        let pcm = Vec.filled(FRAME * 2, 0.0f32)
+        assert dec.decode_lost(mut pcm)? == FRAME
+        assert dec.last_packet_duration() == FRAME
+        // 100 samples isn't a whole number of 2.5 ms steps.
+        let odd = Vec.filled(200, 0.0f32)
+        let refused = try { dec.decode_lost(mut odd)? } catch { e => { assert e == Error.BadArg; 0 } }
+        assert refused == 0
+    }
+}
+
+test "Opus FEC rebuilds a lost frame from the next packet" {
+    provide { Native } {
+        let options = EncoderOptions { application: Application.Voip, bitrate: 32000, fec: true, loss_percent: 20 }
+        let enc = OpusEncoder.new(options)?
+        defer enc.close()
+        let dec = OpusDecoder.new(48000, 2)?
+        defer dec.close()
+        assert enc.bitrate() == 32000
+        // 20 ms frames, which SILK codes with FEC.
+        let input = stereo_sine(300.0, 0.3, 4 * 10)
+        let pcm = Vec.filled(MAX_FRAME * 2, 0.0f32)
+        let packets: Vec<Vec<u8>> = []
+        for f in 0..10u64 {
+            packets.push(enc.encode_vec(input[f * 1920..(f + 1) * 1920])?)
+        }
+        for f in 0..10u64 {
+            if f == 6 {
+                assert dec.decode_fec(packets[7], mut pcm[0..1920])? == 960
+            } else {
+                assert dec.decode(packets[f], mut pcm)? == 960
+            }
+        }
+    }
+}
+
+test "an encoder refuses a frame Opus can't code" {
+    provide { Native } {
+        let enc = OpusEncoder.new(EncoderOptions {})?
+        defer enc.close()
+        let pcm = Vec.filled(200 * 2, 0.0f32)
+        let refused = try { enc.encode_vec(pcm)? } catch { e => { assert e == Error.BadArg; [] } }
+        assert refused.is_empty()
+        let bad = try { OpusEncoder.new(EncoderOptions { rate: 44100 })? } catch { e => { assert e == Error.BadArg; OpusEncoder.new(EncoderOptions {})? } }
+        bad.close()
+    }
+}
+
+/// A small fixed-seed xorshift in `[-1, 1]`.
+priv fn noise(mut state: u32) -> f32 {
+    state ^= state << 13
+    state ^= state >> 17
+    state ^= state << 5
+    (state.to_f64() / 4294967296.0 * 2.0 - 1.0).to_f32()
+}
+
+/// Output-to-input energy of `frames` frames through a fresh denoiser, after its first second.
+priv fn denoise_ratio(voiced: bool, frames: u64) -> f64 needs { Native } fails { Error } {
+    let d = Denoiser.new()?
+    defer d.close()
+    let input = Vec.filled(DENOISE_FRAME, 0.0f32)
+    let output = Vec.filled(DENOISE_FRAME, 0.0f32)
+    let seed: u32 = 12345
+    let e_in: f64 = 0.0
+    let e_out: f64 = 0.0
+    for f in 0..frames {
+        for i in 0..DENOISE_FRAME {
+            let t = (f * DENOISE_FRAME + i).to_f64() / 48000.0
+            input[i] = if voiced {
+                // A 200 Hz buzz with ten harmonics, the shape of a voiced vowel.
+                let s: f64 = 0.0
+                for h in 1..=10u64 { s += 0.06 / h.to_f64() * std.f64.sin(2.0 * std.f64.PI * 200.0 * h.to_f64() * t) }
+                s.to_f32() * DENOISE_SCALE
+            } else {
+                0.25 * noise(mut seed) * DENOISE_SCALE
+            }
+        }
+        d.process(input, mut output)?
+        if f >= 100 {
+            for i in 0..DENOISE_FRAME {
+                e_in += input[i].to_f64() * input[i].to_f64()
+                e_out += output[i].to_f64() * output[i].to_f64()
+            }
+        }
+    }
+    e_out / e_in
+}
+
+test "denoising takes out white noise and keeps a voiced tone" {
+    provide { Native } {
+        // Measured: below -70 dB for the noise, about -0.5 dB for the tone.
+        assert denoise_ratio(false, 300)? < 0.01
+        assert denoise_ratio(true, 300)? > 0.5
+    }
+}
+
+test "a denoiser takes only whole frames" {
+    provide { Native } {
+        let d = Denoiser.new()?
+        defer d.close()
+        let input = Vec.filled(240, 0.0f32)
+        let output = Vec.filled(DENOISE_FRAME, 0.0f32)
+        let refused = try { d.process(input, mut output)? } catch { e => { assert e == Error.BadArg; -1.0f32 } }
+        assert refused == -1.0
+    }
+}

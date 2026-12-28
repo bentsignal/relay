@@ -1,0 +1,48 @@
+/// Raw bindings to libopus, RNNoise and `native/shim.c`. Only this package calls them; the safe
+/// API is `OpusEncoder`, `OpusDecoder` and `Denoiser`.
+namespace codec
+
+/// An `OpusEncoder *`.
+@repr(transparent)
+@derive(Copy)
+priv struct EncoderPtr {
+    priv raw: u64
+}
+
+/// An `OpusDecoder *`.
+@repr(transparent)
+@derive(Copy)
+priv struct DecoderPtr {
+    priv raw: u64
+}
+
+/// A `DenoiseState *`.
+@repr(transparent)
+@derive(Copy)
+priv struct DenoisePtr {
+    priv raw: u64
+}
+
+/// libopus and RNNoise, linked from `out/native` (see `native/build.sh`). Wire
+/// `provide { codec.Native }` at a program root or test.
+///
+/// Shareable: each encoder, decoder and denoiser belongs to one owner (they're `linear`), and
+/// neither library keeps global mutable state.
+pub shareable extern service Native {
+    priv fn encoder_create(fs: i32, channels: i32, application: i32, mut error: i32) -> Option<EncoderPtr> = "opus_encoder_create"
+    priv fn encoder_destroy(st: EncoderPtr) = "opus_encoder_destroy"
+    priv fn encode_float(st: EncoderPtr, @ptr pcm: [f32], frame_size: i32, @ptr mut data: [u8], max_data_bytes: i32) -> i32 = "opus_encode_float"
+    priv fn encoder_set(st: EncoderPtr, request: i32, value: i32) -> i32 = "codec_opus_encoder_set"
+    priv fn encoder_get(st: EncoderPtr, request: i32, mut value: i32) -> i32 = "codec_opus_encoder_get"
+
+    priv fn decoder_create(fs: i32, channels: i32, mut error: i32) -> Option<DecoderPtr> = "opus_decoder_create"
+    priv fn decoder_destroy(st: DecoderPtr) = "opus_decoder_destroy"
+    priv fn decode_float(st: DecoderPtr, @ptr data: [u8], len: i32, @ptr mut pcm: [f32], frame_size: i32, decode_fec: i32) -> i32 = "opus_decode_float"
+    priv fn decoder_get(st: DecoderPtr, request: i32, mut value: i32) -> i32 = "codec_opus_decoder_get"
+    priv fn decoder_reset(st: DecoderPtr) -> i32 = "codec_opus_decoder_reset"
+
+    priv fn denoise_create(@ptr model: Option<[u8]>) -> Option<DenoisePtr> = "rnnoise_create"
+    priv fn denoise_destroy(st: DenoisePtr) = "rnnoise_destroy"
+    priv fn denoise_frame_size() -> i32 = "rnnoise_get_frame_size"
+    priv fn denoise_frame(st: DenoisePtr, @ptr mut out: [f32], @ptr input: [f32]) -> f32 = "rnnoise_process_frame"
+}

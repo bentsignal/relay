@@ -1,3 +1,32 @@
+/// `codec`: Opus audio coding (libopus) and voice noise suppression (RNNoise).
+///
+/// Links the static `opus.lib` and `rnnoise.lib` that `native/build.sh` builds into `out/native`,
+/// plus `native/shim.c`, which wraps Opus's variadic ctl calls. Callers wire `provide { codec.Native }`
+/// and depend on it with `Dep { name: "codec", allow_ffi: true }`.
 Package {
     name: "codec"
+    ffi: Ffi {
+        symbols: [
+            "opus_encoder_create",
+            "opus_encoder_destroy",
+            "opus_encode_float",
+            "opus_decoder_create",
+            "opus_decoder_destroy",
+            "opus_decode_float",
+            "codec_opus_encoder_set",
+            "codec_opus_encoder_get",
+            "codec_opus_decoder_get",
+            "codec_opus_decoder_reset",
+            "rnnoise_create",
+            "rnnoise_destroy",
+            "rnnoise_get_frame_size",
+            "rnnoise_process_frame",
+        ]
+        windows: Link {
+            c_sources: ["native/shim.c"]
+            c_flags: ["-O2"]
+            libs: ["opus", "rnnoise"]
+            lib_dirs: ["out/native"]
+        }
+    }
 }

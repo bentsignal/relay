@@ -1,1 +1,39 @@
+/// Opus audio coding and RNNoise noise suppression, through their C libraries.
 namespace codec
+
+/// Why a codec call failed: libopus's error codes, which the denoiser reuses.
+@derive(std.Eq, std.Show, Copy)
+pub enum Error {
+    /// A bad argument: a frame length Opus doesn't take, a rate or channel count it doesn't support.
+    BadArg,
+    /// The output buffer is too small for the packet or the decoded audio.
+    BufferTooSmall,
+    /// The library failed inside.
+    Internal,
+    /// The packet is corrupt.
+    InvalidPacket,
+    /// The request isn't implemented.
+    Unimplemented,
+    /// The encoder or decoder is in a bad state.
+    InvalidState,
+    /// Memory ran out.
+    AllocFail,
+}
+
+/// The error for a negative libopus return code.
+priv fn error_of(code: i32) -> Error {
+    match code {
+        -1 => .BadArg,
+        -2 => .BufferTooSmall,
+        -4 => .InvalidPacket,
+        -5 => .Unimplemented,
+        -6 => .InvalidState,
+        -7 => .AllocFail,
+        _ => .Internal,
+    }
+}
+
+/// `n` as a C `int`, saturating; buffer lengths never come near it.
+priv fn c_int(n: u64) -> i32 {
+    std.num.min(n, 0x7fffffffu64).to_i32()
+}

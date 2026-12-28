@@ -1,0 +1,197 @@
+/// Opus encoding and decoding of interleaved `f32` audio.
+namespace codec
+
+/// The Opus ctl requests this package uses (`opus_defines.h`).
+priv const SET_BITRATE: i32 = 4002
+priv const GET_BITRATE: i32 = 4003
+priv const SET_COMPLEXITY: i32 = 4010
+priv const SET_INBAND_FEC: i32 = 4012
+priv const SET_PACKET_LOSS_PERC: i32 = 4014
+priv const GET_LOOKAHEAD: i32 = 4027
+priv const GET_LAST_PACKET_DURATION: i32 = 4039
+
+/// The most samples per channel one packet decodes to: 120 ms at 48 kHz.
+pub const MAX_FRAME: u64 = 5760
+
+/// The largest packet worth reserving room for (Opus's own recommendation).
+pub const MAX_PACKET: u64 = 4000
+
+/// What an encoder tunes for.
+@derive(std.Eq, std.Show, Copy)
+pub enum Application {
+    /// Speech: SILK and hybrid modes, which can carry in-band FEC.
+    Voip,
+    /// Music and other audio.
+    Audio,
+    /// CELT only, the lowest delay; no FEC. Relay's streams use this.
+    LowDelay,
+}
+
+/// The `OPUS_APPLICATION_*` value for `a`.
+priv fn application_code(a: Application) -> i32 {
+    match a {
+        .Voip => 2048,
+        .Audio => 2049,
+        .LowDelay => 2051,
+    }
+}
+
+/// How an encoder is set up. The defaults are Relay's audio streams: 48 kHz stereo, low delay,
+/// 192 kbit/s, no FEC.
+@derive(Copy)
+pub struct EncoderOptions {
+    /// 8000, 12000, 16000, 24000 or 48000.
+    pub rate: u32 = 48000
+    /// 1 or 2.
+    pub channels: u32 = 2
+    pub application: Application = Application.LowDelay
+    /// Bits per second, 500 to 512000.
+    pub bitrate: i32 = 192000
+    /// 0 to 10; `.None` keeps libopus's default.
+    pub complexity: Option<u32> = .None
+    /// In-band forward error correction. Only SILK and hybrid frames carry it, so not with `LowDelay`.
+    pub fec: bool = false
+    /// The packet loss to expect, 0 to 100; FEC spends bits according to it.
+    pub loss_percent: u32 = 0
+}
+
+/// An Opus encoder. Close it with `close`.
+pub linear struct OpusEncoder {
+    priv ptr: EncoderPtr
+    priv channels: u64
+}
+
+/// An encoder set up as `options` say.
+pub fn OpusEncoder.new(options: EncoderOptions) -> OpusEncoder needs { Native } fails { Error } {
+    let err: i32 = 0
+    let .Some(ptr) = Native.encoder_create(options.rate.to_i32(), options.channels.to_i32(), application_code(options.application), mut err) else {
+        fail error_of(err)
+    }
+    let rc = configure(ptr, options)
+    if rc < 0 {
+        Native.encoder_destroy(ptr)
+        fail error_of(rc)
+    }
+    OpusEncoder { ptr, channels: options.channels.to_u64() }
+}
+
+/// Applies `options` beyond what `opus_encoder_create` takes; the first error code, or 0.
+priv fn configure(ptr: EncoderPtr, options: EncoderOptions) -> i32 needs { Native } {
+    let rc = Native.encoder_set(ptr, SET_BITRATE, options.bitrate)
+    if rc < 0 { return rc }
+    if options.complexity is .Some(c) {
+        let rc = Native.encoder_set(ptr, SET_COMPLEXITY, c.to_i32())
+        if rc < 0 { return rc }
+    }
+    let rc = Native.encoder_set(ptr, SET_INBAND_FEC, if options.fec { 1 } else { 0 })
+    if rc < 0 { return rc }
+    Native.encoder_set(ptr, SET_PACKET_LOSS_PERC, options.loss_percent.to_i32())
+}
+
+/// Encodes one frame of interleaved samples into `packet` and returns the packet's length. A frame
+/// is 2.5, 5, 10, 20, 40 or 60 ms: at 48 kHz, 120, 240, 480, 960, 1920 or 2880 samples per channel.
+pub fn OpusEncoder.encode(mut enc: OpusEncoder, pcm: [f32], mut packet: [u8]) -> u64 needs { Native } fails { Error } {
+    if pcm.len() % enc.channels != 0 { fail .BadArg }
+    let n = Native.encode_float(enc.ptr, pcm, c_int(pcm.len() / enc.channels), mut packet, c_int(packet.len()))
+    if n < 0 { fail error_of(n) }
+    n.to_u64()
+}
+
+/// Encodes one frame, as `encode` does, into a new packet.
+pub fn OpusEncoder.encode_vec(mut enc: OpusEncoder, pcm: [f32]) -> Vec<u8> needs { Native } fails { Error } {
+    let packet = Vec.zeroed_u8(MAX_PACKET)
+    let n = enc.encode(pcm, mut packet)?
+    packet.truncate(n)
+    packet
+}
+
+/// Changes the bitrate, in bits per second.
+pub fn OpusEncoder.set_bitrate(mut enc: OpusEncoder, bitrate: i32) needs { Native } fails { Error } {
+    let rc = Native.encoder_set(enc.ptr, SET_BITRATE, bitrate)
+    if rc < 0 { fail error_of(rc) }
+}
+
+/// The bitrate in bits per second.
+pub fn OpusEncoder.bitrate(enc: OpusEncoder) -> i32 needs { Native } {
+    let v: i32 = 0
+    Native.encoder_get(enc.ptr, GET_BITRATE, mut v)
+    v
+}
+
+/// How many samples per channel the encoder delays its input by.
+pub fn OpusEncoder.lookahead(enc: OpusEncoder) -> u64 needs { Native } {
+    let v: i32 = 0
+    Native.encoder_get(enc.ptr, GET_LOOKAHEAD, mut v)
+    std.num.max(v, 0).to_u64()
+}
+
+/// Frees the encoder.
+pub fn OpusEncoder.close(move enc: OpusEncoder) needs { Native } {
+    let OpusEncoder { ptr, .. } = enc
+    Native.encoder_destroy(ptr)
+}
+
+/// An Opus decoder. Close it with `close`.
+pub linear struct OpusDecoder {
+    priv ptr: DecoderPtr
+    priv channels: u64
+}
+
+/// A decoder of `channels` (1 or 2) channels at `rate` (8000, 12000, 16000, 24000 or 48000) Hz.
+pub fn OpusDecoder.new(rate: u32, channels: u32) -> OpusDecoder needs { Native } fails { Error } {
+    let err: i32 = 0
+    let .Some(ptr) = Native.decoder_create(rate.to_i32(), channels.to_i32(), mut err) else {
+        fail error_of(err)
+    }
+    OpusDecoder { ptr, channels: channels.to_u64() }
+}
+
+/// Decodes `packet` into `pcm`, interleaved, and returns the samples per channel. `pcm` must hold
+/// the packet's whole duration; `MAX_FRAME` samples per channel always do. An empty packet is a
+/// `BadArg`: conceal a lost one with `decode_lost`.
+pub fn OpusDecoder.decode(mut dec: OpusDecoder, packet: [u8], mut pcm: [f32]) -> u64 needs { Native } fails { Error } {
+    if packet.is_empty() { fail .BadArg }
+    dec.run(packet, mut pcm, 0)?
+}
+
+/// Fills `pcm` with packet loss concealment for one lost frame and returns the samples per
+/// channel. `pcm`'s length sets the frame: a multiple of 2.5 ms per channel, usually the stream's
+/// frame (240 per channel for Relay's 5 ms).
+pub fn OpusDecoder.decode_lost(mut dec: OpusDecoder, mut pcm: [f32]) -> u64 needs { Native } fails { Error } {
+    let none: [u8] = []
+    dec.run(none, mut pcm, 0)?
+}
+
+/// Rebuilds a lost frame from the FEC data in `next`, the packet after it; `pcm`'s length sets the
+/// frame as in `decode_lost`. Decode `next` itself afterwards with `decode`. When `next` has no
+/// FEC data this conceals the frame as `decode_lost` does.
+pub fn OpusDecoder.decode_fec(mut dec: OpusDecoder, next: [u8], mut pcm: [f32]) -> u64 needs { Native } fails { Error } {
+    if next.is_empty() { fail .BadArg }
+    dec.run(next, mut pcm, 1)?
+}
+
+/// One `opus_decode_float` call, with `pcm`'s length as the frame size.
+priv fn OpusDecoder.run(mut dec: OpusDecoder, data: [u8], mut pcm: [f32], fec: i32) -> u64 needs { Native } fails { Error } {
+    if pcm.len() % dec.channels != 0 { fail .BadArg }
+    let n = Native.decode_float(dec.ptr, data, c_int(data.len()), mut pcm, c_int(pcm.len() / dec.channels), fec)
+    if n < 0 { fail error_of(n) }
+    n.to_u64()
+}
+
+/// The samples per channel the last decode produced.
+pub fn OpusDecoder.last_packet_duration(dec: OpusDecoder) -> u64 needs { Native } {
+    let v: i32 = 0
+    Native.decoder_get(dec.ptr, GET_LAST_PACKET_DURATION, mut v)
+    std.num.max(v, 0).to_u64()
+}
+
+/// Forgets the stream so far, as after a resync.
+pub fn OpusDecoder.reset(mut dec: OpusDecoder) needs { Native } {
+    let _ = Native.decoder_reset(dec.ptr)
+}
+
+/// Frees the decoder.
+pub fn OpusDecoder.close(move dec: OpusDecoder) needs { Native } {
+    let OpusDecoder { ptr, .. } = dec
+    Native.decoder_destroy(ptr)
+}

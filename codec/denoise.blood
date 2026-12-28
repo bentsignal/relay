@@ -1,0 +1,35 @@
+/// Voice noise suppression with RNNoise.
+namespace codec
+
+/// The samples RNNoise takes at once: 10 ms of mono audio at 48 kHz.
+pub const DENOISE_FRAME: u64 = 480
+
+/// RNNoise works on samples scaled like 16-bit PCM: multiply `[-1, 1]` audio by this going in and
+/// divide by it coming out, as Relay's Rust engine did with nnnoiseless.
+pub const DENOISE_SCALE: f32 = 32768.0
+
+/// One RNNoise state, with its built-in model. Close it with `close`.
+pub linear struct Denoiser {
+    priv ptr: DenoisePtr
+}
+
+/// A denoiser with RNNoise's built-in model.
+pub fn Denoiser.new() -> Denoiser needs { Native } fails { Error } {
+    if Native.denoise_frame_size().to_u64() != DENOISE_FRAME { fail .Internal }
+    let .Some(ptr) = Native.denoise_create(.None) else { fail .AllocFail }
+    Denoiser { ptr }
+}
+
+/// Denoises one frame: `DENOISE_FRAME` mono samples at 48 kHz, scaled by `DENOISE_SCALE`, from
+/// `input` into `output`. Returns how likely the frame holds voice, from 0 to 1. Either length
+/// being other than `DENOISE_FRAME` is a `BadArg`.
+pub fn Denoiser.process(mut d: Denoiser, input: [f32], mut output: [f32]) -> f32 needs { Native } fails { Error } {
+    if input.len() != DENOISE_FRAME || output.len() != DENOISE_FRAME { fail .BadArg }
+    Native.denoise_frame(d.ptr, mut output, input)
+}
+
+/// Frees the denoiser.
+pub fn Denoiser.close(move d: Denoiser) needs { Native } {
+    let Denoiser { ptr } = d
+    Native.denoise_destroy(ptr)
+}
