@@ -189,11 +189,31 @@ priv fn more(mut v: ui.View<Msg>, peer: str, t: Theme) {
     })
 }
 
+/// Which way sound goes between this computer and `p`, or nothing when it goes neither way.
+pub fn sound_text(m: proto.MixerConfig, p: proto.Peer) -> str {
+    let sending = proto.shares_sound(m, p.id)
+    let arriving = false
+    let heard = false
+    for st in p.incoming {
+        if st.kind != .Audio { continue }
+        arriving = true
+        let src = proto.Source.Network { peer: p.id.clone(), stream: st.id }
+        for x in m.strips { if x.source == src && !x.mute && !x.routes.is_empty() { heard = true } }
+    }
+    if sending && heard { "Sound both ways" }
+    else if sending { "Sending sound" }
+    else if heard { "Hearing its sound" }
+    else if arriving { "Its sound is muted here" }
+    else { "" }
+}
+
 /// Video going either way, and streams that can be opened again.
 priv fn media(s: State, p: proto.Peer, mut v: ui.View<Msg>) {
     let t = s.theme
     let video = s.engine.video
     v.col("media", ui.Box { gap: 2.0 }) { mut v =>
+        let sound = sound_text(s.engine.mixer, p)
+        if !sound.is_empty() { v.row("sound", ui.Box {}) { mut v => say_fit(mut v, "line", sound, INSIDE_W, T_SMALL, ui.FACE_REGULAR, t.muted) } }
         for i in 0..video.sending.len() {
             let x = video.sending[i]
             if x.peer != p.id { continue }
