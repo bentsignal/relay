@@ -72,6 +72,8 @@ pub shareable extern service Api {
     fn dark_mode() -> i32 = "relay_dark_mode";
     fn computer_name(@ptr mut out: [u8], size: i32) -> i32 = "relay_computer_name";
     fn set_env(@ptr name: [u8], @ptr value: [u8]) = "relay_set_env";
+    fn mic_access() -> i32 = "relay_mic_access";
+    fn mic_request() = "relay_mic_request";
     fn write_fd(fd: i32, @ptr data: [u8], n: u64) -> i64 = "write";
     fn read_fd(fd: i32, @ptr mut data: [u8], n: u64) -> i64 = "read";
     fn truncate_fd(fd: i32, size: i64) -> i32 = "ftruncate";

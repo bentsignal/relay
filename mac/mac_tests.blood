@@ -20,9 +20,12 @@ test "a status reads as its four letters" {
     assert status_text(-50) == "-50"
 }
 
-test "a stream plays silence to the default output and its device runs" {
+/// To a device that only plays: Core Audio checks the microphone permission for one that records too.
+test "a stream plays silence to an output and its device runs" {
     provide { Api, std.sys.Clock.Live, std.tasks.PoolTasks } {
-        let uid = default_uid(false)
+        let uid = ""
+        for d in devices() { if d.outputs > 0 && d.inputs == 0 && !d.hidden && uid.is_empty() { uid = d.uid.clone() } }
+        if uid.is_empty() { return }
         let s = try { Stream.open(uid, false, true)? } catch { Error { what, status } => { dbg("${what} ${status}"); return } }
         assert s.rate > 0 && s.channels > 0
         let asked: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
@@ -57,8 +60,11 @@ test "a program in an app bundle knows the bundle" {
     assert bundle_of("/tmp/out/relay-engine") == ""
 }
 
+/// Opt in with RELAY_TEST_MIC=1: until the terminal may use the microphone, Core Audio waits for
+/// the user to answer its prompt.
 test "a stream records the default input" {
-    provide { Api, std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { Api, std.tasks.PoolTasks, std.sys.Host } {
+        if std.sys.Env.var_non_empty("RELAY_TEST_MIC").is_none() { return }
         let uid = default_uid(true)
         if uid.is_empty() { return }
         let s = try { Stream.open(uid, true, true)? } catch { Error { what, status } => { dbg("${what} ${status}"); return } }

@@ -21,7 +21,11 @@ pub struct Stream {
 /// What went wrong opening a stream.
 pub struct Error { pub what: str, pub status: i32 }
 
-pub fn Error.text(e: Error) -> str { "couldn't ${e.what} (${status_text(e.status)})" }
+/// A status of 0 means `what` says it all.
+pub fn Error.text(e: Error) -> str { if e.status == 0 { e.what.clone() } else { "couldn't ${e.what} (${status_text(e.status)})" } }
+
+pub const MIC_ASKING: str = "Waiting for permission to use the microphone"
+pub const MIC_DENIED: str = "Relay may not record: allow it in System Settings > Privacy & Security > Microphone"
 
 /// A ring this long holds what a slow reader leaves behind.
 priv const RING_SECONDS_DIV: u64 = 2
@@ -37,6 +41,14 @@ pub fn Stream.open(uid: str, input: bool, low_latency: bool) -> Stream needs { O
     let d = device(id)
     let channels = if input { d.inputs } else { d.outputs }
     if channels == 0 { fail Error { what: "use the sound device that way", status: 0x2173_6370 } }
+    // Core Audio checks the microphone permission for any device that records, even to play to it,
+    // and waits for the user's answer when they haven't given one. Relay.app asks first. A program
+    // outside an app has the permission of the terminal that started it, which it can't ask about.
+    if d.inputs > 0 && !bundle_of(program_path()).is_empty() {
+        let access = Api.mic_access()
+        if access == 0 { Api.mic_request(); fail Error { what: MIC_ASKING, status: 0 } }
+        if input && access != 3 { fail Error { what: MIC_DENIED, status: 0 } }
+    }
     if low_latency { set_buffer_frames(id, CYCLE_FRAMES) }
     let status: i32 = 0
     let io = Api.io_open(id, if input { 1 } else { 0 }, d.rate.to_u64() / RING_SECONDS_DIV, mut status)

@@ -7,7 +7,7 @@ Package {
         macos: Link {
             c_sources: ["native/audio.c", "native/shell.m"]
             c_flags: ["-O2", "-fobjc-arc"]
-            frameworks: ["CoreAudio", "CoreFoundation", "AudioToolbox", "AppKit"]
+            frameworks: ["CoreAudio", "CoreFoundation", "AudioToolbox", "AppKit", "AVFoundation"]
         }
     }
 }

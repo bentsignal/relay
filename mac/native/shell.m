@@ -2,6 +2,7 @@
 // that delivers its clicks. The engine pumps the loop from its main thread and reads what was
 // chosen. Also starting programs, which needs an argv of C strings.
 #import <AppKit/AppKit.h>
+#import <AVFoundation/AVFoundation.h>
 #include <crt_externs.h>
 #include <spawn.h>
 #include <stdatomic.h>
@@ -137,3 +138,9 @@ int32_t relay_computer_name(char *out, int32_t size) {
 }
 
 void relay_set_env(const char *name, const char *value) { setenv(name, value, 1); }
+
+// Whether this program may record: 0 not asked yet, 1 restricted, 2 denied, 3 allowed. Opening an
+// input before it was asked blocks inside Core Audio until the user answers, so the engine asks
+// first, without waiting, and opens once allowed.
+int relay_mic_access(void) { return (int)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio]; }
+void relay_mic_request(void) { [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) { (void)granted; }]; }
