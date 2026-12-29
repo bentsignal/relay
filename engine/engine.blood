@@ -100,6 +100,7 @@ pub fn Engine.new(move cfg: Config, data: str, move graph: mixer.GraphHandle<mix
     let devices = list_devices()
     cfg.settle_virtuals()
     if !cfg.initialized { first_run_layout(mut cfg, devices) }
+    rename_old(mut cfg)
     let watcher: Option<win.Watcher> = try { .Some(win.Watcher.open()?) } catch { win.Error { .. } => .None }
     let installed = installed_version()
     let now = now_ns()
@@ -410,10 +411,9 @@ pub fn Engine.notice(mut e: Engine, text: str, error: bool) { e.notices.push((te
 pub fn Engine.handle(mut e: Engine, cmd: proto.Command) needs { video.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
     match cmd {
         .AddStrip { source } => {
-            // To the first bus, unless that would play an output's own sound back into it.
             let routes: Vec<u32> = []
-            if !e.cfg.mixer.buses.is_empty() && !feeds_itself(source, e.cfg.mixer.buses[0].sink) { routes.push(e.cfg.mixer.buses[0].id) }
-            let strip = e.cfg.new_strip(e.source_title(source), source.clone(), routes)
+            if default_route(source, e.cfg.mixer.buses) is .Some(bus) { routes.push(bus) }
+            let strip = e.cfg.new_strip(e.source_display_name(source), source.clone(), routes)
             let id = strip.id
             e.cfg.mixer.strips.push(strip)
             e.build_strip(id)
@@ -434,8 +434,8 @@ pub fn Engine.handle(mut e: Engine, cmd: proto.Command) needs { video.Os, win.Op
         .SetStripSource { id, source } => {
             match e.strip_index(id) {
                 .Some(i) => {
-                    let old_title = e.source_title(e.cfg.mixer.strips[i].source)
-                    let new_title = e.source_title(source)
+                    let old_title = e.source_display_name(e.cfg.mixer.strips[i].source)
+                    let new_title = e.source_display_name(source)
                     let s = e.cfg.mixer.strips[i]
                     if s.name.is_empty() || s.name == old_title { e.cfg.mixer.strips[i].name = new_title }
                     e.cfg.mixer.strips[i].source = source.clone()
@@ -743,6 +743,18 @@ priv fn Engine.sink_display_name(e: Engine, sink: proto.Sink) -> str {
         }
         .VirtualMic { index } => virtual_name(e.cfg.virtuals(), .Mic, index) ?? sink_name(sink)
         _ => sink_name(sink)
+    }
+}
+
+/// Like `source_name`, but names sound from the network after the device it comes from.
+priv fn Engine.source_display_name(e: Engine, source: proto.Source) -> str {
+    match source {
+        .Network { peer, .. } => {
+            let name = e.peer_name(peer)
+            if name.is_empty() { "Network" } else { "From ${name}" }
+        }
+        .Virtual { index } => e.speaker_title(index)
+        _ => source_name(source)
     }
 }
 

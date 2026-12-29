@@ -1,0 +1,136 @@
+namespace app
+
+/// What the window does with a message, as `main` does it, without sending anything.
+priv fn test_on(mut s: State, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if m is .StartRename { what } { s.begin_rename(what); cmds.focus(rename_field(s, what)) } else { s.messages.push(m) }
+    move cmds
+}
+
+/// A window showing the default mixer, 1120 by 700.
+priv fn default_window() -> (State, ui.Scene<Msg>) needs { std.sys.Fs } {
+    let s = State { connected: true, ever: true }
+    if read_demo("app/demo/default.json") is .Some(e) { s.take_state(e.clone()) }
+    let w = ui.Scene.open<Msg>(4096, 1120.0, 700.0)
+    (s, w)
+}
+
+priv fn step(mut w: ui.Scene<Msg>, s: State) {
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+}
+
+/// Presses and lets go in the middle of `id`, then handles what that sent.
+priv fn click(mut w: ui.Scene<Msg>, mut s: State, p: Post, id: ui.Id) needs { win.Os } {
+    let .Some(r) = w.rect_of(id) else { assert false; return }
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    w.input_with(mut s, .Down { x, y }, draw, test_on)
+    w.input_with(mut s, .Up { x, y }, draw, test_on)
+    settle(mut s, p)
+    step(mut w, s)
+}
+
+priv fn settle(mut s: State, p: Post) needs { win.Os } {
+    for m in move std.mem.take(mut s.messages) { s.on(p, m) }
+}
+
+/// A card's part: `rest` below the card of `t` in group `g`.
+priv fn part(t: Target, g: Group) -> ui.Id {
+    ui.key("window").child("root").child("mixer").child("cards").child(group_key(g)).child("list").child(card_key(t)).child("card")
+}
+
+test "pressing an output on an input sends it there, and again stops it" {
+    provide { std.Unsafe } { provide { win.Api, win.Call, std.sys.Host } {
+        let p = Post { mail: std.sync.Mutex.new(Mail {}) }
+        let (s, w) = default_window()
+        step(mut w, s)
+        // Microphone (3) goes to Relay Mic (2); Speakers is bus 1.
+        let speakers = part(.Strip { id: 3 }, .Mics).child("routes").child("b1")
+        assert !s.engine.mixer.strips[0].routes.contains(1)
+        click(mut w, mut s, p, speakers)
+        assert s.engine.mixer.strips[0].routes.contains(1)
+        click(mut w, mut s, p, speakers)
+        assert !s.engine.mixer.strips[0].routes.contains(1)
+        let Post { mail } = move p
+        let _ = mail.into_inner()
+    } }
+}
+
+test "pressing a name renames it in place: Enter keeps the new one, Escape the old" {
+    provide { std.Unsafe } { provide { win.Api, win.Call, std.sys.Host } {
+        let p = Post { mail: std.sync.Mutex.new(Mail {}) }
+        let (s, w) = default_window()
+        step(mut w, s)
+        let t = Target.Strip { id: 3 }
+        click(mut w, mut s, p, part(t, .Mics).child("title").child("name"))
+        assert s.naming is .Some(_)
+        step(mut w, s)
+        assert w.focused() == card_name_field(s, t)
+        w.input_with(mut s, .Commit { text: " left" }, draw, test_on)
+        settle(mut s, p)
+        w.input_with(mut s, .Key { key: .Enter }, draw, test_on)
+        settle(mut s, p)
+        assert s.naming.is_none() && s.name_of(t) == "Microphone left"
+        step(mut w, s)
+        click(mut w, mut s, p, part(t, .Mics).child("title").child("name"))
+        step(mut w, s)
+        w.input_with(mut s, .Commit { text: "zzz" }, draw, test_on)
+        settle(mut s, p)
+        w.input_with(mut s, .Key { key: .Escape }, draw, test_on)
+        settle(mut s, p)
+        assert s.naming.is_none() && s.name_of(t) == "Microphone left"
+        let Post { mail } = move p
+        let _ = mail.into_inner()
+    } }
+}
+
+test "FX opens the editor for its card and never switches effects" {
+    provide { std.Unsafe } { provide { win.Api, win.Call, std.sys.Host } {
+        let p = Post { mail: std.sync.Mutex.new(Mail {}) }
+        let (s, w) = default_window()
+        step(mut w, s)
+        let mic = Target.Strip { id: 3 }
+        let desk = Target.Strip { id: 4 }
+        let before = s.effects_of(mic)
+        click(mut w, mut s, p, part(mic, .Mics).child("keys").child("fx"))
+        assert s.fx == .Some(mic)
+        click(mut w, mut s, p, part(desk, .Computer).child("keys").child("fx"))
+        assert s.fx == .Some(desk) && s.effects_of(mic) == before
+        click(mut w, mut s, p, part(desk, .Computer).child("keys").child("fx"))
+        assert s.fx.is_none()
+        let Post { mail } = move p
+        let _ = mail.into_inner()
+    } }
+}
+
+test "resting on an output says who will hear it" {
+    provide { std.Unsafe } { provide { win.Api, win.Call, std.sys.Host } {
+        let p = Post { mail: std.sync.Mutex.new(Mail {}) }
+        let (s, w) = default_window()
+        step(mut w, s)
+        let .Some(r) = w.rect_of(part(.Strip { id: 3 }, .Mics).child("routes").child("b1")) else { assert false; return }
+        w.input_with(mut s, .Move { x: r.x + 10.0, y: r.y + 10.0 }, draw, test_on)
+        settle(mut s, p)
+        let .Some(tip) = s.tip else { assert false; return }
+        assert tip.text == "Microphone → Speakers: you will hear it" && !tip.shown
+        assert s.tick(s.now + TIP_DELAY) && s.tip is .Some(Tip { shown: true, .. })
+        let Post { mail } = move p
+        let _ = mail.into_inner()
+    } }
+}
+
+test "a group's + offers only what fits it and isn't there yet" {
+    provide { std.sys.Host } {
+        let (s, _w) = default_window()
+        // The one microphone is in use; the HDMI output and Relay's speaker and mic are offered
+        // where they fit, and only once. New virtual devices can be made.
+        assert !can_add(s, .Mics)
+        let outs = add_choices(s, .YouHear)
+        assert outs.len() == 1 && outs[0].label == "S2719DGF (NVIDIA High Definition Audio)"
+        let hear = add_choices(s, .AppsHear)
+        assert hear.len() == 1 && hear[0].label == "New virtual mic"
+        let computer = add_choices(s, .Computer)
+        assert computer[0].heading && computer[0].label == "What apps play to Relay" && computer[1].label == "New virtual speaker"
+        assert computer[2].heading && computer[2].label == "One app" && computer[3].label == "Spotify"
+    }
+}

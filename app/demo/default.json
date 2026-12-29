@@ -1,0 +1,33 @@
+{
+  "version": "0.3.0",
+  "mixer": {
+    "strips": [
+      { "id": 3, "name": "Microphone", "source": { "Device": { "key": "{mic-1}", "name": "Microphone (USB Audio)" } }, "routes": [2], "status": "Running" },
+      { "id": 4, "name": "Computer sound", "source": { "Virtual": { "index": 0 } }, "routes": [1], "status": "Running" }
+    ],
+    "buses": [
+      { "id": 1, "name": "Speakers", "sink": { "Device": { "key": "{spk-1}", "name": "Speakers (Realtek)" } }, "status": "Running" },
+      { "id": 2, "name": "Relay Mic", "sink": { "VirtualMic": { "index": 0 } }, "status": "Running" }
+    ]
+  },
+  "devices": {
+    "inputs": [
+      { "key": "{mic-1}", "name": "Microphone (USB Audio)", "is_default": true },
+      { "key": "{relay-in}", "name": "Microphone (Relay Mic)", "is_relay": true }
+    ],
+    "outputs": [
+      { "key": "{spk-1}", "name": "Speakers (Realtek)", "is_default": true },
+      { "key": "{hdmi-1}", "name": "S2719DGF (NVIDIA High Definition Audio)" },
+      { "key": "{relay-out}", "name": "Speakers (Relay Speakers)", "is_relay": true }
+    ]
+  },
+  "apps": [
+    { "pid": 4120, "process": "Spotify.exe", "name": "Spotify" },
+    { "pid": 8812, "process": "Discord.exe", "name": "Discord" }
+  ],
+  "virtual_audio": { "state": "Ready", "is_default": true, "devices": [{ "kind": "Speaker", "index": 0, "name": "Relay Speakers", "key": "{relay-out}" }, { "kind": "Mic", "index": 0, "name": "Relay Mic", "key": "{relay-in}" }] },
+  "network": { "this_id": "3f9a1c07b2e4", "this_name": "Studio PC", "enabled": true, "port": 47100 },
+  "video": { "camera_supported": true },
+  "update": { "channel": "Stable", "current": "0.3.0", "state": "UpToDate" },
+  "engine": { "cpu_pct": 0.6, "block_ms": 10.0, "overruns": 0, "uptime_s": 4210 }
+}

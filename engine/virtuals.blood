@@ -26,13 +26,9 @@ pub fn Config.virtuals(c: Config) -> Vec<proto.VirtualDevice> {
 }
 
 /// Settings from before there could be several devices had one of each, unnamed: they get the
-/// defaults, and the strip that was called "Desktop" takes the speaker's name.
+/// defaults.
 pub fn Config.settle_virtuals(mut c: Config) {
-    if c.virtual_devices.is_some() { return }
-    c.virtual_devices = .Some(default_virtuals())
-    for s in mut c.mixer.strips {
-        if s.source is .Virtual { index } && index == 0 && s.name == "Desktop" { s.name = default_virtual_name(.Speaker, 0) }
-    }
+    if c.virtual_devices.is_none() { c.virtual_devices = .Some(default_virtuals()) }
 }
 
 /// The name of device `index` of `kind`, if there is one.
@@ -138,11 +134,13 @@ pub fn Engine.rename_virtual(mut e: Engine, kind: proto.VirtualKind, index: u8, 
     let .Some(old) = virtual_name(list, kind, index) else { return }
     let fitted = fit_virtual_name(list, kind, index, name)
     if fitted == old { return }
+    let old_title = e.speaker_title(index)
     for d in mut list { if d.kind == kind && d.index == index { d.name = fitted.clone() } }
     e.cfg.virtual_devices = .Some(list)
+    let new_title = e.speaker_title(index)
     // Strips and buses still called after it follow the new name.
     for s in mut e.cfg.mixer.strips {
-        if kind == .Speaker && s.source is .Virtual { index: i } && i == index && s.name == old { s.name = fitted.clone() }
+        if kind == .Speaker && s.source is .Virtual { index: i } && i == index && (s.name == old || s.name == old_title) { s.name = new_title.clone() }
     }
     for b in mut e.cfg.mixer.buses {
         if kind == .Mic && b.sink is .VirtualMic { index: i } && i == index && b.name == old { b.name = fitted.clone() }
@@ -188,11 +186,12 @@ pub fn Engine.push_virtuals(e: Engine) { virt_set_devices(e.virt, e.cfg.virtuals
 
 // ------------------------------------------------------------------ Names and state
 
-/// What a new strip on `src` is called.
-pub fn Engine.source_title(e: Engine, src: proto.Source) -> str {
-    match src {
-        .Virtual { index } => virtual_name(e.cfg.virtuals(), .Speaker, index) ?? source_name(src)
-        _ => source_name(src)
+/// What a strip on speaker `index` is called: "Computer sound" for Relay's own speaker, where apps play
+/// by default, else the speaker's name.
+pub fn Engine.speaker_title(e: Engine, index: u8) -> str {
+    match virtual_name(e.cfg.virtuals(), .Speaker, index) {
+        .Some(n) => if n == default_virtual_name(.Speaker, 0) { source_name(.Virtual { index: 0 }) } else { n }
+        .None => source_name(.Virtual { index })
     }
 }
 
@@ -307,19 +306,19 @@ pub fn Engine.keep_defaults(mut e: Engine, old: proto.Devices) needs { video.Os,
     }
 }
 
-test "old settings get one speaker and one microphone, and Desktop takes the speaker's name" {
-    let c = Config {}
-    c.mixer.strips.push(proto.Strip { id: 1, name: "Desktop", source: .Virtual { index: 0 } })
-    c.settle_virtuals()
-    assert c.virtuals().len() == 2
-    assert virtual_name(c.virtuals(), .Speaker, 0) == .Some("Relay Speakers")
-    assert virtual_name(c.virtuals(), .Mic, 0) == .Some("Relay Mic")
-    assert c.mixer.strips[0].name == "Relay Speakers"
-    // A list the user emptied stays empty.
-    c.virtual_devices = .Some([])
-    c.mixer.strips[0].name = "Desktop"
-    c.settle_virtuals()
-    assert c.virtuals().is_empty() && c.mixer.strips[0].name == "Desktop"
+test "old settings get one speaker and one microphone" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("data")?
+        std.sys.write_text("data/config.json", "{\"device_name\": \"Den\", \"initialized\": true}")?
+        let c = Config.load("data", "Host")
+        assert c.virtuals().len() == 2
+        assert virtual_name(c.virtuals(), .Speaker, 0) == .Some("Relay Speakers")
+        assert virtual_name(c.virtuals(), .Mic, 0) == .Some("Relay Mic")
+        // A list the user emptied stays empty.
+        c.virtual_devices = .Some([])
+        c.save("data")?
+        assert Config.load("data", "Host").virtuals().is_empty()
+    }
 }
 
 test "names are trimmed, cut, defaulted and kept apart" {
