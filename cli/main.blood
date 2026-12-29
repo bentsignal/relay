@@ -1,0 +1,377 @@
+/// `relayctl.exe`: changes the running Relay from a terminal or a script, as the window does. `relayctl help`
+/// says what it can do; `docs/CLI.md` says the same at more length.
+namespace relayctl
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { win.Api, win.Call, std.sys.Host } {
+        // A build to try talks to its own engine (`ipc.dev_env`).
+        provide { std.sys.Env.Overlay(ipc.dev_env(win.folder_of(win.program_path()))) } {
+            let args = std.os.args()
+            let code = try { run(args)?; 0u8 } catch {
+                Failed { why, code } => { err_line(why); code }
+            }
+            code
+        }
+    } }
+}
+
+/// The words after `relayctl`, without `--name value` options, and the options.
+pub struct Args { pub words: Vec<str> = [], pub options: Vec<(str, str)> = [] }
+
+/// Options that take a value; others are switches.
+priv fn valued(w: str) -> bool { w == "--seconds" || w == "--name" }
+
+pub fn Args.parse(raw: [str]) -> Args {
+    let a = Args {}
+    let i: u64 = 0
+    while i < raw.len() {
+        let w = raw[i]
+        if w.starts_with("--") && w.len() > 2 {
+            let eq: Option<u64> = try { .Some(w.find("=")?) } catch { std.NotFound {} => .None }
+            match eq {
+                .Some(j) => a.options.push((w[0..j].clone(), w[j + 1..].clone()))
+                .None => if valued(w) && i + 1 < raw.len() { a.options.push((w.clone(), raw[i + 1].clone())); i += 1 } else { a.options.push((w.clone(), "")) }
+            }
+        } else { a.words.push(w.clone()) }
+        i += 1
+    }
+    a
+}
+
+pub fn Args.word(a: Args, i: u64) -> str { if i < a.words.len() { a.words[i].clone() } else { "" } }
+
+pub fn Args.has(a: Args, name: str) -> bool { a.options.any({ o => o.0 == name }) }
+
+pub fn Args.option(a: Args, name: str) -> Option<str> {
+    for o in a.options { if o.0 == name { return .Some(o.1.clone()) } }
+    .None
+}
+
+/// The words from `i` on, joined: a name may be typed without quotes.
+pub fn Args.rest(a: Args, i: u64) -> str {
+    let ws: Vec<str> = []
+    for j in i..a.words.len() { ws.push(a.words[j].clone()) }
+    std.text.join(ws, " ")
+}
+
+/// Fails as a usage error unless there is a word at `i`.
+priv fn need(a: Args, i: u64, what: str) -> str fails { Failed } {
+    let w = a.word(i)
+    if w.is_empty() { fail Failed { why: "Say ${what}. See relayctl help.", code: 2 } }
+    w
+}
+
+priv fn print_lines(lines: [str]) needs { std.sys.Stdio } { for l in lines { out_line(l) } }
+
+priv fn print_json(text: str) needs { std.sys.Stdio } { out_line(std.json.format_pretty(text) ?? text) }
+
+priv fn run(raw: [str]) needs { win.Os, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let a = Args.parse(raw)
+    let verb = std.text.ascii_lower_str(a.word(0))
+    if verb.is_empty() || verb == "help" || verb == "-h" || a.has("--help") || verb == "/?" { print_lines(help(a.word(1))); return }
+    if verb == "version" || a.has("--version") { out_line(VERSION); return }
+    if verb == "start" { return start()? }
+    let s = connect()?
+    let result: Option<Failed> = try { serve(a, verb, mut s)?; .None } catch { Failed { why, code } => .Some(Failed { why, code }) }
+    s.say_notices()
+    s.close()
+    if result is .Some(f) { fail f }
+}
+
+/// The version of Relay this program came with.
+pub const VERSION: str = "0.2.0"
+
+/// Starts the engine beside this program, in the background, and waits until it answers.
+priv fn start() needs { win.Os, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let already: Option<Session> = try { .Some(connect()?) } catch { Failed { .. } => .None }
+    if move already is .Some(s) { s.close(); out_line("Relay is running."); return }
+    let engine = "${win.folder_of(win.program_path())}\\relay-engine.exe"
+    win.open_path(engine, "--background")
+    let end = std.sys.Clock.now() + 15_000_000_000
+    while std.sys.Clock.now() < end {
+        std.sys.Clock.sleep(std.time.millis(250))
+        let got: Option<Session> = try { .Some(connect()?) } catch { Failed { .. } => .None }
+        if move got is .Some(s) { s.close(); out_line("Relay is running."); return }
+    }
+    fail Failed { why: "Started ${engine}, but it didn't answer within 15 seconds.", code: 3 }
+}
+
+/// Everything that needs the engine.
+priv fn serve(a: Args, verb: str, mut s: Session) needs { win.Os, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let e = s.state
+    if verb == "status" { print_lines(status_lines(e)); return }
+    if verb == "state" { print_json(std.json.encode(e)); return }
+    if verb == "devices" { if a.has("--json") { print_json(std.json.encode(e.devices)) } else { print_lines(device_lines(e)) }; return }
+    if verb == "meters" { return meters(a, mut s)? }
+    if verb == "inputs" || verb == "strips" { if a.has("--json") { print_json(std.json.encode(e.mixer.strips)) } else { print_lines(strip_lines(e)) }; return }
+    if verb == "outputs" || verb == "buses" { if a.has("--json") { print_json(std.json.encode(e.mixer.buses)) } else { print_lines(bus_lines(e)) }; return }
+    if verb == "input" || verb == "strip" { return input(a, mut s)? }
+    if verb == "output" || verb == "bus" { return output(a, mut s)? }
+    if verb == "route" { return route(a, 1, mut s)? }
+    if verb == "network" { return network(a, mut s)? }
+    if verb == "video" { return video(a, mut s)? }
+    if verb == "updates" || verb == "update" { return updates(a, mut s)? }
+    if verb == "virtual" { return virtual(a, mut s)? }
+    if verb == "send" { return send_json(a, mut s)? }
+    if verb == "quit" {
+        s.command(.Quit)
+        if !s.wait_closed(10_000) { fail Failed { why: "Relay didn't stop within 10 seconds." } }
+        out_line("Relay stopped.")
+        return
+    }
+    fail Failed { why: "relayctl doesn't know \"${a.word(0)}\". See relayctl help.", code: 2 }
+}
+
+/// Levels for `--seconds` (1 by default), as JSON in dBFS.
+priv fn meters(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let typed = a.option("--seconds") ?? "1"
+    let seconds = try { std.num.parse_f64(typed)? } catch { std.Malformed { .. } => fail Failed { why: "--seconds takes a number, not \"${typed}\".", code: 2 } }
+    let seconds = std.f64.clamp(seconds, 0.1, 600.0)
+    s.send(.Meters { on: true })
+    let strips: Vec<Gathered> = []
+    let buses: Vec<Gathered> = []
+    let end = std.sys.Clock.now() + (seconds * 1e9).to_u64()
+    while std.sys.Clock.now() < end && !s.closed {
+        let _ = s.pump({ m => gather(mut strips, m.strips); gather(mut buses, m.buses) })
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    s.send(.Meters { on: false })
+    if s.closed { fail Failed { why: "The engine closed the connection." } }
+    print_json(std.json.encode(meters_out(s.state, strips, buses, seconds.to_f32())))
+}
+
+priv fn route(a: Args, at: u64, mut s: Session) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let x = find_strip(s.state, need(a, at, "which input")?)?
+    let b = find_bus(s.state, need(a, at + 1, "which output")?)?
+    let on = on_off(a.word(at + 2), true)?
+    let (strip, bus) = (x.id, b.id)
+    s.change(.SetRoute { strip, bus, on }, "the route changed", { e => routed(e, strip, bus) == on })?
+    out_line("\"${x.name}\" ${if on { "now plays to" } else { "no longer plays to" }} \"${b.name}\".")
+}
+
+priv fn routed(e: proto.EngineState, strip: u32, bus: u32) -> bool {
+    for x in e.mixer.strips { if x.id == strip { return x.routes.contains(bus) } }
+    false
+}
+
+priv fn strip_of(e: proto.EngineState, id: u32) -> Option<proto.Strip> {
+    for x in e.mixer.strips { if x.id == id { return .Some(x.clone()) } }
+    .None
+}
+
+/// Whether input `id` is there and `holds` holds for it.
+priv fn strip_has(e: proto.EngineState, id: u32, holds: |proto.Strip| -> bool) -> bool {
+    for x in e.mixer.strips { if x.id == id { return holds(x) } }
+    false
+}
+
+priv fn bus_has(e: proto.EngineState, id: u32, holds: |proto.Bus| -> bool) -> bool {
+    for b in e.mixer.buses { if b.id == id { return holds(b) } }
+    false
+}
+
+priv fn bus_of(e: proto.EngineState, id: u32) -> Option<proto.Bus> {
+    for b in e.mixer.buses { if b.id == id { return .Some(b.clone()) } }
+    .None
+}
+
+/// A gain the engine takes: -60 to +12 dB.
+priv fn gain_of(typed: str) -> f32 fails { Failed } {
+    let t = typed.trim()
+    let n = if t.ends_with("dB") || t.ends_with("db") { t[0..t.len() - 2].trim().clone() } else { t.clone() }
+    let g = try { std.num.parse_f32(n)? } catch { std.Malformed { .. } => fail Failed { why: "A gain is a number of dB, like -6 or 3.5, not \"${typed}\".", code: 2 } }
+    if g < -60.0 || g > 12.0 { fail Failed { why: "A gain is from -60 to +12 dB.", code: 2 } }
+    g
+}
+
+priv fn close_to(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.05 }
+
+priv fn input(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let what = std.text.ascii_lower_str(need(a, 1, "what to do with an input")?)
+    let e = s.state
+    if what == "list" { print_lines(strip_lines(e)); return }
+    if what == "add" {
+        let source = parse_source(a.rest(2), e)?
+        let before: Vec<u32> = [x.id for x in e.mixer.strips]
+        s.change(.AddStrip { source }, "the input was added", { n => n.mixer.strips.any({ x => !before.contains(x.id) }) })?
+        let added = s.state.mixer.strips.find({ x => !before.contains(x.id) })
+        let .Some(x) = added else { return }
+        let name = a.option("--name") ?? ""
+        if !name.is_empty() {
+            let id = x.id
+            s.change(.SetStripName { id, name: name.clone() }, "it was named", { n => strip_has(n, id, { y => y.name == name.trim() }) })?
+        }
+        out_line("Added input ${x.id} \"${if name.is_empty() { x.name } else { name.trim() }}\", listening to ${source_text(x.source, s.state)}.")
+        return
+    }
+    if what == "route" { return route(a, 2, mut s)? }
+    let x = find_strip(e, need(a, 2, "which input")?)?
+    let id = x.id
+    if what == "remove" {
+        s.change(.RemoveStrip { id }, "the input was removed", { n => strip_of(n, id).is_none() })?
+        out_line("Removed input ${id} \"${x.name}\".")
+    } else if what == "rename" {
+        let name = a.rest(3).trim()
+        if name.is_empty() { fail Failed { why: "Say the new name.", code: 2 } }
+        s.change(.SetStripName { id, name: name.clone() }, "it was renamed", { n => strip_has(n, id, { y => y.name == name }) })?
+        out_line("Input ${id} is now \"${name}\".")
+    } else if what == "gain" || what == "volume" {
+        let g = gain_of(need(a, 3, "the gain in dB")?)?
+        s.change(.SetStripGain { id, gain_db: g }, "the gain changed", { n => strip_has(n, id, { y => close_to(y.gain_db, g) }) })?
+        out_line("\"${x.name}\" is at ${db_text(g)}.")
+    } else if what == "mute" || what == "unmute" {
+        let on = if what == "unmute" { false } else { on_off(a.word(3), true)? }
+        s.change(.SetStripMute { id, mute: on }, "it was ${if on { "muted" } else { "unmuted" }}", { n => strip_has(n, id, { y => y.mute == on }) })?
+        out_line("\"${x.name}\" is ${if on { "muted" } else { "on" }}.")
+    } else if what == "source" {
+        let source = parse_source(a.rest(3), e)?
+        s.change(.SetStripSource { id, source: source.clone() }, "the source changed", { n => strip_has(n, id, { y => y.source == source }) })?
+        out_line("\"${x.name}\" listens to ${source_text(source, s.state)}.")
+    } else if what == "effects" || what == "fx" {
+        effects(a, mut s, .Strip { id }, x.name, x.effects)?
+    } else {
+        fail Failed { why: "relayctl input doesn't know \"${what}\". See relayctl help inputs.", code: 2 }
+    }
+}
+
+priv fn output(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let what = std.text.ascii_lower_str(need(a, 1, "what to do with an output")?)
+    let e = s.state
+    if what == "list" { print_lines(bus_lines(e)); return }
+    if what == "add" {
+        let sink = parse_sink(a.rest(2), e)?
+        let before: Vec<u32> = [b.id for b in e.mixer.buses]
+        s.change(.AddBus { sink }, "the output was added", { n => n.mixer.buses.any({ b => !before.contains(b.id) }) })?
+        let added = s.state.mixer.buses.find({ b => !before.contains(b.id) })
+        let .Some(b) = added else { return }
+        let name = a.option("--name") ?? ""
+        if !name.is_empty() {
+            let id = b.id
+            s.change(.SetBusName { id, name: name.clone() }, "it was named", { n => bus_has(n, id, { y => y.name == name.trim() }) })?
+        }
+        out_line("Added output ${b.id} \"${if name.is_empty() { b.name } else { name.trim() }}\", playing to ${sink_text(b.sink, s.state)}. Inputs play to it once routed: relayctl route <input> ${b.id} on")
+        return
+    }
+    let b = find_bus(e, need(a, 2, "which output")?)?
+    let id = b.id
+    if what == "remove" {
+        s.change(.RemoveBus { id }, "the output was removed", { n => bus_of(n, id).is_none() })?
+        out_line("Removed output ${id} \"${b.name}\".")
+    } else if what == "rename" {
+        let name = a.rest(3).trim()
+        if name.is_empty() { fail Failed { why: "Say the new name.", code: 2 } }
+        s.change(.SetBusName { id, name: name.clone() }, "it was renamed", { n => bus_has(n, id, { y => y.name == name }) })?
+        out_line("Output ${id} is now \"${name}\".")
+    } else if what == "gain" || what == "volume" {
+        let g = gain_of(need(a, 3, "the gain in dB")?)?
+        s.change(.SetBusGain { id, gain_db: g }, "the gain changed", { n => bus_has(n, id, { y => close_to(y.gain_db, g) }) })?
+        out_line("\"${b.name}\" is at ${db_text(g)}.")
+    } else if what == "mute" || what == "unmute" {
+        let on = if what == "unmute" { false } else { on_off(a.word(3), true)? }
+        s.change(.SetBusMute { id, mute: on }, "it was ${if on { "muted" } else { "unmuted" }}", { n => bus_has(n, id, { y => y.mute == on }) })?
+        out_line("\"${b.name}\" is ${if on { "muted" } else { "on" }}.")
+    } else if what == "sink" || what == "device" {
+        let sink = parse_sink(a.rest(3), e)?
+        s.change(.SetBusSink { id, sink: sink.clone() }, "where it plays changed", { n => bus_has(n, id, { y => y.sink == sink }) })?
+        out_line("\"${b.name}\" plays to ${sink_text(sink, s.state)}.")
+    } else if what == "effects" || what == "fx" {
+        effects(a, mut s, .Bus { id }, b.name, b.effects)?
+    } else {
+        fail Failed { why: "relayctl output doesn't know \"${what}\". See relayctl help outputs.", code: 2 }
+    }
+}
+
+/// An input or an output, for what both have.
+@derive(Copy, Eq) pub enum Target { Strip { id: u32 }, Bus { id: u32 } }
+
+priv fn effects_now(e: proto.EngineState, t: Target) -> Option<proto.Effects> {
+    match t {
+        .Strip { id } => match strip_of(e, id) { .Some(x) => .Some(x.effects.clone()), .None => .None }
+        .Bus { id } => match bus_of(e, id) { .Some(b) => .Some(b.effects.clone()), .None => .None }
+    }
+}
+
+/// `effects <target> [show | set name=value... | enable PART | disable PART | reset [PART] | load FILE]`.
+priv fn effects(a: Args, mut s: Session, t: Target, name: str, fx: proto.Effects) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let what = std.text.ascii_lower_str(a.word(3))
+    if what.is_empty() || what == "show" || what == "get" { print_json(std.json.encode(fx)); return }
+    let want = if what == "set" {
+        if a.words.len() < 5 { fail Failed { why: "Say what to set, like eq.2.gain_db=3.", code: 2 } }
+        with_fields(fx, a.words[4..])?
+    } else if what == "enable" || what == "on" {
+        switched(fx, need(a, 4, "which part: ${PARTS}, or eq.N")?, true)?
+    } else if what == "disable" || what == "off" {
+        switched(fx, need(a, 4, "which part: ${PARTS}, or eq.N")?, false)?
+    } else if what == "reset" {
+        reset(fx, a.word(4))?
+    } else if what == "load" {
+        let file = need(a, 4, "the JSON file")?
+        let text = try { std.sys.Fs.read_text(file)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fail Failed { why: "Couldn't read ${file}.", code: 2 } }
+        effects_from(text)?
+    } else {
+        fail Failed { why: "relayctl doesn't know effects \"${what}\". Say show, set, enable, disable, reset or load.", code: 2 }
+    }
+    let c = match t {
+        .Strip { id } => proto.Command.SetStripEffects { id, effects: want.clone() }
+        .Bus { id } => proto.Command.SetBusEffects { id, effects: want.clone() }
+    }
+    s.change(c, "the effects changed", { n => effects_now(n, t) == .Some(want.clone()) })?
+    out_line("Effects of \"${name}\" (on: ${effects_on(want)}):")
+    print_json(std.json.encode(want))
+}
+
+priv fn network(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let what = std.text.ascii_lower_str(a.word(1))
+    let e = s.state
+    if what.is_empty() || what == "status" || what == "list" { if a.has("--json") { print_json(std.json.encode(e.network)) } else { print_lines(network_lines(e)) }; return }
+    if what == "on" || what == "off" || what == "enable" || what == "disable" {
+        let on = what == "on" || what == "enable"
+        s.change(.SetNetworkEnabled { on }, "the network was turned ${what}", { n => n.network.enabled == on })?
+        out_line("Finding devices on this network is ${if on { "on" } else { "off" }}.")
+        return
+    }
+    if what == "name" || what == "rename" {
+        let name = a.rest(2).trim()
+        if name.is_empty() { fail Failed { why: "Say the new name.", code: 2 } }
+        s.change(.SetDeviceName { name: name.clone() }, "this device was renamed", { n => n.network.this_name == name })?
+        out_line("This device is \"${name}\" on the network.")
+        return
+    }
+    if what == "fix-firewall" {
+        s.command(.FixFirewall)
+        let _ = s.next_state(3000)
+        out_line("Windows asks for permission on this computer's screen; Relay is let through once someone allows it.")
+        return
+    }
+    let p = find_peer(e, need(a, 2, "which device")?)?
+    let id = p.id
+    if what == "connect" {
+        s.command(.Connect { peer: id.clone() })
+        let _ = s.wait_for(5000, { n => peer_state(n, id) is .Some(.Requesting | .Live | .Degraded { .. } | .Refused { .. }) })
+    } else if what == "accept" || what == "allow" {
+        s.command(.AcceptPeer { peer: id.clone() })
+        let _ = s.wait_for(5000, { n => peer_state(n, id) is .Some(.Live | .Degraded { .. } | .Connecting) })
+    } else if what == "reject" || what == "refuse" {
+        s.command(.RejectPeer { peer: id.clone() })
+        let _ = s.next_state(3000)
+    } else if what == "forget" {
+        s.command(.ForgetPeer { peer: id.clone() })
+        let _ = s.wait_for(3000, { n => !peer_paired(n, id) })
+    } else {
+        fail Failed { why: "relayctl network doesn't know \"${what}\". See relayctl help network.", code: 2 }
+    }
+    s.linger(150)
+    let now = match peer_state(s.state, id) { .Some(st) => link_state_text(st), .None => "gone from the list" }
+    out_line("\"${p.name}\": ${now}.")
+    if s.errors > 0 { fail Failed { why: "The engine refused it." } }
+}
+
+priv fn peer_state(e: proto.EngineState, id: str) -> Option<proto.LinkState> {
+    for p in e.network.peers { if p.id == id { return .Some(p.state.clone()) } }
+    .None
+}
+
+priv fn peer_paired(e: proto.EngineState, id: str) -> bool {
+    for p in e.network.peers { if p.id == id { return p.paired } }
+    false
+}

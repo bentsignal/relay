@@ -6,8 +6,12 @@ pub enum Chore {
     /// Installs the drivers and the firewall rule (asks for elevation).
     Setup
     CheckFirewall
-    /// Looks for an update and downloads it.
-    Update { channel: proto.Channel, changed_channel: bool }
+    /// Looks for a release newer than `current` and downloads it.
+    Update { current: str, download: bool }
+    /// Looks up the released Relay and the builds to try.
+    ListBuilds
+    /// Downloads a build the user picked; `apply` installs it as soon as it is there.
+    Fetch { release: Release, apply: bool }
     /// Sees that the Relay Camera is there for this user.
     CheckCamera
 }
@@ -16,8 +20,12 @@ pub enum ChoreDone {
     Setup { ok: bool, why: str }
     Firewall { blocked: bool }
     Update { state: proto.UpdateState }
-    /// An update is downloaded and checked; `install(package)` applies it.
-    Ready { version: str, package: str }
+    /// An update is downloaded and checked; `install(package)` applies it. `apply` when the user asked for it.
+    Ready { version: str, package: str, apply: bool }
+    /// A download of this version has begun.
+    Fetching { version: str }
+    Builds { released: Option<Release>, builds: Vec<Listed> }
+    NoBuilds { why: str }
     /// The Relay Camera can be used; `failed` when setting it up went wrong.
     Camera { ok: bool, failed: bool }
 }
@@ -28,7 +36,11 @@ pub fn chore_worker(chores: std.sync.Channel<Chore>, done: std.sync.Channel<Chor
         let _ = match chore {
             .Setup => done.send(setup())
             .CheckFirewall => done.send(.Firewall { blocked: firewall_blocked() })
-            .Update { channel, changed_channel } => update(channel, changed_channel, done)
+            .Update { current, download } => update(current, download, done)
+            .ListBuilds => done.send(try { let (released, builds) = list_builds()?; ChoreDone.Builds { released, builds } } catch {
+                Trouble { why } => { std.Log.log(.Warn, "update", why); ChoreDone.NoBuilds { why: why.clone() } }
+            })
+            .Fetch { release, apply } => download(release, apply, done)
             .CheckCamera => {
                 let (ok, failed) = check_camera()
                 done.send(.Camera { ok, failed })
@@ -49,17 +61,22 @@ priv fn setup() -> ChoreDone needs { win.Os, win.Spawn, std.Unsafe, std.sys.Fs, 
     }
 }
 
-priv fn update(channel: proto.Channel, changed_channel: bool, done: std.sync.Channel<ChoreDone>) -> Result<(), std.sync.SendError<ChoreDone>> needs { win.Os, std.Unsafe, std.sys.Fs, std.Log } {
+priv fn update(current: str, download_it: bool, done: std.sync.Channel<ChoreDone>) -> Result<(), std.sync.SendError<ChoreDone>> needs { win.Os, std.Unsafe, std.sys.Fs, std.Log } {
     done.send(.Update { state: .Checking })?
-    let found: Result<Option<Release>, str> = try { .Ok(check(channel, changed_channel)?) } catch { win.Error { what, .. } => .Err(what) }
-    let r = match found {
-        .Err(what) => {
-            std.Log.log(.Warn, "update", "couldn't ${what}")
-            return done.send(.Update { state: .Error { why: "Couldn't check for updates" } })
+    let found: Result<Option<Release>, str> = try { .Ok(check(current)?) } catch { Trouble { why } => .Err(why) }
+    match found {
+        .Err(why) => {
+            std.Log.log(.Warn, "update", why)
+            done.send(.Update { state: .Error { why } })
         }
-        .Ok(.None) => return done.send(.Update { state: .UpToDate })
-        .Ok(.Some(r)) => r
+        .Ok(.None) => done.send(.Update { state: .UpToDate })
+        .Ok(.Some(r)) => if download_it { download(r, false, done) } else { done.send(.Update { state: .Available { version: r.version.clone() } }) }
     }
+}
+
+/// Downloads a release, telling how far it is.
+priv fn download(r: Release, apply: bool, done: std.sync.Channel<ChoreDone>) -> Result<(), std.sync.SendError<ChoreDone>> needs { win.Os, std.Unsafe, std.sys.Fs, std.Log } {
+    done.send(.Fetching { version: r.version.clone() })?
     done.send(.Update { state: .Downloading { done: 0.0 } })?
     let last: u64 = 0
     let fetched: Result<str, str> = try {
@@ -70,15 +87,12 @@ priv fn update(channel: proto.Channel, changed_channel: bool, done: std.sync.Cha
             }
             true
         })?)
-    } catch {
-        win.Error { what, .. } => .Err(what)
-        std.sys.IoError { .. } => .Err("save the update")
-    }
+    } catch { Trouble { why } => .Err(why) }
     match fetched {
-        .Ok(package) => done.send(.Ready { version: r.version.clone(), package })
-        .Err(what) => {
-            std.Log.log(.Warn, "update", "couldn't ${what}")
-            done.send(.Update { state: .Error { why: "Couldn't download the update" } })
+        .Ok(package) => done.send(.Ready { version: r.version.clone(), package, apply })
+        .Err(why) => {
+            std.Log.log(.Warn, "update", why)
+            done.send(.Update { state: .Error { why } })
         }
     }
 }

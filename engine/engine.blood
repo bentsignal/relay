@@ -72,9 +72,14 @@ pub linear struct Engine {
     pub network: proto.Network = proto.Network {}
     pub video: proto.Video = proto.Video {}
     pub update: proto.Update = proto.Update {}
-    priv update_package: str = ""
-    priv installed: bool
-    priv next_update_check: u64
+    pub update_package: str = ""
+    pub installed: bool
+    pub next_update_check: u64
+    /// What `ListBuilds` found, to download from.
+    pub released: Option<Release> = .None
+    pub dev_builds: Vec<Listed> = []
+    /// See `Shared.dev_data`.
+    pub dev_data: str = ""
     priv next_firewall_check: u64 = 0
     priv started: u64
     priv ticks: u64 = 0
@@ -112,8 +117,10 @@ pub fn Engine.new(move cfg: Config, data: str, move graph: mixer.GraphHandle<mix
         started: now
         cpu_at: now
     }
-    e.update.channel = e.cfg.channel
     e.update.current = if installed.is_empty() { VERSION } else { installed }
+    e.update.installed = e.installed
+    e.update.offer_builds = e.cfg.offer_builds
+    e.update.dev = ipc.dev_build(win.folder_of(win.program_path()))
     e.save_due = true
     e.push_virtuals()
     e.rebuild_all()
@@ -548,26 +555,7 @@ pub fn Engine.handle(mut e: Engine, cmd: proto.Command) needs { video.Os, win.Op
             if !on { e.restore_hardware_defaults() }
             e.changed()
         }
-        .SetChannel { channel } => {
-            e.cfg.channel = channel
-            e.update.channel = channel
-            e.update_package = ""
-            if e.installed { let _ = e.chores.send(.Update { channel, changed_channel: true }) }
-            e.changed()
-        }
-        .CheckForUpdates => {
-            if e.installed {
-                let _ = e.chores.send(.Update { channel: e.cfg.channel, changed_channel: false })
-            } else {
-                e.notice("This copy of Relay isn't installed, so it can't update itself.", false)
-            }
-        }
-        .ApplyUpdate => {
-            if !e.update_package.is_empty() {
-                install(e.update_package)
-                e.quit = true
-            }
-        }
+        .CheckForUpdates | .ApplyUpdate | .SetOfferBuilds { .. } | .ListBuilds | .SwitchBuild { .. } => e.on_update_command(cmd)
         .SetDeviceName { name } => {
             let n = name.trim().clone()
             if !n.is_empty() {
@@ -593,8 +581,12 @@ pub fn Engine.handle(mut e: Engine, cmd: proto.Command) needs { video.Os, win.Op
             }
             e.watch_video(peer, stream, name)
         }
+        .SetVideoCamera { peer, stream, on } => {
+            for r in e.receiving.view_linear() {
+                if r.peer == peer && r.stream == stream { std.sync.Shared.with(r.ctl) { c => c.viewer.ask_camera(on) } }
+            }
+        }
         // Connecting, pairing and the service's settings are seen to by `serve`, which has the service.
-        // The viewer's own button makes it the Relay Camera.
         _ => {}
     }
 }
@@ -695,9 +687,9 @@ pub fn Engine.tick(mut e: Engine) needs { video.Os, win.Opened, std.Unsafe, std.
         e.cpu_at = now
     }
     e.graph.collect_garbage()
-    if e.installed && now >= e.next_update_check {
+    if now >= e.next_update_check {
         e.next_update_check = now + CHECK_EVERY_MS * 1_000_000
-        let _ = e.chores.send(.Update { channel: e.cfg.channel, changed_channel: false })
+        e.look_for_updates()
     }
     e.tick_video(now)
     if e.net_on && e.cfg.network_enabled && now >= e.next_firewall_check {
@@ -707,7 +699,7 @@ pub fn Engine.tick(mut e: Engine) needs { video.Os, win.Opened, std.Unsafe, std.
 }
 
 /// What a chore came back with.
-pub fn Engine.on_chore(mut e: Engine, done: ChoreDone) {
+pub fn Engine.on_chore(mut e: Engine, done: ChoreDone) needs { video.Os } {
     match done {
         .Setup { ok, why } => {
             e.installing = false
@@ -719,14 +711,10 @@ pub fn Engine.on_chore(mut e: Engine, done: ChoreDone) {
             }
         }
         .Firewall { blocked } => e.network.firewall_blocked = blocked
-        .Update { state } => e.update.state = state.clone()
+        .Update { .. } | .Fetching { .. } | .Ready { .. } | .Builds { .. } | .NoBuilds { .. } => e.on_update_chore(done)
         .Camera { ok, failed } => {
             e.camera_ok = ok
             e.camera_failed = failed
-        }
-        .Ready { version, package } => {
-            e.update_package = package.clone()
-            e.update.state = .Ready { version: version.clone() }
         }
     }
     e.dirty = true

@@ -17,7 +17,7 @@ pub fn main() -> u8 {
         // The installer runs the program around installs and expects it to finish at once.
         if first.starts_with("--veloapp-") {
             if first == "--veloapp-install" || first == "--veloapp-updated" { set_autostart(true) }
-            if first == "--veloapp-uninstall" { set_autostart(false) }
+            if first == "--veloapp-uninstall" { set_autostart(false); take_off_path(win.folder_of(win.program_path())) }
             if first == "--veloapp-uninstall" || first == "--veloapp-obsolete" { let _ = ask(ASK_QUIT) }
             return 0
         }
@@ -40,7 +40,12 @@ pub fn main() -> u8 {
         if install_root().len() > 0 { set_autostart(true) }
         // Windows' timer ticks every 15.6 ms unless asked; the network task paces sound every millisecond.
         provide { Timing } { let _ = Timing.begin_period(1) }
-        provide { FileLog(log_file(ipc.data_dir())), WinPacer, WinSockets } { run(first != "--background") }
+        // A build to try keeps its files apart from the released Relay's, and starts with a copy of them.
+        let folder = win.folder_of(win.program_path())
+        provide { std.sys.Env.Overlay(ipc.dev_env(folder)) } {
+            if ipc.dev_build(folder).is_some() && ipc.data_dir() == ipc.dev_data_dir() { ipc.copy_released_settings(ipc.released_data_dir(), ipc.dev_data_dir()) }
+            provide { FileLog(log_file(ipc.data_dir())), WinPacer, WinSockets } { run(first != "--background") }
+        }
     } }
 }
 
@@ -57,7 +62,13 @@ pub struct Control {
     pub stop: bool = false
 }
 
-pub struct Shared { pub control: std.sync.Mutex<Control>, pub hwnd: u64 }
+pub struct Shared {
+    pub control: std.sync.Mutex<Control>
+    pub hwnd: u64
+    /// A build to try's data folder, which the released Relay empties before it changes to one; empty when
+    /// `RELAY_DATA_DIR` points elsewhere.
+    pub dev_data: str = ""
+}
 
 priv fn run(open_window: bool) -> u8 needs { video.Os, win.Opened, win.Spawn, Proc, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Poll, std.tasks.Tasks, codec.Native, std.Log, mixer.Pacer, net.SocketOptions } {
     let _ = win.Api.co_initialize(0, 2)
@@ -67,6 +78,11 @@ priv fn run(open_window: bool) -> u8 needs { video.Os, win.Opened, win.Spawn, Pr
     let data = ipc.data_dir()
     let file = ipc.address_file()
     let cfg = Config.load(data, host_name())
+    // Once, so that `relayctl` works in any terminal.
+    if install_root().len() > 0 && !cfg.on_path {
+        put_on_path(win.folder_of(win.program_path()))
+        cfg.on_path = true
+    }
     let client = usbip.find_client()
     let mic_terminal = usbip.mic_terminal_type()
     // For trying two engines on one computer: only one can have the virtual devices.
@@ -81,7 +97,7 @@ priv fn run(open_window: bool) -> u8 needs { video.Os, win.Opened, win.Spawn, Pr
     let net_stop = std.sync.Atomic.new(false)
     let video_jobs: std.sync.Channel<VideoJob> = std.sync.Channel.new(16)
     let owner = video.CameraOwner.new()
-    let s = Shared { control: std.sync.Mutex.new(Control {}), hwnd }
+    let s = Shared { control: std.sync.Mutex.new(Control {}), hwnd, dev_data: if data == ipc.released_data_dir() { ipc.dev_data_dir() } else { "" } }
     let jobs: std.sync.Channel<Job> = std.sync.Channel.new(64)
     let virt_jobs: std.sync.Channel<VirtJob> = std.sync.Channel.new(16)
     let chores: std.sync.Channel<Chore> = std.sync.Channel.new(16)
@@ -279,6 +295,7 @@ priv fn serve(s: Shared, token: str, file: str, data: str, cfg: Config, jobs: st
     }
     let e = Engine.new(cfg.clone(), data, move handle, jobs.sink(), virt_jobs.sink(), virt.share(), chores.sink(), net_jobs.sink(), video_jobs.sink(), true)
     e.network = svc.network()
+    e.dev_data = s.dev_data.clone()
     let last_meters = win.now()
     let last_ping = last_meters
     let last_tick = last_meters
@@ -312,6 +329,7 @@ priv fn serve(s: Shared, token: str, file: str, data: str, cfg: Config, jobs: st
                 .Changed => {
                     let firewall = e.network.firewall_blocked
                     e.network = svc.network()
+    e.dev_data = s.dev_data.clone()
                     e.network.firewall_blocked = firewall
                     e.dirty = true
                 }

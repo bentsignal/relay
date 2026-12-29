@@ -1,0 +1,121 @@
+# Working on Relay
+
+Free, open source audio and video routing for Windows (macOS next), in [Blood](https://blood-lang.org): a mixer
+behind virtual devices, effects on every input and output, and sound and video between computers on the same
+network. A modern replacement for VoiceMeeter, light and quiet: two small programs and no Electron.
+
+The owner comes with ideas and tries what comes of them on another computer; this one is only for agents. So every
+idea becomes a branch, a pull request, and a build of it that the owner picks inside Relay. Do all of that without
+being asked, and never tell them to run a file from here.
+
+- Making a change: [.agents/skills/relay-change](.agents/skills/relay-change/SKILL.md)
+- Releasing: [.agents/skills/relay-release](.agents/skills/relay-release/SKILL.md). Only when the owner asks.
+- Driving the running Relay from a terminal: `relayctl help`, [docs/CLI.md](docs/CLI.md).
+
+This repository is public. Keep names, machine paths and keys out of it.
+
+## What must stay true
+
+- Sound never glitches. Nothing slow runs on the mixer thread: what it needs comes through the pipes and clock
+  bridges in `mixer`.
+- Closing the window never cuts the sound: the engine owns all audio, network and video, and the window is a
+  remote control for it.
+- Settings from older versions keep loading: new fields have defaults, old ones keep their meaning, and a field
+  that goes away is read once more and moved to its new place (`channel` became `offer_builds`). A file that
+  can't be read is kept beside as `config.json.bak`.
+- A build to try never writes to the released Relay's data (`%APPDATA%\Relay`). It reads its settings once, to
+  start from a copy.
+- What the window can do, `relayctl` can do. A new `proto.Command` gets a verb, a line in `relayctl help` and in
+  `docs/CLI.md`; `relayctl send` reaches any command meanwhile.
+- The window, the engine and `relayctl` of one build speak the same `proto`. Add to it at the end and with
+  defaults; raise `IPC_VERSION` when an older window could no longer understand the engine.
+- Blood files stay under 1,000 lines. Comments are plain and short, and say what isn't obvious.
+
+| Package | What it is |
+| --- | --- |
+| `dsp` | EQ, dynamics, meters, gain smoothing, resampler. Pure, tested. |
+| `mixer` | The graph, clock bridges, pipes between threads. Pure, tested. |
+| `proto` | What the window and the engine say to each other, and its framing. |
+| `ipc` | The loopback link between them, and where Relay keeps its data (`ipc.data_dir`, builds to try). |
+| `usbip` | Relay's virtual audio: a USB Audio 2.0 device served from user mode over USB/IP. |
+| `net` | Discovery, identity, pairing, the encrypted transport, audio and video streams. |
+| `codec` | Opus and noise suppression (C libraries, built by `bash codec/native/build.sh`). |
+| `video` | Screen, window and camera capture, encoding, decoding, the viewer, the Relay Camera. |
+| `videodemo` | `videodemo.exe capture\|camera\|loopback`: the video package on its own. |
+| `win` | Win32, COM, WASAPI, Media Foundation, WinHTTP, the shell. |
+| `engine` | `relay-engine.exe`: audio, network, video, updates, the tray. |
+| `app` | `Relay.exe`: the window (`pkg/ui`). Its look is `theme.blood`. |
+| `cli` | `relayctl.exe`: the command line ([docs/CLI.md](docs/CLI.md)). |
+
+Packages that aren't Windows-only (`dsp`, `mixer`, `proto`, `usbip`, `net`, `codec`) never depend on `win`;
+what they need from the system comes through `std.sys` or an argument.
+
+## How it fits together
+
+- **Two programs.** The engine runs from login and sits in the tray: a click opens the window, the menu offers
+  Open and Quit. The window's X closes the window only. Starting `Relay.exe` starts the engine when it isn't
+  running, and a second `Relay.exe` brings the first window forward.
+- **The window and the engine talk over loopback TCP.** The engine listens on `127.0.0.1`, port 0, and writes the
+  port and a random token to `engine.json` in the data folder; the first message carries the token. Each message
+  is a 4-byte little-endian length and its JSON. `relayctl` uses the same link.
+- **The network transport is Noise over one UDP socket** (`Noise_XX_25519_ChaChaPoly_SHA256` on `std.crypto`). A
+  device's identity is its static X25519 key, its id the start of the hex SHA-256 of it, and pairing pins the
+  other side's key. One socket listens and dials, so a device that dialed out is answered through a firewall.
+  On it: a reliable control channel, audio as datagrams, video frames split across datagrams with a keyframe
+  asked for when one is lost. Blood's crypto is unaudited; that is accepted for a LAN tool before 1.0.
+- **Opus and noise suppression are C libraries**, built from pinned, hash-checked sources with the LLVM below and
+  called through Blood's FFI. Everything else is Blood.
+- **Installs and updates use Velopack**, as Vial does (Vial is the owner's other Blood app, a clip recorder;
+  Relay's `win` package started as a copy of its). `Relay-Setup.exe` installs for the user. The engine checks
+  the latest GitHub release's `releases.win.json` every half hour, downloads, checks the hash, and offers
+  "Restart to update" (`engine/updates.blood`, `engine/updating.blood`).
+- **The engine starts with Windows** through the `Run` key, set when Velopack installs or updates Relay and
+  removed when it uninstalls. The first start after an install also puts the install folder on the user's
+  `PATH`, once, for `relayctl`.
+- **Signing**: every program and the installer are signed by the script `git config relay.sign` names. That works
+  only on the owner's build computer. Never print, copy or commit anything it uses.
+
+## Builds to try
+
+With "Offer builds that are not released yet" on (Settings, Updates), Settings gets "Pick a build", and the page
+Builds: the released Relay, one build for each open pull request under its title, and `main`. Picking one swaps
+it in with Velopack's `Update.exe`, older or newer, and restarts Relay. `bash tools/dev.sh` publishes the branch
+that is checked out: the files are in one GitHub prerelease, `dev`, with the list `dev.json`; copies that look
+for updates never see it, as it is never the latest release.
+
+A build to try has `dev.json` beside its programs (`ipc.dev_build`). Because of it, the engine, the window and
+`relayctl` all keep their data in `%APPDATA%\Relay Dev` (`ipc.dev_env`), which starts with a copy of the released
+Relay's settings and is forgotten when the released Relay switches to a build again. Builds to try share that
+folder with each other, so one must cope with what another saved.
+
+## Building and trying it out
+
+- Blood 0.0.23 and its LLVM on `PATH`. The Blood skill (`skills/blood/SKILL.md` in the Blood repository and its
+  `references/`), `blood guide <topic>` and `blood map --sig 'std.*name*'` answer most questions.
+- `bash build.sh` builds `out/relay/Relay.exe`, `relay-engine.exe` and `relayctl.exe`.
+- `bash tools/test.sh` checks everything (`blood check --all-errors`) and tests every package. While working,
+  test one package with its own store: `blood --db .blood/db-<package> test <package>`. Several agents work at
+  once; build in your own worktree, as a broken file in any package stops every build in the workspace.
+- Run your own copy beside an installed Relay and other agents' copies with `RELAY_DATA_DIR` (a folder of your
+  own), `RELAY_IPC_NAME` (a name of your own), `RELAY_NET_PORT` (a free UDP port) and `RELAY_NO_VIRTUAL=1` (no
+  virtual devices). `relayctl` takes the same, and `relayctl start` and `relayctl quit` start and stop that copy.
+  `RELAY_PEER_HINT` gives addresses to dial when discovery can't see a device. Stop only what you started.
+- A file `dev.json` with `{}` in `out/relay` makes what you build there a build to try, with its data in
+  `%APPDATA%\Relay Dev`. Take it away afterwards.
+- Screenshots: `powershell -File tools/screenshot.ps1 -ProcId <pid> -Out shot.png` takes one of a window even
+  behind others. Look at every page you changed.
+- `bash pack.sh VERSION FOLDER` packs and signs; the scripts in `tools` run it.
+
+## Things Blood does differently
+
+- A task blocked in a C call (a Windows wait) keeps one of the task pool's slots, of which there are as many as
+  processors, counted as the program starts. The engine starts itself again with `BLOOD_THREADS` raised, since
+  every audio stream and the mixer wait inside Windows.
+- `std.sys.Env` can't be used inside `fork`: read the environment first and pass the values in.
+- Linear values can't be moved into `fork`; they go through a `std.sync.Channel`.
+- On Windows, `Net.recv_upto` blocks even on a nonblocking socket, so reads first ask `Net.readable` how much is
+  waiting. Links send a ping every second and give up after 5 s of silence.
+- Only a program's entry `main` may provide `std.Unsafe`, so a library has no `main`s (hence `videodemo`).
+
+macOS is ported next, on the same shared packages. The Rust version, the reference for it, is on `main` until
+the port replaces it there (`git show main:crates/...`), and in the history after. Engineering notes are in [docs/NOTES.md](docs/NOTES.md).

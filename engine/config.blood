@@ -1,4 +1,4 @@
-/// What the engine keeps between runs: the mixer, this device's name, the update channel and
+/// What the engine keeps between runs: the mixer, this device's name, whether to offer builds to try, and
 /// whether Relay's devices stay the Windows defaults. Saved as `config.json` in the data folder.
 namespace engine
 
@@ -8,7 +8,12 @@ pub struct Config {
     pub next_id: u32 = 1
     pub device_name: str = ""
     pub network_enabled: bool = true
-    pub channel: proto.Channel = .Stable
+    /// Offer builds that are not released yet (Settings, Updates).
+    pub offer_builds: bool = false
+    /// Read only, from versions that had a Stable and a Dev channel: Dev becomes `offer_builds`.
+    pub channel: str = ""
+    /// Relay's folder was put on the user's PATH once, for `relayctl`.
+    pub on_path: bool = false
     /// Keep Relay's virtual devices as the Windows defaults.
     pub relay_default: bool = true
     /// Set once the first-run layout has been made.
@@ -35,6 +40,8 @@ pub fn Config.load(data: str, host: str) -> Config needs { std.sys.Fs } {
         }
     }
     if c.device_name.is_empty() { c.device_name = host.clone() }
+    if c.channel == "Dev" { c.offer_builds = true }
+    c.channel = ""
     c.settle_virtuals()
     c
 }

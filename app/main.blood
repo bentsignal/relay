@@ -15,7 +15,8 @@ pub fn main() -> u8 {
             bring_forward()
             return 0
         }
-        run()
+        // A build to try finds its engine where that keeps its files (`ipc.dev_env`).
+        provide { std.sys.Env.Overlay(ipc.dev_env(win.folder_of(win.program_path()))) } { run() }
     } }
 }
 
@@ -117,6 +118,7 @@ priv fn window(p: Post, demo: str) -> u8 needs { win.Os, std.Unsafe, std.sys.Fs,
             demo_log(p, mut log)
             s.demo_levels()
         } else if s.take_mail(p) { s.dirty = true }
+        if !s.demo { s.builds_tick(p) }
         if s.tick(t) { s.dirty = true }
         // Follows Windows when it changes between light and dark.
         if t - looked > 2 * SECOND {

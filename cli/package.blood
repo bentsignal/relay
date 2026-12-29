@@ -1,0 +1,13 @@
+/// `cli`: `relayctl.exe`, a command line for the running engine, for people and agents. It speaks the same
+/// loopback connection as the window (`ipc`), so it can read and change everything the window can.
+Package {
+    name: "cli"
+    entry: "relayctl.main"
+    deps: [
+        Dep { name: "proto" }
+        Dep { name: "dsp" }
+        Dep { name: "ipc", caps: [.Net, .Fs, .Env, .Random] }
+        Dep { name: "win", allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["*", "@indirect"] }
+}

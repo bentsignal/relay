@@ -2,14 +2,8 @@
 /// capture and viewer rates and the capture-to-screen latency each second. With --input it then
 /// drives the window as a user would: double-click to full screen, Esc back, close.
 ///
-///     loopback.exe [seconds] [--source KEY] [--input]
+///     videodemo.exe loopback [seconds] [--source KEY] [--input]
 namespace video.demo.loopback
-
-pub fn main() -> u8 {
-    provide { std.Unsafe } { provide { win.Api, win.Call, video.Sys, video.Late, video.Procs, std.sys.Host, std.tasks.PoolTasks } {
-        run()
-    } }
-}
 
 /// Totals over the measured seconds.
 priv struct Totals {
@@ -21,8 +15,7 @@ priv struct Totals {
     worst_latency: f64 = 0.0
 }
 
-priv fn run() -> u8 needs { video.Os, std.Unsafe, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
-    let args = std.os.args()
+pub fn run(args: Vec<str>) -> u8 needs { video.Os, std.Unsafe, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
     let rest = video.demo.plain(args)
     let key = video.demo.flag(args, "--source") ?? video.demo.first_source(.Screen)
     if key.len() == 0 { video.demo.say("no video sources"); return 1 }

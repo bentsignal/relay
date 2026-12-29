@@ -1,0 +1,108 @@
+/// `relayctl help`, for a person or an agent at a terminal. Kept in step with docs/CLI.md.
+namespace relayctl
+
+priv const INTRO: str = "relayctl changes the running Relay, as its window does. Relay mixes sound on Windows:
+
+  Inputs (also called strips) are what Relay listens to: a microphone, what apps play to Relay's
+  virtual speakers, one program, everything an output device plays (loopback), or another computer.
+  Outputs (also called buses) are where Relay plays: speakers or headphones, Relay's virtual
+  microphone (which apps such as Discord record from), or another computer.
+  Routes connect them: an input is heard on every output it is routed to.
+  Each input and output has a gain (-60 to +12 dB), a mute, and effects: EQ, noise suppression
+  (inputs only), a gate, a compressor and a limiter, applied in that order.
+
+Name an input or output by its id (3 or #3) or its name (any case; part of it, if only one has it).
+After a change relayctl waits for the engine to confirm it. It prints what the engine says, and
+exits with 0 when it worked, 1 when it failed, 2 when the command was wrong, 3 when Relay isn't running.
+"
+
+priv const READ: str = "Reading:
+  relayctl status                     a summary of everything
+  relayctl state                      the engine's whole state, as JSON
+  relayctl inputs [--json]            the inputs; outputs [--json] the outputs
+  relayctl devices [--json]           sound devices and programs that inputs and outputs can use
+  relayctl meters [--seconds N]       levels for N seconds (1), as JSON: peak and RMS in dBFS per
+                                      channel (-120 is silence), and how much the dynamics reduce
+"
+
+priv const INPUTS: str = "Inputs:
+  relayctl input add <source> [--name NAME]
+  relayctl input remove|rename|gain|mute|unmute|source <input> [...]
+      relayctl input gain Mic -6          relayctl input mute Mic [on|off]
+      relayctl input rename 3 Headset     relayctl input source Mic device:USB Microphone
+  relayctl route <input> <output> [on|off]   (also: relayctl input route ...)
+  Sources: device:<capture device>, loopback:<output device>, app:<program, e.g. Spotify.exe>,
+           virtual (what apps play to Relay; virtual:N for others), network:<computer>[:<stream>],
+           none, or the JSON of a proto Source.
+"
+
+priv const OUTPUTS: str = "Outputs:
+  relayctl output add <sink> [--name NAME]
+  relayctl output remove|rename|gain|mute|unmute|sink <output> [...]
+      relayctl output sink Speakers device:Headphones
+  Sinks: device:<output device>, virtual-mic (Relay's microphone; virtual-mic:N for others),
+         network:<computer>, none, or the JSON of a proto Sink.
+"
+
+priv const EFFECTS: str = "Effects (the same for inputs and outputs):
+  relayctl input effects Mic                 the effects as JSON: the names to set are paths in it
+  relayctl input effects Mic set eq.2.gain_db=3 eq.2.freq=2500 compressor.ratio=4 ...
+  relayctl input effects Mic enable|disable eq|denoise|gate|compressor|limiter|eq.N
+  relayctl input effects Mic reset [eq|denoise|gate|compressor|limiter|all]
+  relayctl input effects Mic load fx.json    all of them from a file (missing fields take defaults)
+  EQ bands are numbered from 0, as in the JSON. A band has enabled, kind (Peak, LowShelf, HighShelf,
+  LowPass, HighPass, Notch), freq (Hz), q and gain_db. The EQ is used only with eq_enabled; each other
+  part has its own enabled. Units may be left off a name: eq.2.gain is eq.2.gain_db.
+  gate: threshold_db, range_db, attack_ms, hold_ms, release_ms. compressor: threshold_db, ratio,
+  knee_db, attack_ms, release_ms, makeup_db. limiter: ceiling_db, release_ms.
+"
+
+priv const NETWORK: str = "Other computers (Relay on the same network):
+  relayctl network                    this device and the others, with ids and their streams
+  relayctl network on|off             find devices on this network, or stop
+  relayctl network name <name>        what others call this device
+  relayctl network connect|accept|reject|forget <device>
+  relayctl network fix-firewall       asks Windows to let Relay through (someone must allow it)
+Video:
+  relayctl video                      screens, windows and cameras, and what is sent and received
+  relayctl video send <source> <device> [--audio]     relayctl video stop <id>
+  relayctl video watch <device> <stream>              relayctl video camera <device> <stream> on|off
+"
+
+priv const UPDATES: str = "Updates and Relay itself:
+  relayctl updates                    the version, and what updating is doing
+  relayctl updates check              looks for a release, and downloads it
+  relayctl updates apply              restarts Relay with the downloaded release
+  relayctl updates offer on|off       offer builds that are not released yet
+  relayctl updates builds             the released Relay and the builds to try
+  relayctl updates switch released|main|#N   installs that build in place of this one, and restarts
+  relayctl virtual [install | default on|off] Relay's audio devices, and whether Windows uses them
+  relayctl start                      starts Relay in the background; relayctl quit stops it
+"
+
+priv const ANY: str = "Anything else:
+  relayctl send '<Command JSON>'      any command the window can send (proto/proto.blood, enum Command):
+      relayctl send '\"CheckForUpdates\"'
+      relayctl send '{\"SetStripGain\":{\"id\":1,\"gain_db\":-6}}'
+  relayctl help [inputs|outputs|effects|network|video|updates|all]
+"
+
+priv const EXAMPLE: str = "Example: make the microphone quieter, cleaner and heard on Relay's microphone:
+  relayctl input gain Mic -4
+  relayctl input effects Mic enable denoise
+  relayctl input effects Mic set gate.enabled=on gate.threshold_db=-50 compressor.enabled=on
+  relayctl route Mic \"Relay Mic\" on
+  relayctl meters --seconds 3
+"
+
+pub fn help(topic: str) -> Vec<str> {
+    let t = std.text.ascii_lower_str(topic)
+    let parts: Vec<str> = if t == "inputs" || t == "input" || t == "routes" { [INPUTS] }
+        else if t == "outputs" || t == "output" { [OUTPUTS] }
+        else if t == "effects" || t == "fx" || t == "eq" { [EFFECTS] }
+        else if t == "network" || t == "video" { [NETWORK] }
+        else if t == "updates" || t == "update" || t == "builds" { [UPDATES] }
+        else if t == "send" || t == "json" { [ANY] }
+        else { [INTRO, READ, INPUTS, OUTPUTS, EFFECTS, NETWORK, UPDATES, ANY, EXAMPLE] }
+    parts.map({ p => p.clone() })
+}

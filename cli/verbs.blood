@@ -1,0 +1,182 @@
+/// Video, updates, Relay's own audio devices, and any command as JSON.
+namespace relayctl
+
+priv fn sending(e: proto.EngineState) -> Vec<u32> { [v.id for v in e.video.sending] }
+
+priv fn receiving(e: proto.EngineState, peer: str, stream: u32) -> Option<proto.VideoReceive> {
+    for r in e.video.receiving { if r.peer == peer && r.stream == stream { return .Some(r.clone()) } }
+    .None
+}
+
+priv fn stream_number(typed: str) -> u32 fails { Failed } {
+    let .Some(n) = number_in(typed) else { fail Failed { why: "Say the stream's number, as relayctl network shows it, not \"${typed}\".", code: 2 } }
+    n.to_u32()
+}
+
+pub fn video(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let what = std.text.ascii_lower_str(a.word(1))
+    let e = s.state
+    if what.is_empty() || what == "status" || what == "list" { if a.has("--json") { print_json_text(std.json.encode(e.video)) } else { for l in video_lines(e) { out_line(l) } }; return }
+    if what == "send" || what == "start" {
+        let keys: Vec<str> = [v.key.clone() for v in e.video.sources]
+        let names: Vec<str> = [v.name.clone() for v in e.video.sources]
+        let src = e.video.sources[pick(need_word(a, 2, "which screen, window or camera")?, [], keys, names, "video source")?].clone()
+        let p = find_peer(e, need_word(a, 3, "to which device")?)?
+        let with_audio = a.has("--audio")
+        let before = sending(e)
+        s.change(.StartVideo { source: src.key.clone(), peer: p.id.clone(), with_audio }, "the video started", { n => sending(n).any({ id => !before.contains(id) }) })?
+        let id = sending(s.state).find({ id => !before.contains(id) }) ?? 0
+        out_line("Sending \"${src.name}\" to \"${p.name}\" as video ${id}. Stop it with relayctl video stop ${id}.")
+        return
+    }
+    if what == "stop" {
+        let .Some(id) = number_in(need_word(a, 2, "which video, by the number relayctl video shows")?) else { fail Failed { why: "Say the number relayctl video shows.", code: 2 } }
+        let id = id.to_u32()
+        if !sending(e).contains(id) { fail Failed { why: "Nothing is being sent as video ${id}.", code: 2 } }
+        s.change(.StopVideo { id }, "the video stopped", { n => !sending(n).contains(id) })?
+        out_line("Stopped video ${id}.")
+        return
+    }
+    let p = find_peer(e, need_word(a, 2, "from which device")?)?
+    let stream = stream_number(need_word(a, 3, "which stream")?)?
+    let peer = p.id.clone()
+    if what == "watch" {
+        s.command(.WatchVideo { peer: peer.clone(), stream })
+        let _ = s.next_state(3000)
+        s.linger(150)
+        out_line("Opened the viewer of stream ${stream} from \"${p.name}\".")
+    } else if what == "camera" {
+        let on = on_off(a.word(4), true)?
+        let .Some(r) = receiving(e, peer, stream) else {
+            fail Failed { why: "Stream ${stream} from \"${p.name}\" isn't open here. Open it first: relayctl video watch ${p.id} ${stream}", code: 2 }
+        }
+        if r.as_camera != on { s.change(.SetVideoCamera { peer: peer.clone(), stream, on }, "the Relay Camera changed", { n => match receiving(n, peer, stream) { .Some(r) => r.as_camera == on, .None => false } })? }
+        out_line("Stream ${stream} from \"${p.name}\" is ${if on { "now" } else { "no longer" }} the Relay Camera.")
+    } else {
+        fail Failed { why: "relayctl video doesn't know \"${what}\". See relayctl help video.", code: 2 }
+    }
+    if s.errors > 0 { fail Failed { why: "The engine refused it." } }
+}
+
+priv fn need_word(a: Args, i: u64, what: str) -> str fails { Failed } {
+    let w = a.word(i)
+    if w.is_empty() { fail Failed { why: "Say ${what}. See relayctl help.", code: 2 } }
+    w
+}
+
+priv fn print_json_text(text: str) needs { std.sys.Stdio } { out_line(std.json.format_pretty(text) ?? text) }
+
+/// Looks up the builds and waits for the answer from GitHub.
+priv fn list_builds(mut s: Session) needs { std.sys.Net, std.sys.Clock } fails { Failed } {
+    s.command(.ListBuilds)
+    // The engine says it is looking at once, and what it found when GitHub answers.
+    let _ = s.wait_for(3000, { n => n.update.builds_note == "Looking for builds" })
+    if !s.wait_for(30_000, { n => n.update.builds_note != "Looking for builds" }) { fail Failed { why: "GitHub didn't answer within 30 seconds." } }
+}
+
+pub fn updates(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let what = std.text.ascii_lower_str(a.word(1))
+    let u = s.state.update
+    if what.is_empty() || what == "status" { if a.has("--json") { print_json_text(std.json.encode(u)) } else { for l in update_lines(u) { out_line(l) } }; return }
+    if what == "check" {
+        if u.dev.is_some() {
+            list_builds(mut s)?
+            s.linger(150)
+            for l in update_lines(s.state.update) { out_line(l) }
+            return
+        }
+        s.command(.CheckForUpdates)
+        let _ = s.wait_for(3000, { n => n.update.state is .Checking })
+        if !s.wait_for(120_000, { n => !(n.update.state is .Checking | .Downloading { .. }) }) { fail Failed { why: "The check didn't finish within 2 minutes." } }
+        out_line("Updates: ${update_state_text(s.state.update)}")
+        if s.state.update.state is .Error { .. } { fail Failed { why: "The check failed." } }
+        return
+    }
+    if what == "builds" {
+        list_builds(mut s)?
+        let n = s.state.update
+        if n.released is .Some(r) { out_line("released  Relay ${r.version}") } else { out_line("released  nothing is released yet") }
+        for b in n.builds { out_line("${build_name(b.pr)}  \"${if b.pr == 0 { "Everything for the next release" } else { b.title }}\"  ${b.version}") }
+        if n.builds.is_empty() { out_line("Builds to try: ${n.builds_note}") }
+        if !n.builds_note.is_empty() && n.builds_note != "There are no builds to try right now" { fail Failed { why: n.builds_note } }
+        return
+    }
+    if what == "offer" {
+        let on = on_off(a.word(2), true)?
+        s.change(.SetOfferBuilds { on }, "the setting changed", { n => n.update.offer_builds == on })?
+        out_line("Offer builds that are not released yet: ${if on { "on" } else { "off" }}.")
+        return
+    }
+    if what == "apply" {
+        if !(u.state is .Ready { .. }) { fail Failed { why: "No update is downloaded. relayctl updates check looks for one." } }
+        s.command(.ApplyUpdate)
+        if !s.wait_closed(10_000) { fail Failed { why: "Relay didn't restart to update." } }
+        out_line("Relay is restarting with the update.")
+        return
+    }
+    if what == "switch" {
+        let typed = std.text.ascii_lower_str(need_word(a, 2, "which build: released, main or #N")?)
+        let pr: Option<u64> = if typed == "released" || typed == "stable" { .None } else if typed == "main" { .Some(0) } else {
+            let .Some(n) = number_in(typed) else { fail Failed { why: "Say released, main, or the pull request's number like #12.", code: 2 } }
+            .Some(n)
+        }
+        if !u.installed { fail Failed { why: "This copy of Relay wasn't installed with Relay-Setup.exe, so it can't change to another build." } }
+        list_builds(mut s)?
+        let errors = s.errors
+        s.command(.SwitchBuild { pr })
+        // It downloads, installs and restarts, which closes the connection.
+        let end = std.sys.Clock.now() + 600_000_000_000
+        while std.sys.Clock.now() < end && !s.closed {
+            let _ = s.pump({ _ => {} })
+            if s.errors > errors { fail Failed { why: "The engine refused it." } }
+            if s.state.update.state is .Error { why } { fail Failed { why: why.clone() } }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        if !s.closed { fail Failed { why: "The new build didn't finish downloading within 10 minutes." } }
+        out_line("Relay is restarting as ${if pr is .Some(n) { build_name(n) } else { "the released Relay" }}.")
+        return
+    }
+    fail Failed { why: "relayctl updates doesn't know \"${what}\". See relayctl help updates.", code: 2 }
+}
+
+pub fn virtual(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let what = std.text.ascii_lower_str(a.word(1))
+    if what.is_empty() || what == "status" { out_line("Relay's audio devices: ${virtual_text(s.state.virtual_audio)}"); return }
+    if what == "install" {
+        let errors = s.errors
+        s.command(.InstallVirtualAudio)
+        let _ = s.next_state(3000)
+        // A missing setup fails at once; give it a moment to say so.
+        s.linger(1500)
+        if s.errors > errors { fail Failed { why: "Relay couldn't install its audio devices." } }
+        out_line("Windows asks for permission on this computer's screen; the devices are installed once someone allows it.")
+        return
+    }
+    if what == "default" {
+        let on = on_off(a.word(2), true)?
+        if !(s.state.virtual_audio.state is .Ready) {
+            fail Failed { why: "Relay's audio devices are ${virtual_text(s.state.virtual_audio)}, so Windows can't use them." }
+        }
+        s.command(.MakeRelayDefault { on })
+        let _ = s.next_state(3000)
+        s.linger(150)
+        out_line("Relay's devices ${if on { "become" } else { "stop being" }} the Windows defaults. Now: ${virtual_text(s.state.virtual_audio)}.")
+        return
+    }
+    fail Failed { why: "relayctl virtual doesn't know \"${what}\". Say install or default on|off.", code: 2 }
+}
+
+/// Any `proto.Command`, as JSON: `"CheckForUpdates"` or `{"SetStripGain":{"id":1,"gain_db":-6}}`.
+pub fn send_json(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let text = a.rest(1).trim()
+    if text.is_empty() { fail Failed { why: "Say the command as JSON, like relayctl send '{\"SetStripMute\":{\"id\":1,\"mute\":true}}'.", code: 2 } }
+    let c = try { std.json.decode<proto.Command>(text)? } catch {
+        b => fail Failed { why: "That isn't a command Relay knows (${b.format()}). The commands are in proto/proto.blood, enum Command.", code: 2 }
+    }
+    let errors = s.errors
+    s.command(c)
+    let got = s.next_state(3000)
+    s.linger(200)
+    if s.errors > errors { fail Failed { why: "The engine refused it." } }
+    out_line(if got { "Sent. The engine's state changed; relayctl state shows it." } else { "Sent. The engine's state didn't change." })
+}

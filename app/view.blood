@@ -15,6 +15,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 .Mixer => mixer_page(s, w, body_h, mut v)
                 .Network => network_page(s, w, body_h, mut v)
                 .Settings => settings_page(s, w, body_h, mut v)
+                .Builds => builds_page(s, w, body_h, mut v)
             }
         }
         if s.status_open { status_details(s, w, mut v) }
@@ -34,7 +35,7 @@ priv fn header(s: State, mut v: ui.View<Msg>) {
         v.row("bar", ui.Box { h: .Fixed(HEADER_H - 1.0), align: .Center, gap: 4.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
             tab(mut v, "mixer", "Mixer", s.page == .Mixer, "", t, .Go { page: .Mixer })
             tab(mut v, "network", "Other computers", s.page == .Network, network_badge(s), t, .Go { page: .Network })
-            tab(mut v, "settings", "Settings", s.page == .Settings, "", t, .Go { page: .Settings })
+            tab(mut v, "settings", "Settings", s.page == .Settings || s.page == .Builds, "", t, .Go { page: .Settings })
             v.space()
             status_item(s, mut v)
         }

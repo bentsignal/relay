@@ -36,6 +36,7 @@ pub shareable extern service Api {
     fn file_attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW";
     fn copy_file(@ptr from: [u16], @ptr to: [u16], fail_if_there: i32) -> i32 = "CopyFileW";
     fn local_time(@ptr mut out: [u16]) = "GetLocalTime";
+    fn system_time(mut out: i64) = "GetSystemTimeAsFileTime";
     fn current_thread() -> u64 = "GetCurrentThread";
     fn thread_priority(thread: u64, priority: i32) -> i32 = "SetThreadPriority";
     fn sound_thread(@ptr class: [u16], mut task: u32) -> u64 = "AvSetMmThreadCharacteristicsW";
@@ -96,6 +97,7 @@ pub shareable extern service Api {
     fn remove_prop(hwnd: u64, @ptr name: [u16]) -> u64 = "RemovePropW";
     fn get_prop(hwnd: u64, @ptr name: [u16]) -> u64 = "GetPropW";
     fn send_message(hwnd: u64, msg: u32, w: u64, l: u64) -> u64 = "SendMessageW";
+    fn send_message_wait(hwnd: u64, msg: u32, w: u64, @ptr l: [u16], flags: u32, ms: u32, result: u64) -> u64 = "SendMessageTimeoutW";
 
     // shell, registry and sound
     fn notify_icon(op: u32, data: u64) -> i32 = "Shell_NotifyIconW";

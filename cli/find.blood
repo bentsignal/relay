@@ -1,0 +1,152 @@
+/// Finding what the user names: inputs and outputs by id or name, devices, programs and other computers, and
+/// sources and sinks written as `device:USB Mic` or `virtual-mic`.
+namespace relayctl
+
+priv fn low(s: str) -> str { std.text.ascii_lower_str(s.trim()) }
+
+/// The number in `12` or `#12`.
+pub fn number_in(s: str) -> Option<u64> {
+    let t = s.trim()
+    let digits = if t.starts_with("#") { t[1..].clone() } else { t.clone() }
+    if digits.is_empty() { return .None }
+    try { .Some(std.num.parse_u64(digits)?) } catch { _ => .None }
+}
+
+/// Which of `names` the user means by `typed`: the one whose id (`ids`, when given) or key (`keys`) it is, the
+/// one called that in any case, or the only one with it in its name. Fails saying which there are.
+pub fn pick(typed: str, ids: [u64], keys: [str], names: [str], what: str) -> u64 fails { Failed } {
+    if number_in(typed) is .Some(n) { for i in 0..ids.len() { if ids[i] == n { return i } } }
+    for i in 0..keys.len() { if keys[i] == typed { return i } }
+    let want = low(typed)
+    let exact: Vec<u64> = []
+    let near: Vec<u64> = []
+    for i in 0..names.len() {
+        let name = low(names[i])
+        if name == want { exact.push(i) } else if !want.is_empty() && name.contains(want) { near.push(i) }
+    }
+    if exact.len() == 1 { return exact[0] }
+    if exact.is_empty() && near.len() == 1 { return near[0] }
+    let all: Vec<str> = []
+    for i in 0..names.len() { all.push(if i < ids.len() { "${ids[i]} \"${names[i]}\"" } else { "\"${names[i]}\"" }) }
+    let there = if all.is_empty() { "There are none." } else { "There are: ${std.text.join(all, ", ")}." }
+    if want.trim().is_empty() { fail Failed { why: "Say which ${what}. ${there}", code: 2 } }
+    if exact.len() + near.len() > 1 { fail Failed { why: "\"${typed}\" could be more than one ${what}; use the id. ${there}", code: 2 } }
+    fail Failed { why: "There is no ${what} \"${typed}\". ${there}", code: 2 }
+}
+
+pub fn find_strip(e: proto.EngineState, typed: str) -> proto.Strip fails { Failed } {
+    let ids: Vec<u64> = [x.id.to_u64() for x in e.mixer.strips]
+    let names: Vec<str> = [x.name.clone() for x in e.mixer.strips]
+    e.mixer.strips[pick(typed, ids, [], names, "input")?].clone()
+}
+
+pub fn find_bus(e: proto.EngineState, typed: str) -> proto.Bus fails { Failed } {
+    let ids: Vec<u64> = [x.id.to_u64() for x in e.mixer.buses]
+    let names: Vec<str> = [x.name.clone() for x in e.mixer.buses]
+    e.mixer.buses[pick(typed, ids, [], names, "output")?].clone()
+}
+
+/// Another computer, by its name or id (or the start of it).
+pub fn find_peer(e: proto.EngineState, typed: str) -> proto.Peer fails { Failed } {
+    let peers = e.network.peers
+    for p in peers { if p.id.starts_with(low(typed)) && typed.trim().len() >= 4 { return p.clone() } }
+    let keys: Vec<str> = [p.id.clone() for p in peers]
+    let names: Vec<str> = [p.name.clone() for p in peers]
+    peers[pick(typed, [], keys, names, "device on the network")?].clone()
+}
+
+priv fn find_device(list: [proto.DeviceInfo], typed: str, what: str) -> proto.DeviceInfo fails { Failed } {
+    let keys: Vec<str> = [d.key.clone() for d in list]
+    let names: Vec<str> = [d.name.clone() for d in list]
+    list[pick(typed, [], keys, names, what)?].clone()
+}
+
+/// `kind:rest` split at the first colon; `rest` is empty without one.
+priv fn kind_and_rest(text: str) -> (str, str) {
+    let t = text.trim()
+    let at: Option<u64> = try { .Some(t.find(":")?) } catch { std.NotFound {} => .None }
+    match at {
+        .Some(i) => (low(t[0..i]), t[i + 1..].trim().clone())
+        .None => (low(t), "")
+    }
+}
+
+priv fn index_or_zero(rest: str) -> u8 fails { Failed } {
+    if rest.is_empty() { return 0 }
+    let .Some(n) = number_in(rest) else { fail Failed { why: "\"${rest}\" isn't a number.", code: 2 } }
+    if n > 7 { fail Failed { why: "Relay has virtual devices 0 to 7 at most.", code: 2 } }
+    n.to_u8()
+}
+
+/// What an input listens to, as typed: `device:<capture device>`, `loopback:<output device>`, `app:<program>`,
+/// `virtual[:N]`, `network:<computer>[:<stream>]`, `none`, or the JSON of a `proto.Source`.
+pub fn parse_source(text: str, e: proto.EngineState) -> proto.Source fails { Failed } {
+    let t = text.trim()
+    if t.starts_with("{") || t.starts_with("\"") {
+        return try { std.json.decode<proto.Source>(t)? } catch { std.json.Bad { .. } => fail Failed { why: "That isn't the JSON of a source: ${t}", code: 2 } }
+    }
+    let (kind, rest) = kind_and_rest(t)
+    if kind == "none" { return .None }
+    if kind == "virtual" || kind == "speakers" { return .Virtual { index: index_or_zero(rest)? } }
+    if kind == "device" || kind == "mic" || kind == "input" {
+        let d = find_device(e.devices.inputs, rest, "capture device")?
+        return .Device { key: d.key.clone(), name: d.name.clone() }
+    }
+    if kind == "loopback" {
+        let d = find_device(e.devices.outputs, rest, "output device")?
+        return .Loopback { key: d.key.clone(), name: d.name.clone() }
+    }
+    if kind == "app" {
+        let keys: Vec<str> = [a.process.clone() for a in e.apps]
+        let names: Vec<str> = [a.name.clone() for a in e.apps]
+        let i = try { pick(rest, [], keys, names, "program playing sound")? } catch {
+            Failed { why, code } => {
+                // A program that isn't playing now is heard once it starts.
+                if low(rest).ends_with(".exe") { return .App { process: rest.clone() } }
+                fail Failed { why: "${why} Name a program that isn't playing yet by its file, like app:Spotify.exe.", code }
+            }
+        }
+        return .App { process: e.apps[i].process.clone() }
+    }
+    if kind == "network" {
+        let (who, stream) = kind_and_rest(rest)
+        let p = find_peer(e, who)?
+        let n = if stream.is_empty() {
+            let audio: Vec<u32> = [x.id for x in p.incoming if x.kind == .Audio]
+            if audio.len() != 1 { fail Failed { why: "Say which stream of ${p.name}: network:${p.name}:<stream>. It sends ${audio.len()} now.", code: 2 } }
+            audio[0]
+        } else {
+            let .Some(n) = number_in(stream) else { fail Failed { why: "\"${stream}\" isn't a stream number.", code: 2 } }
+            n.to_u32()
+        }
+        return .Network { peer: p.id.clone(), stream: n }
+    }
+    fail Failed { why: "\"${t}\" isn't a source. Write device:<name>, loopback:<output>, app:<program.exe>, virtual, network:<computer>, or none.", code: 2 }
+}
+
+/// Where an output plays, as typed: `device:<output device>`, `virtual-mic[:N]`, `network:<computer>`, `none`,
+/// or the JSON of a `proto.Sink`.
+pub fn parse_sink(text: str, e: proto.EngineState) -> proto.Sink fails { Failed } {
+    let t = text.trim()
+    if t.starts_with("{") || t.starts_with("\"") {
+        return try { std.json.decode<proto.Sink>(t)? } catch { std.json.Bad { .. } => fail Failed { why: "That isn't the JSON of a sink: ${t}", code: 2 } }
+    }
+    let (kind, rest) = kind_and_rest(t)
+    if kind == "none" { return .None }
+    if kind == "virtual-mic" || kind == "relay-mic" || kind == "virtualmic" { return .VirtualMic { index: index_or_zero(rest)? } }
+    if kind == "device" || kind == "output" || kind == "speakers" {
+        let d = find_device(e.devices.outputs, rest, "output device")?
+        return .Device { key: d.key.clone(), name: d.name.clone() }
+    }
+    if kind == "network" { return .Network { peer: find_peer(e, rest)?.id.clone() } }
+    fail Failed { why: "\"${t}\" isn't a place to play. Write device:<name>, virtual-mic, network:<computer>, or none.", code: 2 }
+}
+
+/// `on`, `off` and their likes; `otherwise` when nothing is typed.
+pub fn on_off(typed: str, otherwise: bool) -> bool fails { Failed } {
+    let t = low(typed)
+    if t.is_empty() { return otherwise }
+    if t == "on" || t == "true" || t == "yes" || t == "1" { return true }
+    if t == "off" || t == "false" || t == "no" || t == "0" { return false }
+    fail Failed { why: "Say on or off, not \"${typed}\".", code: 2 }
+}

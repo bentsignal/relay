@@ -33,6 +33,9 @@ pub fn Download.read(d: Download, mut into: Vec<u8>) -> u64 needs { Os } fails {
     got.to_u64()
 }
 
+/// The HTTP status a server answered with, when that is what went wrong; otherwise 0.
+pub fn Error.http_status(e: Error) -> u32 { if e.what.contains("(HTTP ") { e.hr } else { 0 } }
+
 pub fn Download.close(d: Download) needs { Os } {
     for h in [d.request, d.connect, d.session] { if h != 0 { let _ = Api.http_close(h) } }
 }

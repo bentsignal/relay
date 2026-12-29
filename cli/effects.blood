@@ -1,0 +1,120 @@
+/// Changing an effects chain from the command line. Fields are named by their path in the effects' JSON, as
+/// `relayctl input effects <input>` prints it: `eq.2.gain_db`, `gate.threshold_db`, `compressor.enabled`. A name
+/// may leave off its unit (`eq.2.gain`, `gate.attack`). Whatever is changed is read back as `proto.Effects`, so
+/// nothing the engine can't take gets through.
+namespace relayctl
+
+/// The parts of a chain that switch on and off, and what `reset` can put back.
+pub const PARTS: str = "eq, gate, compressor, limiter, denoise"
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+/// Where a value is in the JSON text, and what kind it is.
+priv struct Spot { start: u64, len: u64, kind: std.json.Kind }
+
+priv fn unreadable(what: str) -> Failed { Failed { why: "Couldn't read ${what}.", code: 1 } }
+
+/// The value at `parts[i..]` under `c`; `done` names what was walked so far. Each step keeps its cursor to
+/// itself, as cursors point into the text.
+priv fn walk(c: std.json.Cursor, text: str, parts: [str], i: u64, done: str) -> Spot fails { Failed } {
+    if i == parts.len() {
+        let kind = try { c.kind()? } catch { std.json.Bad { .. } => fail unreadable(done) }
+        let len = try { c.raw()?.len() } catch { std.json.Bad { .. } => fail unreadable(done) }
+        let start = c.offset()
+        while start < text.len() && is_space(text.byte(start)) { start += 1 }
+        return Spot { start, len, kind }
+    }
+    let part = parts[i].clone()
+    let here = if done.is_empty() { part.clone() } else { "${done}.${part}" }
+    let kind = try { c.kind()? } catch { std.json.Bad { .. } => fail unreadable("the effects") }
+    if kind == .Object {
+        let plain = part.clone()
+        let db = "${part}_db"
+        let ms = "${part}_ms"
+        let a: Option<std.json.Cursor> = try { c.get_field(plain)? } catch { std.json.Bad { .. } => .None }
+        if a is .Some(x) { return walk(x, text, parts, i + 1, here)? }
+        let b: Option<std.json.Cursor> = try { c.get_field(db)? } catch { std.json.Bad { .. } => .None }
+        if b is .Some(x) { return walk(x, text, parts, i + 1, "${done}${if done.is_empty() { "" } else { "." }}${db}")? }
+        let m: Option<std.json.Cursor> = try { c.get_field(ms)? } catch { std.json.Bad { .. } => .None }
+        if m is .Some(x) { return walk(x, text, parts, i + 1, "${done}${if done.is_empty() { "" } else { "." }}${ms}")? }
+    }
+    if kind == .Array {
+        if number_in(part) is .Some(n) {
+            let e: Option<std.json.Cursor> = try { .Some(c.index(n)?) } catch { std.json.Bad { .. } => .None }
+            if e is .Some(x) { return walk(x, text, parts, i + 1, here)? }
+        }
+    }
+    let what = if done.is_empty() { "The effects have" } else { "${done} has" }
+    fail Failed { why: "${what} no \"${part}\". See the names with `relayctl input effects <input>`.", code: 2 }
+}
+
+/// The JSON for `typed`, given what kind of value it replaces.
+priv fn value_for(kind: std.json.Kind, typed: str, path: str) -> str fails { Failed } {
+    let t = typed.trim()
+    match kind {
+        .Bool => {
+            let on = try { on_off(t, true)? } catch { Failed { .. } => fail Failed { why: "${path} is on or off, not \"${t}\".", code: 2 } }
+            if on { "true" } else { "false" }
+        }
+        .Number => {
+            let x = try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => fail Failed { why: "${path} is a number, not \"${t}\".", code: 2 } }
+            t.clone()
+        }
+        .Str => if t.starts_with("\"") { t.clone() } else { std.json.encode(t) }
+        _ => t.clone()
+    }
+}
+
+/// `text`, the JSON of effects, with `path` set to `typed`.
+pub fn set_field(text: str, path: str, typed: str) -> str fails { Failed } {
+    let parts: Vec<str> = [p.trim().clone() for p in path.split(".")]
+    let at = walk(std.json.Cursor.new(text), text, parts, 0, "")?
+    "${text[0..at.start]}${value_for(at.kind, typed, path)?}${text[at.start + at.len..]}"
+}
+
+/// Reads effects back from JSON, saying what is wrong when the engine couldn't take it.
+pub fn effects_from(text: str) -> proto.Effects fails { Failed } {
+    try { std.json.decode<proto.Effects>(text)? } catch {
+        std.json.Bad { .. } => fail Failed { why: "Those aren't effects Relay can take. Kinds of EQ band are Peak, LowShelf, HighShelf, LowPass, HighPass and Notch.", code: 2 }
+    }
+}
+
+/// `fx` with each `path=value` in `sets` changed.
+pub fn with_fields(fx: proto.Effects, sets: [str]) -> proto.Effects fails { Failed } {
+    let text = std.json.encode(fx)
+    for s in sets {
+        let at: Option<u64> = try { .Some(s.find("=")?) } catch { std.NotFound {} => .None }
+        let .Some(i) = at else { fail Failed { why: "Write each change as name=value, like eq.2.gain_db=3, not \"${s}\".", code: 2 } }
+        text = set_field(text, s[0..i].trim(), s[i + 1..])?
+    }
+    effects_from(text)?
+}
+
+/// `fx` with a part, or one EQ band (`eq.2`), switched on or off.
+pub fn switched(fx: proto.Effects, part: str, on: bool) -> proto.Effects fails { Failed } {
+    let p = std.text.ascii_lower_str(part.trim())
+    let f = fx.clone()
+    if p == "eq" { f.eq_enabled = on }
+    else if p == "gate" { f.gate.enabled = on }
+    else if p == "compressor" || p == "comp" { f.compressor.enabled = on }
+    else if p == "limiter" { f.limiter.enabled = on }
+    else if p == "denoise" || p == "noise" { f.denoise = on }
+    else if p.starts_with("eq.") { return with_fields(fx, ["${p}.enabled=${if on { "true" } else { "false" }}"])? }
+    else { fail Failed { why: "\"${part}\" isn't a part of the effects. They are ${PARTS}, and EQ bands eq.0, eq.1 and on.", code: 2 } }
+    f
+}
+
+/// `fx` with a part as a new input or output has it, or all of it with `all`.
+pub fn reset(fx: proto.Effects, part: str) -> proto.Effects fails { Failed } {
+    let p = std.text.ascii_lower_str(part.trim())
+    let fresh = proto.Effects {}
+    let f = fx.clone()
+    if p == "all" || p.is_empty() { return fresh }
+    if p == "eq" { f.eq = fresh.eq.clone(); f.eq_enabled = fresh.eq_enabled }
+    else if p == "gate" { f.gate = fresh.gate }
+    else if p == "compressor" || p == "comp" { f.compressor = fresh.compressor }
+    else if p == "limiter" { f.limiter = fresh.limiter }
+    else if p == "denoise" || p == "noise" { f.denoise = fresh.denoise }
+    else { fail Failed { why: "\"${part}\" isn't a part of the effects. They are ${PARTS}, or all.", code: 2 } }
+    f
+}
