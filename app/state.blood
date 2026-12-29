@@ -1,6 +1,6 @@
 /// What the window knows and what the user can do in it. Every action becomes the
-/// `proto.Command` the Rust window sent; gain, mute, routes, effects and the update channel
-/// change here at once, before the engine answers.
+/// `proto.Command` the Rust window sent; gain, mute, routes, effects and whether builds to try are
+/// offered change here at once, before the engine answers.
 namespace app
 
 /// A strip or a bus: what a fader, meter or effects panel belongs to.
@@ -11,7 +11,7 @@ pub fn Target.id(t: Target) -> u32 { match t { .Strip { id } | .Bus { id } => id
 /// What a drag changes.
 @derive(Copy, Eq) pub enum Param { Gain, Band { i: u64 }, GateThreshold, CompThreshold, CompRatio, CompMakeup, LimiterCeiling }
 
-@derive(Copy, Eq) pub enum Page { Mixer, Settings }
+@derive(Copy, Eq) pub enum Page { Mixer, Settings, Builds }
 
 /// The parts of an effects chain that switch on and off.
 @derive(Copy, Eq) pub enum FxSwitch { Eq, Denoise, Gate, Compressor, Limiter }
@@ -81,7 +81,6 @@ pub enum Msg {
     NameText { text: str }
     NameDone
     NameCancel
-    Channel { channel: proto.Channel }
     /// Moves the mixer sideways by whole cards.
     Shift { by: i64 }
     ShiftTo { at: f32 }
@@ -121,6 +120,10 @@ pub struct State {
     pub messages: Vec<Msg> = []
     pub hwnd: u64 = 0
     pub dirty: bool = false
+    /// When the builds to try were last looked up (`builds.blood`).
+    pub builds_listed: i64 = 0
+    /// Seconds since 1970, for how long ago a build was made.
+    pub wall: i64 = 0
 }
 
 // ---- Finding things ------------------------------------------------------------------------------
@@ -186,7 +189,7 @@ pub fn State.apply(mut s: State, c: proto.Command) {
             if on { routes.push(bus) }
             s.engine.mixer.strips[i].routes = routes
         }
-        .SetChannel { channel } => s.engine.update.channel = channel
+        .SetOfferBuilds { on } => s.engine.update.offer_builds = on
         .SetDeviceName { name } => s.engine.network.this_name = name.clone()
         _ => {}
     }
@@ -226,7 +229,11 @@ pub fn State.on(mut s: State, p: Post, move m: Msg) needs { win.Os } {
             s.menu = .None
             s.send(p, command)
         }
-        .Go { page } => { s.page = page; s.menu = .None }
+        .Go { page } => {
+            s.page = page
+            s.menu = .None
+            if page == .Builds { s.look_for_builds(p) }
+        }
         .Restart => {
             if !s.demo { win.open_path(engine_path(), "--background") }
             s.started = s.now
@@ -279,7 +286,6 @@ pub fn State.on(mut s: State, p: Post, move m: Msg) needs { win.Os } {
             s.naming = .None
         }
         .NameCancel => s.naming = .None
-        .Channel { channel } => s.send(p, .SetChannel { channel })
         .Shift { by } => {
             let n = s.cards().to_i64()
             s.first = std.num.clamp(s.first.to_i64() + by, 0, std.num.max(n - 1, 0)).to_u64()

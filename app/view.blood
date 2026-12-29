@@ -16,6 +16,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                     peers_panel(s, body_h, mut v)
                 }
                 .Settings => settings_page(s, w, body_h, mut v)
+                .Builds => builds_page(s, w, body_h, mut v)
             }
         }
         if s.menu is .Some(m) { menu(s, m, w, h, mut v) }

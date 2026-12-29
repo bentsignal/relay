@@ -32,8 +32,6 @@ test "sources, sinks and links are named plainly" {
 }
 
 test "the settings page says where updates and the engine are" {
-    assert update_text(proto.Update { state: .Downloading { done: 0.426 } }, "1.0") == "Downloading… 43%"
-    assert update_text(proto.Update {}, "1.0") == "Relay 1.0 · up to date"
     assert health_text(proto.EngineHealth { cpu_pct: 3.74, block_ms: 10.0, overruns: 2 }) == "3.7% CPU · 10.0 ms blocks · 2 late"
     assert uptime_text(11520) == "3 h 12 min" && uptime_text(59) == "59 s"
     let bands = [dsp.EqBand { kind: .HighPass, freq: 90.0 }, dsp.EqBand { freq: 3200.0, gain_db: 5.0 }, dsp.EqBand { enabled: false }]

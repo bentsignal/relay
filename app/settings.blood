@@ -9,17 +9,7 @@ pub fn settings_page(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
     let e = s.engine
     let side = std.f32.max((w - PAGE_W) / 2.0, 24.0)
     v.scroll("settings", ui.Box { h: .Fixed(h), style: v.style(ui.Style { pad: ui.Insets { left: side, top: 24.0, right: side, bottom: 24.0 } }) }) { mut v =>
-        row(mut v, "channel", "Updates", t) { mut v =>
-            segmented(mut v, "pick", ["Stable", "Dev"], if e.update.channel == .Dev { 1 } else { 0 }, t, { i => .Channel { channel: if i == 1 { .Dev } else { .Stable } } })
-        }
-        row(mut v, "version", "Version", t) { mut v =>
-            say(mut v, "text", update_text(e.update, e.version), 12.0, ui.FACE_REGULAR, t.muted)
-            match e.update.state {
-                .Ready { .. } => primary_button(mut v, "apply", "Restart to update", t, .Cmd { command: .ApplyUpdate })
-                .Checking | .Downloading { .. } => {}
-                _ => button(mut v, "check", "Check now", t, .Cmd { command: .CheckForUpdates })
-            }
-        }
+        updates_section(s, PAGE_W, mut v)
         row(mut v, "va", "Relay's audio devices", t) { mut v =>
             let va = e.virtual_audio.state
             say(mut v, "text", virtual_audio_text(va), 12.0, ui.FACE_REGULAR, if va is .Error { .. } { t.bad } else { t.muted })

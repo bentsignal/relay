@@ -255,11 +255,6 @@ pub struct Video {
 
 // ------------------------------------------------------------------ Updates
 
-@derive(Copy, Eq, std.Json)
-pub enum Channel { Stable, Dev }
-
-pub fn Channel.name(c: Channel) -> str { match c { .Stable => "stable", .Dev => "dev" } }
-
 @derive(Eq, std.Json)
 pub enum UpdateState {
     Idle
@@ -273,11 +268,41 @@ pub enum UpdateState {
     Error { why: str }
 }
 
+/// A build Relay can change to: the released Relay (`released`), or one to try, made from a pull request
+/// (`pr`) or from `main` (`pr` 0).
+@derive(Eq, std.Json)
+pub struct Build {
+    pub released: bool = false
+    pub pr: u64 = 0
+    pub title: str = ""
+    pub version: str = ""
+    /// When it was made, in seconds since 1970; 0 for the released Relay.
+    pub made: i64 = 0
+}
+
+/// What `dev.json` beside the programs says this copy is: a build to try, with settings of its own.
+@derive(Eq, std.Json)
+pub struct DevBuild { pub pr: u64 = 0, pub title: str = "" }
+
 @derive(Eq, std.Json)
 pub struct Update {
-    pub channel: Channel = .Stable
+    /// The version that runs.
     pub current: str = ""
+    /// Installed by Relay's installer, so it can update itself and change builds.
+    pub installed: bool = false
+    /// Set when this copy is a build to try.
+    pub dev: Option<DevBuild> = .None
+    /// The user asked to be offered builds that are not released yet.
+    pub offer_builds: bool = false
     pub state: UpdateState = .Idle
+    /// The version being downloaded, while one is.
+    pub fetching: str = ""
+    /// What one can change to, once looked up (`ListBuilds`): the newest release, and builds to try.
+    pub released: Option<Build> = .None
+    pub builds: Vec<Build> = []
+    /// Said in place of the builds while there are none: that they are being looked up, that there are
+    /// none, or what went wrong.
+    pub builds_note: str = ""
 }
 
 // ------------------------------------------------------------------ Engine
@@ -360,9 +385,14 @@ pub enum Command {
     WatchVideo { peer: str, stream: u32 }
     SetVideoCamera { peer: str, stream: u32, on: bool }
 
-    SetChannel { channel: Channel }
     CheckForUpdates
     ApplyUpdate
+    /// Offers builds that are not released yet, or stops.
+    SetOfferBuilds { on: bool }
+    /// Looks up the released Relay and the builds to try.
+    ListBuilds
+    /// Installs a build to try (`pr`, 0 for `main`), or with `.None` the released Relay, and restarts.
+    SwitchBuild { pr: Option<u64> }
 
     /// Stops the engine: Relay quits, and its virtual devices go away.
     Quit

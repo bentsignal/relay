@@ -1,0 +1,189 @@
+/// Updates in Settings, and the page of builds, as in Vial. The released Relay updates itself. Those who turn on
+/// "Offer builds that are not released yet" also get the page Builds: the released Relay, one build for each open
+/// pull request under its title, and `main`. Picking one swaps it in, older or newer; a build to try keeps its
+/// settings apart from the released Relay's. The engine's side is `engine/updating.blood`.
+namespace app
+
+/// The rows for updates on the settings page, `w` wide.
+pub fn updates_section(s: State, w: f32, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let u = s.engine.update
+    let tries = u.offer_builds || u.dev.is_some()
+    let bad = u.state is .Error { .. }
+    update_row(mut v, "version", version_title(u), update_note(u), bad, w, t) { mut v =>
+        if u.dev.is_none() && u.state is .Ready { .. } { primary_button(mut v, "apply", "Restart to update", t, .Cmd { command: .ApplyUpdate }) }
+        if tries {
+            if made_again(u) { primary_button(mut v, "builds", "New build", t, .Go { page: .Builds }) } else { button(mut v, "builds", "Pick a build", t, .Go { page: .Builds }) }
+        }
+        let busy = u.state is .Checking | .Downloading { .. } | .Ready { .. }
+        if u.dev.is_none() && !busy { button(mut v, "check", "Check now", t, .Cmd { command: .CheckForUpdates }) }
+    }
+    // A build to try has the page of builds anyway.
+    if u.dev.is_none() {
+        update_row(mut v, "offer", "Offer builds that are not released yet", "To try changes before they are released. You can go back at any time.", false, w, t) { mut v =>
+            toggle(mut v, "on", "Offer builds that are not released yet", u.offer_builds, t, .Cmd { command: .SetOfferBuilds { on: !u.offer_builds } })
+        }
+    }
+}
+
+/// `Relay 0.2.0`, or which build to try this is.
+pub fn version_title(u: proto.Update) -> str {
+    if u.dev is .Some(d) { return "Relay, build ${build_name(d.pr)}" }
+    "Relay ${u.current}"
+}
+
+/// The line under the version: what updating is doing, or what went wrong.
+pub fn update_note(u: proto.Update) -> str {
+    if u.dev is .Some(d) {
+        let what = if d.pr == 0 { "Everything for the next release" } else if d.title.is_empty() { "A build to try" } else { d.title.clone() }
+        return match u.state {
+            .Downloading { done } => "Downloading Relay ${u.fetching}… ${percent(done)}"
+            .Error { why } => why.clone()
+            _ => what
+        }
+    }
+    let installed = u.installed
+    match u.state {
+        .Idle => if installed { "Updates by itself" } else { "This copy wasn't installed, so it can't update itself" }
+        .Checking => "Checking for updates…"
+        .UpToDate => if installed { "Up to date" } else { "Up to date. This copy wasn't installed, so it can't update itself" }
+        .Available { version } => if installed { "Relay ${version} is available" } else { "Relay ${version} is out. This copy wasn't installed, so it can't update itself" }
+        .Downloading { done } => "Downloading Relay ${u.fetching}… ${percent(done)}"
+        .Ready { version } => "Relay ${version} is ready. Restart Relay to update"
+        .Error { why } => why.clone()
+    }
+}
+
+priv fn percent(done: f32) -> str { "${std.f32.round(std.f32.clamp(done, 0.0, 1.0) * 100.0).to_u64()}%" }
+
+/// `#12`, as GitHub calls the pull request, or `main`.
+pub fn build_name(pr: u64) -> str { if pr == 0 { "main" } else { "#${pr}" } }
+
+/// Whether the build to try that runs was made again since, as after feedback.
+pub fn made_again(u: proto.Update) -> bool {
+    let .Some(d) = u.dev else { return false }
+    u.builds.any({ b => b.pr == d.pr && version_after(b.version, u.current) })
+}
+
+/// Whether version `a` comes after `b`. Versions are three numbers.
+pub fn version_after(a: str, b: str) -> bool {
+    let x = version_parts(a)
+    let y = version_parts(b)
+    for i in 0..3u64 { if x[i] != y[i] { return x[i] > y[i] } }
+    false
+}
+
+priv fn version_parts(v: str) -> [u64; 3] {
+    let out: [u64; 3] = [0, 0, 0]
+    let i: u64 = 0
+    for c in v.chars() {
+        if c == '.' { i += 1; if i > 2 { break } } else if c >= '0' && c <= '9' { out[i] = out[i] * 10 + (c - '0').to_u64() } else { break }
+    }
+    out
+}
+
+/// `5 minutes ago`, `3 hours ago`, `2 days ago`, from seconds since 1970.
+pub fn ago(made: i64, now: i64) -> str {
+    let d = std.num.max(now - made, 0)
+    if made <= 0 || now <= 0 { return "" }
+    if d < 90 { return "just now" }
+    if d < 90 * 60 { return "${(d + 30) / 60} minutes ago" }
+    if d < 36 * 3600 { return "${(d + 1800) / 3600} hours ago" }
+    "${(d + 43_200) / 86_400} days ago"
+}
+
+/// Asks the engine which builds there are.
+pub fn State.look_for_builds(mut s: State, p: Post) {
+    s.builds_listed = s.now
+    p.send(.Command { command: .ListBuilds })
+}
+
+/// Each turn: the clock for "3 hours ago", and while the page shows, the list again every 20 seconds, as
+/// one may be finished while the user waits for it there.
+pub fn State.builds_tick(mut s: State, p: Post) needs { win.Os } {
+    if s.page != .Builds { return }
+    let wall = win.unix_time()
+    if wall / 60 != s.wall / 60 { s.dirty = true }
+    s.wall = wall
+    let fetching = !s.engine.update.fetching.is_empty()
+    if s.connected && !fetching && s.now - s.builds_listed > 20 * SECOND { s.look_for_builds(p) }
+}
+
+priv const BUILDS_W: f32 = 560.0
+
+/// The released Relay and the builds to try.
+pub fn builds_page(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let u = s.engine.update
+    let side = std.f32.max((w - BUILDS_W) / 2.0, 24.0)
+    v.scroll("builds", ui.Box { h: .Fixed(h), gap: 6.0, style: v.style(ui.Style { pad: ui.Insets { left: side, top: 20.0, right: side, bottom: 24.0 } }) }) { mut v =>
+        v.row("top", ui.Box { w: .Fixed(BUILDS_W), align: .Center, gap: 12.0 }) { mut v =>
+            button(mut v, "back", "Back", t, .Go { page: .Settings })
+            say(mut v, "title", "Builds", 17.0, ui.FACE_SEMIBOLD, t.text)
+        }
+        v.col("intro", ui.Box { w: .Fixed(BUILDS_W), pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 10.0 } }) { mut v =>
+            v.text("text", "Builds to try are made from each change before it is released. Switching installs one in place of this Relay and restarts it. A build to try keeps settings of its own, starting from a copy of yours, so the released Relay finds yours as you left them.", v.style(ui.Style { font: font(12.5, ui.FACE_REGULAR), color: .Some(t.muted) }))
+        }
+        heading(mut v, "released", "Released", t)
+        match u.released {
+            .Some(r) => build_row(s, "stable", "Relay ${r.version}", "What everyone has", r.version, u.dev.is_none(), .SwitchBuild { pr: .None }, mut v)
+            .None => note_row(mut v, "stable", if u.builds_note.is_empty() || u.builds_note == "There are no builds to try right now" { "Nothing is released yet" } else { u.builds_note }, t)
+        }
+        heading(mut v, "dev", "Builds to try", t)
+        if u.builds.is_empty() { note_row(mut v, "none", if u.builds_note.is_empty() { "Looking for builds" } else { u.builds_note }, t) }
+        for i in 0..u.builds.len() {
+            let b = u.builds[i]
+            let here = if u.dev is .Some(d) { d.pr == b.pr } else { false }
+            let title = if b.pr == 0 { "Everything for the next release" } else { b.title.clone() }
+            let when = ago(b.made, s.wall)
+            let note = if when.is_empty() { build_name(b.pr) } else { "${build_name(b.pr)} · ${when}" }
+            v.col_ix(i, ui.Box {}) { mut v => build_row(s, "build", title, note, b.version, here, .SwitchBuild { pr: .Some(b.pr) }, mut v) }
+        }
+    }
+    v.key(.Escape, ui.Mods {}, .Go { page: .Settings })
+}
+
+priv fn heading(mut v: ui.View<Msg>, key: str, text: str, t: Theme) {
+    v.col(key, ui.Box { w: .Fixed(BUILDS_W), pad: ui.Insets { left: 0.0, top: 14.0, right: 0.0, bottom: 2.0 } }) { mut v =>
+        say(mut v, "text", text, 12.0, ui.FACE_SEMIBOLD, t.faint)
+    }
+}
+
+priv fn note_row(mut v: ui.View<Msg>, key: str, text: str, t: Theme) {
+    v.col(key, ui.Box { w: .Fixed(BUILDS_W) }) { mut v =>
+        v.row("line", ui.Box { align: .Center, min_h: 52.0 }) { mut v => say(mut v, "text", text, 13.0, ui.FACE_REGULAR, t.muted) }
+        rule(mut v, "rule", t)
+    }
+}
+
+/// One build. `here` when it is what runs now, or an earlier build of the same is.
+priv fn build_row(s: State, key: str, title: str, note: str, version: str, here: bool, command: proto.Command, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let u = s.engine.update
+    update_row(mut v, key, title, note, false, BUILDS_W, t) { mut v =>
+        if u.fetching == version {
+            let done = match u.state { .Downloading { done } => done, _ => 0.0 }
+            say(mut v, "coming", percent(done), 13.0, ui.FACE_MEDIUM, t.text)
+        } else if here && !version_after(version, u.current) {
+            say(mut v, "here", "Running", 13.0, ui.FACE_REGULAR, t.muted)
+        } else if here {
+            primary_button(mut v, "try", "Update", t, .Cmd { command: command.clone() })
+        } else {
+            button(mut v, "try", "Switch", t, .Cmd { command: command.clone() })
+        }
+    }
+}
+
+/// A row: a title with a note under it on the left, controls on the right, a line under it.
+priv fn update_row(mut v: ui.View<Msg>, key: str, title: str, note: str, bad: bool, w: f32, t: Theme, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fixed(w) }) { mut v =>
+        v.row("line", ui.Box { align: .Center, gap: 16.0, pad: ui.Insets.xy(0.0, 10.0), min_h: 52.0 }) { mut v =>
+            v.col("what", ui.Box { gap: 3.0 }) { mut v =>
+                say(mut v, "title", title, 13.0, ui.FACE_MEDIUM, t.text)
+                if note.len() > 0 { v.text("note", note, v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(if bad { t.bad } else { t.muted }) })) }
+            }
+            v.row("controls", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v => body(mut v) }
+        }
+        rule(mut v, "rule", t)
+    }
+}

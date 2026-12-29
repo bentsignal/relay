@@ -13,12 +13,62 @@ pub struct Address {
 }
 
 /// Where Relay keeps its settings and identity: `RELAY_DATA_DIR`, or `%APPDATA%\Relay`
-/// (`~/Library/Application Support/Relay` on a Mac).
+/// (`~/Library/Application Support/Relay` on a Mac). A build to try sets `RELAY_DATA_DIR` for itself
+/// (`dev_env`).
 pub fn data_dir() -> str needs { std.sys.Env } {
     if std.sys.Env.var_non_empty("RELAY_DATA_DIR") is .Some(d) { return d }
+    released_data_dir()
+}
+
+/// The released Relay's data folder.
+pub fn released_data_dir() -> str needs { std.sys.Env } {
     if std.sys.Env.var_non_empty("APPDATA") is .Some(d) { return std.path.join(d, "Relay") }
     let home = std.sys.Env.var_non_empty("HOME") ?? "."
     std.path.join(home, "Library/Application Support/Relay")
+}
+
+/// Beside the programs of a build to try, from a pull request or `main`. Says which one it is.
+pub const DEV_FILE: str = "dev.json"
+
+/// The folder a build to try keeps its files in, apart from the released Relay's, so that whatever it
+/// does with them the released Relay finds its own as it left them.
+pub fn dev_data_dir() -> str needs { std.sys.Env } { "${released_data_dir()} Dev" }
+
+/// What `dev.json` in `folder`, the programs' folder, says this copy is: `.None` for the released Relay.
+pub fn dev_build(folder: str) -> Option<proto.DevBuild> needs { std.sys.Fs } {
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(std.path.join(folder, DEV_FILE))?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+    let .Some(text) = text else { return .None }
+    .Some(try { std.json.decode<proto.DevBuild>(text)? } catch { std.json.Bad { .. } => proto.DevBuild {} })
+}
+
+/// For a build to try in `folder`: `RELAY_DATA_DIR` set to its own folder, for the engine, the window and
+/// `relayctl` alike. Provided with `std.sys.Env.Overlay` before anything asks where the data is. Empty for
+/// the released Relay, and when `RELAY_DATA_DIR` is set already.
+pub fn dev_env(folder: str) -> std.sys.EnvPatch needs { std.sys.Env, std.sys.Fs } {
+    let none = std.sys.EnvPatch.new()
+    if std.sys.Env.var_non_empty("RELAY_DATA_DIR").is_some() || dev_build(folder).is_none() { return none }
+    try { std.sys.EnvPatch.new().set("RELAY_DATA_DIR", dev_data_dir())? } catch { std.Malformed { .. } => std.sys.EnvPatch.new() }
+}
+
+/// What a build to try starts with: the released Relay's settings and identity, so the mixer is as the
+/// user left it and paired devices know it. Only when it has no settings of its own yet.
+pub fn copy_released_settings(released: str, dev: str) needs { std.sys.Fs } {
+    let there = try { std.sys.Fs.exists(std.path.join(dev, "config.json"))? } catch { std.sys.IoError { .. } => true }
+    if there { return }
+    let _ = try { std.sys.Fs.make_dir_all(dev)?; true } catch { std.sys.IoError { .. } => false }
+    for name in ["config.json", "noise.key"] {
+        let _ = try {
+            let bytes = std.sys.Fs.read(std.path.join(released, name))?
+            std.sys.Fs.write(std.path.join(dev, name), bytes)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+/// Before the released Relay gives way to a build to try: that starts with the settings as they are now,
+/// not as they were the last time one ran.
+pub fn forget_dev_settings(dev: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(std.path.join(dev, "config.json"))?; true } catch { std.sys.IoError { .. } => false }
 }
 
 /// Lets two engines run side by side for tests: `RELAY_IPC_NAME` names each one.

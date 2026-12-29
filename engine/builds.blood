@@ -1,0 +1,49 @@
+/// The builds one can change to in Settings, as in Vial: the released Relay, one for each pull request that is
+/// open, and one of `main`. `tools/dev.sh` publishes the last two and the list of them, all as files of one
+/// prerelease called `dev`, which copies that look for updates never see.
+namespace engine
+
+/// The list `tools/dev.sh` keeps.
+pub const DEV_LIST: str = "/download/dev/dev.json"
+
+/// A build to try, and where to get it.
+pub struct Listed { pub info: proto.Build, pub release: Release }
+
+@derive(std.Json) struct Listing { builds: Vec<OneBuild> = [] }
+@derive(std.Json) struct OneBuild { pr: u64 = 0, title: str = "", version: str = "", file: str = "", sha256: str = "", size: u64 = 0, made: i64 = 0 }
+
+/// The builds in a list, newest first. Leaves out what cannot be installed.
+pub fn builds_in(text: str) -> Vec<Listed> fails { std.json.Bad } {
+    let out: Vec<Listed> = []
+    for b in std.json.decode<Listing>(text)?.builds {
+        if !safe_name(b.file) || b.sha256.len() != 64 || b.size == 0 { continue }
+        let release = Release { version: b.version.clone(), file: b.file.clone(), sha256: std.text.ascii_lower_str(b.sha256), bytes: b.size, tag: "dev" }
+        let one = Listed { info: proto.Build { pr: b.pr, title: b.title.clone(), version: b.version.clone(), made: b.made }, release }
+        let older = [o.clone() for o in out if !newer(o.release.version, b.version)]
+        out = [o.clone() for o in out if newer(o.release.version, b.version)]
+        out.push(one)
+        for o in older { out.push(o.clone()) }
+    }
+    out
+}
+
+/// The newest release, if anything is released, and the builds to try. Fails with what went wrong.
+pub fn list_builds() -> (Option<Release>, Vec<Listed>) needs { win.Os } fails { Trouble } {
+    let released: Option<Release> = .None
+    if text_or_missing(FEED, "the list of releases")? is .Some(feed) {
+        released = try { newest(feed, "0")? } catch { std.json.Bad { .. } => fail Trouble { why: "GitHub's list of releases couldn't be read" } }
+    }
+    let .Some(dev) = text_or_missing(DEV_LIST, "the list of builds")? else { return (released, []) }
+    let builds = try { builds_in(dev)? } catch { std.json.Bad { .. } => fail Trouble { why: "GitHub's list of builds to try couldn't be read" } }
+    (released, builds)
+}
+
+test "builds are listed newest first, without broken ones" {
+    let sha = "0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789abcdef"
+    let one = "{\"pr\":3,\"title\":\"Three\",\"version\":\"0.0.9\",\"file\":\"Relay-0.0.9-full.nupkg\",\"sha256\":\"${sha}\",\"size\":5,\"made\":60}"
+    let two = "{\"pr\":0,\"title\":\"main\",\"version\":\"0.0.10\",\"file\":\"Relay-0.0.10-full.nupkg\",\"sha256\":\"${sha}\",\"size\":5,\"made\":70}"
+    let bad = "{\"pr\":4,\"title\":\"Bad\",\"version\":\"0.0.11\",\"file\":\"..\\\\evil.nupkg\",\"sha256\":\"${sha}\",\"size\":5,\"made\":70}"
+    let all = builds_in("{\"last\":11,\"builds\":[${one},${bad},${two}]}")?
+    assert all.len() == 2 && all[0].info.pr == 0 && all[1].info.title == "Three"
+    assert all[1].info.made == 60 && all[1].release.tag == "dev" && all[1].release.sha256.ends_with("abcdef")
+}

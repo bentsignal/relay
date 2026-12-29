@@ -1,0 +1,70 @@
+/// `relayctl` from any terminal: an installed Relay puts its folder, Velopack's `current`, which stays the same
+/// across updates, on the user's PATH. Once, and only when it is missing; uninstalling takes it off again.
+namespace engine
+
+priv const ENV_KEY: str = "Environment"
+
+/// The user's own PATH as written, `%VARS%` and all: empty when there is none, `.None` when it can't be read.
+priv fn user_path() -> Option<str> needs { win.Os } {
+    let data = Vec.filled(16384, 0u16)
+    let bytes: u32 = 32766
+    // RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND
+    let r = win.Api.reg_get(win.HKCU, win.wide(ENV_KEY).view_of(), win.wide("Path").view_of(), 0x1000_0006, 0, mut data.view_of_mut(), mut bytes)
+    // ERROR_FILE_NOT_FOUND
+    if r == 2 { return .Some("") }
+    if r != 0 { return .None }
+    .Some(win.narrow(data.view_of()))
+}
+
+priv fn set_user_path(path: str) needs { win.Os } {
+    let value = win.wide(path)
+    // REG_EXPAND_SZ, as Windows keeps it.
+    let _ = win.Api.reg_set(win.HKCU, win.wide(ENV_KEY).view_of(), win.wide("Path").view_of(), 2, value.view_of(), (value.len() * 2).to_u32())
+    // Tells Explorer, so terminals started from now on have it. HWND_BROADCAST, WM_SETTINGCHANGE, SMTO_ABORTIFHUNG.
+    let _ = win.Api.send_message_wait(0xffff, 0x1a, 0, win.wide(ENV_KEY).view_of(), 2, 2000, 0)
+}
+
+/// Whether two folders are one: Windows' paths don't care about case or a last `\`.
+priv fn same_folder(a: str, b: str) -> bool {
+    let x = std.text.ascii_lower_str(a.trim())
+    let y = std.text.ascii_lower_str(b.trim())
+    while x.ends_with("\\") { x = x[0..x.len() - 1].clone() }
+    while y.ends_with("\\") { y = y[0..y.len() - 1].clone() }
+    x == y
+}
+
+/// `path` with `folder` at its end, or `.None` when it has it already.
+pub fn with_folder(path: str, folder: str) -> Option<str> {
+    for p in path.split(";") { if same_folder(p, folder) { return .None } }
+    let base = path.clone()
+    while base.ends_with(";") { base = base[0..base.len() - 1].clone() }
+    .Some(if base.is_empty() { folder.clone() } else { "${base};${folder}" })
+}
+
+/// `path` without `folder`, or `.None` when it isn't there.
+pub fn without_folder(path: str, folder: str) -> Option<str> {
+    let kept: Vec<str> = []
+    let found = false
+    for p in path.split(";") { if same_folder(p, folder) { found = true } else if !p.is_empty() { kept.push(p.clone()) } }
+    if found { .Some(std.text.join(kept, ";")) } else { .None }
+}
+
+/// Puts `folder` on the user's PATH when it isn't there.
+pub fn put_on_path(folder: str) needs { win.Os } {
+    let .Some(path) = user_path() else { return }
+    if with_folder(path, folder) is .Some(p) { set_user_path(p) }
+}
+
+pub fn take_off_path(folder: str) needs { win.Os } {
+    let .Some(path) = user_path() else { return }
+    if without_folder(path, folder) is .Some(p) { set_user_path(p) }
+}
+
+test "Relay's folder goes on the PATH once" {
+    let me = "C:\\Users\\a\\AppData\\Local\\Relay\\current"
+    assert with_folder("", me) == .Some(me.clone())
+    assert with_folder("C:\\bin;", me) == .Some("C:\\bin;${me}")
+    assert with_folder("C:\\bin;c:\\users\\A\\appdata\\local\\relay\\current\\", me).is_none()
+    assert without_folder("C:\\bin;${me};D:\\x", me) == .Some("C:\\bin;D:\\x")
+    assert without_folder("C:\\bin", me).is_none()
+}

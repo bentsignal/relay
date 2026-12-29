@@ -117,6 +117,7 @@ priv fn window(p: Post, demo: str) -> u8 needs { win.Os, std.Unsafe, std.sys.Fs,
             demo_log(p, mut log)
             s.demo_levels()
         } else if s.take_mail(p) { s.dirty = true }
+        if !s.demo { s.builds_tick(p) }
         if s.tick(t) { s.dirty = true }
         // Follows Windows when it changes between light and dark.
         if t - looked > 2 * SECOND {
