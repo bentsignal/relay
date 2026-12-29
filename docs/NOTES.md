@@ -14,7 +14,8 @@ Things that aren't obvious from the code.
 
 - Windows often puts the LAN in the **Public** firewall profile. The firewall rule covers every profile; pairing still needs an explicit Allow.
 - Without the rule, inbound traffic is blocked. Paired devices remember their last addresses and both ends keep dialing, which gets through firewalls that admit replies to outbound traffic. First discovery still needs the rule (the engine shows "Windows Firewall is blocking Relay" with a Fix button).
-- QUIC (quinn) uses one UDP socket for listening and dialing, so the source address of an incoming connection is also where that device listens.
+- One UDP socket listens and dials, so the source address of an incoming connection is also where that device listens.
+- Blood's `bind` on Windows asks for exclusive use of the port, which a shared port (the beacon's 47801, mDNS's 5353 that Windows' own responder holds) refuses. The engine binds the discovery sockets itself with `SO_REUSEADDR` (`engine/sockets.blood`).
 
 ## Measured (this dev PC, release builds)
 

@@ -12,34 +12,44 @@ Free, open source audio and video routing for Windows and macOS. A modern replac
 
 Download the latest build from [Releases](https://github.com/bentsignal/relay/releases/latest).
 
-**Windows 11:** unzip `relay-windows-x64.zip` and run `relay.exe`. Relay installs itself for your user, adds itself to the Start menu and starts with Windows. The first time, it asks once for administrator rights to install its audio driver. Windows SmartScreen may warn because the build isn't signed by a paid certificate: choose *More info → Run anyway*.
+**Windows 10 and 11:** run `Relay-Setup.exe`. Relay installs for your user, adds itself to the Start menu and starts with Windows. It lives in the tray: click the icon to open the window, and closing the window leaves Relay running. The first time, it asks once for administrator rights to install its audio driver and firewall rule.
 
-**macOS 14.2+ (Apple Silicon):** unzip `relay-macos-arm64.zip` and move *Relay* to Applications. The first time, open it from *System Settings → Privacy & Security → Open Anyway*. Relay asks once for your password to install its audio device.
+**macOS 14.2+ (Apple Silicon):** the macOS build is still the earlier Rust version while it is ported. Unzip `relay-macos-arm64.zip` and move *Relay* to Applications. The first time, open it from *System Settings → Privacy & Security → Open Anyway*. Relay asks once for your password to install its audio device.
 
-Dev builds of every change are on the [Releases page](https://github.com/bentsignal/relay/releases) as pre-releases. Once installed, switch channels in Settings.
+Pick *Stable* or *Dev* updates in Settings.
 
 ## How it works
 
-| Part | What it does |
-| --- | --- |
-| `apps/relay-engine` | Headless engine. Starts at login and owns all audio, network and video work, so closing the window never cuts your sound. |
-| `apps/relay-app` | The window (GPUI). A remote control for the engine over local IPC. |
-| `crates/relay-mixer` | Realtime mixer. Every device or stream joins through a clock bridge that converts sample rate and corrects drift, steering a resampler to keep latency low without glitches. |
-| `crates/relay-dsp` | EQ, dynamics, metering and the resampler. |
-| `crates/relay-usbip` | Windows virtual audio. A USB Audio 2.0 device served from user mode over USB/IP and plugged into the Microsoft-signed [usbip-win2](https://github.com/vadimgrn/usbip-win2) controller. No custom kernel driver. |
-| `crates/relay-hal-plugin` | macOS virtual audio (Core Audio AudioServerPlugIn). |
-| `crates/relay-net` | Discovery (mDNS plus a broadcast beacon), encrypted QUIC connections with pairing, Opus audio over datagrams, video frames over streams, link health. |
-| `crates/relay-video` | Screen and camera capture, hardware H.264 encode and decode, the viewer. |
-| `crates/relay-update` | Signed update channels, staged installs, rollback. |
+Relay is written in [Blood](https://blood-lang.org). Each folder is a package (`workspace.blood` lists them):
 
-## Build
+| Package | What it does |
+| --- | --- |
+| `engine` | `relay-engine.exe`. Starts at login, sits in the tray and owns all audio, network and video work, so closing the window never cuts your sound. |
+| `app` | `Relay.exe`, the window. A remote control for the engine over a local connection. |
+| `mixer` | Realtime mixer. Every device or stream joins through a clock bridge that converts sample rate and corrects drift, steering a resampler to keep latency low without glitches. |
+| `dsp` | EQ, dynamics, metering and the resampler. |
+| `usbip` | Windows virtual audio. A USB Audio 2.0 device served from user mode over USB/IP and plugged into the Microsoft-signed [usbip-win2](https://github.com/vadimgrn/usbip-win2) controller. No custom kernel driver. |
+| `net` | Discovery (mDNS and a beacon), encrypted connections (Noise over UDP) with pairing, Opus audio, video frames, link health. |
+| `codec` | Opus and RNNoise noise suppression. |
+| `video` | Screen, window and camera capture, hardware H.264 encode and decode, the viewer, the Relay Camera. |
+| `win` | Windows: audio devices, COM, Media Foundation, the shell. |
+| `proto`, `ipc` | What the window and the engine say to each other, and how. |
+
+The Rust code under `apps/` and `crates/` is the macOS version until it is ported, and the reference for that port.
+
+## Build (Windows)
+
+Needs Blood 0.0.23 and its LLVM on `PATH` ([docs/PORT.md](docs/PORT.md)).
 
 ```sh
-cargo build --workspace
-cargo run -p relay-app        # starts the engine too
+bash build.sh                  # out/relay/Relay.exe and relay-engine.exe
+blood test engine              # or any package
+bash pack.sh 0.2.0 ../release  # signed installer, package and update feed
 ```
 
-Windows needs CMake (for libopus) and Python with `binary-refinery` to package (`scripts/windows/package.ps1`). macOS packaging is `scripts/macos/package.sh`.
+`pack.sh` also needs `vpk`, Python with `binary-refinery`, the Relay Camera DLL (`scripts/windows/build-camera.ps1`) and a signing script (`git config relay.sign PATH`).
+
+For testing, `RELAY_DATA_DIR`, `RELAY_IPC_NAME`, `RELAY_NET_PORT` and `RELAY_NO_VIRTUAL` let two engines run side by side on one computer, and `RELAY_PEER_HINT` gives addresses to dial when discovery can't see a device.
 
 ## License
 

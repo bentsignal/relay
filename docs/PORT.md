@@ -1,8 +1,9 @@
 # Porting Relay to Blood
 
-Relay is being rewritten from Rust in [Blood](https://blood-lang.org) 0.0.23, Windows first. The Rust
-code under `apps/`, `crates/` and `tools/` is the reference until each part is replaced; it is deleted
-when the Blood version does everything it did. macOS comes second, on the same shared packages.
+Relay is being rewritten from Rust in [Blood](https://blood-lang.org) 0.0.23, Windows first. On Windows
+the Blood version does everything the Rust one did: the mixer, virtual devices, devices on the network,
+video, the Relay Camera, updates and the tray. macOS comes next, on the same shared packages; the Rust
+code under `apps/`, `crates/` and `tools/` is its reference and is deleted once macOS is ported too.
 
 ## Toolchain
 

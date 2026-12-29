@@ -226,10 +226,10 @@ pub fn Device.complete(d: Device, move p: Pending) -> std.bytes.Bytes needs { st
     }
     let count = iso.len()
     let n = d.stats.in_packets.fetch_add(count, .Relaxed)
-    if n / 1000 != (n + count) / 1000 && std.Log.enabled(.Debug, "usbip") {
+    if n / 1000 != (n + count) / 1000 && std.Log.enabled(.Trace, "usbip") {
         let peak: f32 = 0.0
         for s in floats { peak = std.num.max(peak, std.f32.abs(s)) }
-        std.Log.log(.Debug, "usbip", "capture completion: packets $count, fill ${d.capture.fill_frames()}, underruns ${d.capture.underruns()}, primed ${d.capture.is_primed()}, peak $peak")
+        std.Log.log(.Trace, "usbip", "capture completion: packets $count, fill ${d.capture.fill_frames()}, underruns ${d.capture.underruns()}, primed ${d.capture.is_primed()}, peak $peak")
     }
     ret_submit_iso(seq, ST_OK, data.len().to_u32(), start_frame, iso, data)
 }
