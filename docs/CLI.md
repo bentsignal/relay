@@ -185,6 +185,7 @@ relayctl network on|off                  # find devices on this network, or stop
 relayctl network name <name>             # what others call this device
 relayctl network connect <device>        # asks; the other side must accept
 relayctl network accept|reject|forget <device>
+relayctl network share <device> [on|off] # this computer's sound there, and its sound here; off stops both
 relayctl network fix-firewall            # asks Windows to let Relay through (someone must allow it)
 
 relayctl video                           # screens, windows and cameras; what is sent and received
@@ -193,6 +194,11 @@ relayctl video stop <id>
 relayctl video watch <device> <stream>   # opens the viewer of a stream
 relayctl video camera <device> <stream> on|off   # whether it is the Relay Camera
 ```
+
+`network share` sends what this computer plays (apps on Relay's speakers, programs, recorded outputs) to that
+computer and plays what it sends on the output this computer's sound is heard on. Doing it on both computers
+lets headphones on either one hear both. Sound that came from a computer is never sent back to it. `off` (or
+`network unshare`) stops sending and mutes what that computer sends.
 
 Sending a screen needs the two computers connected. The newest stream that is opened becomes the Relay Camera
 by itself; `video camera` changes that.

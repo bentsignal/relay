@@ -88,6 +88,7 @@ priv const NETWORK: str = "Other computers (Relay on the same network):
   relayctl network on|off             find devices on this network, or stop
   relayctl network name <name>        what others call this device
   relayctl network connect|accept|reject|forget <device>
+  relayctl network share <device> [on|off]   sends this computer's sound there and plays its sound here
   relayctl network fix-firewall       asks Windows to let Relay through (someone must allow it)
 Video:
   relayctl video                      screens, windows and cameras, and what is sent and received

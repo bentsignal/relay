@@ -174,6 +174,20 @@ pub fn os_owner() -> str { if std.os.target() is .MacOs { "the Mac's" } else { "
 pub fn installer_name() -> str { if std.os.target() is .MacOs { "Relay-Setup.pkg" } else { "Relay-Setup.exe" } }
 pub fn os_owner_cap() -> str { if std.os.target() is .MacOs { "The Mac's" } else { "Windows'" } }
 
+/// Whether this computer's sound goes to `peer`: a bus sends to it and something other than sound
+/// from another computer is routed there.
+pub fn shares_sound(m: MixerConfig, peer: str) -> bool {
+    for b in m.buses {
+        if b.sink is .Network { peer: to } && to == peer {
+            for s in m.strips {
+                if s.source is .Network { .. } { continue }
+                for r in s.routes { if r == b.id { return true } }
+            }
+        }
+    }
+    false
+}
+
 @derive(Eq, std.Json)
 pub enum LinkState {
     /// Seen on the network, not connected.
@@ -485,6 +499,10 @@ pub enum Command {
 
     /// Stops the engine: Relay quits, and its virtual devices go away.
     Quit
+
+    /// Sends this computer's own sound to another computer and plays the sound it sends here, or
+    /// (`on` false) stops sending to it and mutes what it sends.
+    ShareSound { peer: str, on: bool }
 
     /// Puts a preset, Relay's or the user's, on a strip or bus: its EQ, pitch, distortion and reverb.
     ApplyPreset { part: Part, preset: str }
