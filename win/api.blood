@@ -202,4 +202,4 @@ pub shareable extern service Call {
     @indirect fn number(fp: u64, me: u64) -> f64;
 }
 
-pub bundle Os = { Api, Call }
+pub bundle Os = { Api, Call, mac.Api }

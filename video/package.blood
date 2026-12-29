@@ -5,6 +5,7 @@ Package {
     deps: [
         Dep { name: "proto" }
         Dep { name: "win", allow_ffi: true }
+        Dep { name: "mac", allow_ffi: true }
     ]
     ffi: Ffi {
         symbols: ["*", "@indirect"]

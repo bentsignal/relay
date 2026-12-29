@@ -1,0 +1,153 @@
+/// Sound streams on Core Audio devices. `native/audio.c` runs the device's IOProc on Core Audio's
+/// realtime thread and passes interleaved stereo f32 at the device's rate through a ring; the thread
+/// that runs `record_with` or `play_with` waits for each cycle and moves it on.
+namespace mac
+
+/// A stream that is set up but moves sound only while `record_with` or `play_with` runs. Other
+/// threads may read its numbers and `stop` it.
+pub struct Stream {
+    pub input: bool
+    pub uid: str
+    pub device: u32
+    /// The device's frames per second and channels on this side. The ring is always stereo.
+    pub rate: u32
+    pub channels: u16
+    io: u64
+    stopping: std.sync.Atomic<bool>
+    failure: std.sync.Atomic<u32>
+    moved: std.sync.Atomic<u64>
+}
+
+/// What went wrong opening a stream.
+pub struct Error { pub what: str, pub status: i32 }
+
+/// A status of 0 means `what` says it all.
+pub fn Error.text(e: Error) -> str { if e.status == 0 { e.what.clone() } else { "couldn't ${e.what} (${status_text(e.status)})" } }
+
+pub const MIC_ASKING: str = "Waiting for permission to use the microphone"
+pub const MIC_DENIED: str = "Relay may not record: allow it in System Settings > Privacy & Security > Microphone"
+
+/// A ring this long holds what a slow reader leaves behind.
+priv const RING_SECONDS_DIV: u64 = 2
+/// What Relay asks a device to move each cycle: 5 ms at 48 kHz.
+pub const CYCLE_FRAMES: u32 = 256
+/// `failure` when the device went away or changed its rate.
+pub const DEVICE_CHANGED: u32 = 1
+
+/// Opens the device `uid` to record (`input`) or play.
+pub fn Stream.open(uid: str, input: bool, low_latency: bool) -> Stream needs { Os } fails { Error } {
+    let id = device_by_uid(uid)
+    if id == 0 { fail Error { what: "find the sound device", status: 0x2177_6865 } }
+    let d = device(id)
+    let channels = if input { d.inputs } else { d.outputs }
+    if channels == 0 { fail Error { what: "use the sound device that way", status: 0x2173_6370 } }
+    // Core Audio checks the microphone permission for any device that records, even to play to it,
+    // and waits for the user's answer when they haven't given one. Relay.app asks first. A program
+    // outside an app has the permission of the terminal that started it, which it can't ask about.
+    if d.inputs > 0 && !bundle_of(program_path()).is_empty() {
+        let access = Api.mic_access()
+        if access == 0 { Api.mic_request(); fail Error { what: MIC_ASKING, status: 0 } }
+        if input && access != 3 { fail Error { what: MIC_DENIED, status: 0 } }
+    }
+    if low_latency { set_buffer_frames(id, CYCLE_FRAMES) }
+    let status: i32 = 0
+    let io = Api.io_open(id, if input { 1 } else { 0 }, d.rate.to_u64() / RING_SECONDS_DIV, mut status)
+    if io == 0 { fail Error { what: "open the sound device", status } }
+    Stream { input, uid: uid.clone(), device: id, rate: d.rate, channels: channels.to_u16(), io, stopping: std.sync.Atomic.new(false), failure: std.sync.Atomic.new(0u32), moved: std.sync.Atomic.new(0u64) }
+}
+
+/// Records until `stop` or a failure, handing each piece to `heard` as interleaved stereo. Blocks, so
+/// call it on a thread of its own. `heard` must not block.
+pub fn Stream.record_with(s: Stream, heard: [f32] -> ()) needs { Os } {
+    let samples = Vec.filled(16384, 0.0f32)
+    let most = samples.len() / 2
+    let status = Api.io_start(s.io)
+    if status != 0 { s.failure.store(status.to_u32(), .Release); return }
+    while !s.stopping.load(.Acquire) {
+        let _ = Api.io_wait(s.io, 100)
+        if Api.io_failed(s.io) != 0 { s.failure.store(DEVICE_CHANGED, .Release); break }
+        loop {
+            let n = Api.io_read(s.io, mut samples.view_of_mut(), most)
+            if n == 0 { break }
+            heard(samples.view_of()[0..n * 2])
+            let _ = s.moved.fetch_add(n, .Relaxed)
+        }
+    }
+    Api.io_stop(s.io)
+}
+
+/// Plays until `stop` or a failure, asking `fill` for sound. `fill(out, least)` writes interleaved
+/// stereo frames into `out` (room for up to `out.len() / 2`) and returns how many it wrote; at least
+/// `least`, padding with silence when it has less, or the device runs dry. It must not block.
+pub fn Stream.play_with(s: Stream, fill: (mut [f32], u64) -> u64) needs { Os } {
+    let room = Api.io_room(s.io)
+    let samples = Vec.filled(room * 2, 0.0f32)
+    let status = Api.io_start(s.io)
+    if status != 0 { s.failure.store(status.to_u32(), .Release); return }
+    while !s.stopping.load(.Acquire) {
+        let _ = Api.io_wait(s.io, 100)
+        if Api.io_failed(s.io) != 0 { s.failure.store(DEVICE_CHANGED, .Release); break }
+        let p = Api.io_period(s.io).to_u64()
+        let period = std.num.min(if p > 0 { p } else { CYCLE_FRAMES.to_u64() }, room)
+        let queued = std.num.min(Api.io_fill(s.io), room)
+        // Two periods queued at most, so the rest waits upstream where the engine sees it; silence
+        // only when the device would otherwise run out before the next cycle.
+        let want = std.num.min(room - queued, if queued < period * 2 { period * 2 - queued } else { 0 })
+        let short = std.num.min(want, if queued < period { period - queued } else { 0 })
+        if want == 0 { continue }
+        let got = fill(mut samples.slice_mut(0, want * 2), short)
+        let n = std.num.min(std.num.max(got, short), want)
+        if n == 0 { continue }
+        if got < n { for i in got * 2..n * 2 { samples[i] = 0.0 } }
+        let _ = Api.io_write(s.io, samples.view_of()[0..n * 2], n)
+        let _ = s.moved.fetch_add(n, .Relaxed)
+    }
+    Api.io_stop(s.io)
+}
+
+/// No stream: what a Windows stream holds in its place.
+pub fn Stream.none() -> Stream {
+    Stream { input: false, uid: "", device: 0, rate: 0, channels: 0, io: 0, stopping: std.sync.Atomic.new(false), failure: std.sync.Atomic.new(0u32), moved: std.sync.Atomic.new(0u64) }
+}
+
+pub fn Stream.is_open(s: Stream) -> bool { s.io != 0 }
+
+/// Ends `record_with` or `play_with` soon after; safe from any thread.
+pub fn Stream.stop(s: Stream) needs { Os } {
+    s.stopping.store(true, .Release)
+    Api.io_wake(s.io)
+}
+
+/// What ended the stream: a Core Audio status, `DEVICE_CHANGED`, or 0.
+pub fn Stream.failure(s: Stream) -> u32 { s.failure.load(.Acquire) }
+
+/// Frames moved so far, and IO cycles the device ran.
+pub fn Stream.frames(s: Stream) -> u64 { s.moved.load(.Relaxed) }
+pub fn Stream.cycles(s: Stream) -> u64 needs { Os } { Api.io_cycles(s.io) }
+
+/// Frames the device recorded with no room to keep them, or wanted to play and had none.
+pub fn Stream.gaps(s: Stream) -> u64 needs { Os } { Api.io_lost(s.io) + Api.io_missed(s.io) }
+
+/// Frees the stream once `record_with` or `play_with` has returned.
+pub fn Stream.close(move s: Stream) needs { Os } { if s.io != 0 { Api.io_close(s.io) } }
+
+/// For a task that moves sound itself instead of `record_with` and `play_with`: starts the device;
+/// 0, or Core Audio's status.
+pub fn Stream.start(s: Stream) -> i32 needs { Os } { Api.io_start(s.io) }
+
+pub fn Stream.halt(s: Stream) needs { Os } { Api.io_stop(s.io) }
+
+/// Takes recorded stereo frames into `out`, as many as there are and fit; returns how many.
+pub fn Stream.take(s: Stream, mut out: [f32]) -> u64 needs { Os } { Api.io_read(s.io, mut out, out.len() / 2) }
+
+/// Queues stereo frames to play; returns how many fit.
+pub fn Stream.give(s: Stream, samples: [f32]) -> u64 needs { Os } { Api.io_write(s.io, samples, samples.len() / 2) }
+
+/// Frames waiting in the ring: recorded and not taken, or queued and not played.
+pub fn Stream.queued(s: Stream) -> u64 needs { Os } { Api.io_fill(s.io) }
+
+/// Frames the device moves each cycle, once it has run one.
+pub fn Stream.period(s: Stream) -> u32 needs { Os } { Api.io_period(s.io) }
+
+/// Whether the device went away or changed its rate since the stream opened.
+pub fn Stream.changed(s: Stream) -> bool needs { Os } { Api.io_failed(s.io) != 0 }

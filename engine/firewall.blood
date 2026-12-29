@@ -7,6 +7,7 @@ pub const FIREWALL_RULE: str = "Relay (LAN)"
 
 /// True when Relay's firewall rule is missing.
 pub fn firewall_blocked() -> bool needs { win.Os, win.Spawn, std.Unsafe } {
+    if std.os.target() is .MacOs { return false }
     match win.run_hidden("netsh advfirewall firewall show rule \"name=${FIREWALL_RULE}\"", 10000) {
         .Exited { code } => code != 0
         // Without netsh there is no Windows Firewall to ask.

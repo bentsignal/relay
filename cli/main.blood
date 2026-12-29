@@ -3,7 +3,7 @@
 namespace relayctl
 
 pub fn main() -> u8 {
-    provide { std.Unsafe } { provide { win.Api, win.Call, std.sys.Host } {
+    provide { std.Unsafe } { provide { win.Api, win.Call, mac.Api, std.sys.Host } {
         // A build to try talks to its own engine (`ipc.dev_env`).
         provide { std.sys.Env.Overlay(ipc.dev_env(win.folder_of(win.program_path()))) } {
             let args = std.os.args()

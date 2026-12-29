@@ -97,6 +97,7 @@ pub fn camera_unregister() needs { Os, std.Unsafe } fails { win.Error } {
 /// Creates the camera device if the media source is installed but the device is missing.
 /// Whether the camera is usable.
 pub fn camera_ensure_registered() -> bool needs { Os, std.Unsafe } fails { win.Error } {
+    if std.os.target() is .MacOs { return false }
     if !camera_supported() || !camera_com_registered() { return false }
     if camera_present() { return true }
     camera_register()?

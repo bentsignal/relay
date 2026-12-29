@@ -115,6 +115,8 @@ pub struct Core {
     pub enabled: bool = true
     pub problem: Option<str> = .None
     pub firewall_blocked: bool = false
+    /// macOS refuses this program the local network (Privacy & Security > Local Network).
+    pub local_network_off: bool = false
     priv rng: Drbg
     pub peers: Vec<PeerEntry> = []
     pub sessions: Vec<Session> = []

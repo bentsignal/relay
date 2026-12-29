@@ -400,7 +400,7 @@ pub fn State.take_mail(mut s: State, p: Post) -> bool needs { win.Os } {
             .State { state } => s.take_state(state.clone())
             .Meters { meters } => s.take_meters(meters)
             .Notice { text, error } => s.tell(text, error)
-            .Show => if s.hwnd != 0 {
+            .Show => if std.os.target() is .MacOs { mac.activate_self() } else if s.hwnd != 0 {
                 let _ = win.Api.show_window(s.hwnd, if win.Api.is_iconic(s.hwnd) != 0 { 9 } else { 5 })
                 let _ = win.Api.set_foreground(s.hwnd)
             }

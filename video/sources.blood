@@ -103,6 +103,7 @@ pub fn video_devices() -> Vec<str> needs { Os, std.Unsafe } {
 
 /// Screens, then windows, then cameras. The Relay Camera is left out: it shows what comes in.
 pub fn sources() -> Vec<proto.VideoSource> needs { Os, std.Unsafe } {
+    if std.os.target() is .MacOs { return mac_sources() }
     let out: Vec<proto.VideoSource> = []
     let all = screens()
     let many = all.len() > 1

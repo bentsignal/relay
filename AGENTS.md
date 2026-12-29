@@ -43,6 +43,9 @@ This repository is public. Keep names, machine paths and keys out of it.
 | `video` | Screen, window and camera capture, encoding, decoding, the viewer, the Relay Camera. |
 | `videodemo` | `videodemo.exe capture\|camera\|loopback`: the video package on its own. |
 | `win` | Win32, COM, WASAPI, Media Foundation, WinHTTP, the shell. |
+| `mac` | Core Audio, AppKit, ScreenCaptureKit, VideoToolbox: the macOS side of what `win` does. |
+| `hal` | `RelayAudio.driver`, the macOS virtual devices: an AudioServerPlugIn built with `--emit cdylib`. |
+| `hal/check` | `halcheck`: loads a built driver through CFPlugIn, as macOS does, and checks it. |
 | `engine` | `relay-engine.exe`: audio, network, video, updates, the tray. |
 | `app` | `Relay.exe`: the window (`pkg/ui`). Its look is `theme.blood`. |
 | `cli` | `relayctl.exe`: the command line ([docs/CLI.md](docs/CLI.md)). |
@@ -117,5 +120,42 @@ folder with each other, so one must cope with what another saved.
   waiting. Links send a ping every second and give up after 5 s of silence.
 - Only a program's entry `main` may provide `std.Unsafe`, so a library has no `main`s (hence `videodemo`).
 
-macOS is ported next, on the same shared packages. The Rust version, the reference for it, is on `main` until
-the port replaces it there (`git show main:crates/...`), and in the history after. Engineering notes are in [docs/NOTES.md](docs/NOTES.md).
+- `--emit cdylib` exports `@export` functions and every `@c_fn`, so code that only tests the driver lives in its
+  own package (`halcheck`). Calls from threads Blood didn't start just work.
+- There are no atomic operations on raw memory, only `std.sync.Atomic<T>` inside Blood values; the driver uses
+  libSystem's `OSAtomic*` and writes single words whole behind `std.sync.fence`.
+
+## macOS
+
+The engine, the window, the menu bar item, the network, the virtual devices and video run on the same shared
+packages. The Rust version, the reference for the port, is on `main` (`git show main:crates/...`).
+
+- **Seams, not forks.** The engine and the window call `win` as before. `win.Os` also holds `mac.Api`, and the
+  `win` functions the shared code calls (devices, streams, paths, processes) begin with
+  `if std.os.target() is .MacOs { return mac_...() }`, which Blood prunes on Windows; the adapters are in
+  `win/mac.blood`, and video's in `video/mac.blood` and `video/mac_codec.blood`. So every
+  `provide { win.Api, win.Call, ... }` in a `main` or a test also provides `mac.Api`. Mac-only engine and window
+  code is in `engine/mac.blood` and `app/mac.blood`, entered from `main`. Windows `@c_fn` callbacks carry
+  `@target(os: "windows")`, since a `@c_fn` is always built.
+- **C only where Blood can't go**, kept small: `mac/native/audio.c` is the IOProc on Core Audio's realtime thread
+  with a ring and a semaphore, and the device listeners; `mac/native/shell.m` the menu bar item, AppKit's event
+  loop, `NSWorkspace` and the microphone permission; `mac/native/video.m` the ScreenCaptureKit and camera
+  delegates that keep the newest picture, and the viewer window (`AVSampleBufferDisplayLayer`, which also
+  decodes). VideoToolbox encoding and everything around it is Blood.
+- **The driver** has two devices on one host-clock timeline, *Relay* (visible) and *Relay Engine* (hidden),
+  looped by sample-time rings with a seqlock per frame. Relay is listed only while the engine does IO on Relay
+  Engine, so when the engine stops, macOS falls back to the hardware. Blood has no globals, so the driver
+  allocates its state once and finds it from the pointer the server hands back on every call. The engine runs a
+  duplex stream on Relay Engine (`mac_virt_task`).
+- **One engine per user** is a `flock` on `<ipc name>.lock` in the data folder; a second window brings the first
+  forward through another lock that holds the window's process ID.
+- The menu bar item replaces the tray; the window's process is the Dock app. Updates aren't offered on macOS yet.
+- **Building**: `bash scripts/mac/build-app.sh` makes `out/mac/Relay.app` (window, engine, driver, signed ad hoc,
+  or with the identity `RELAY_SIGN` names); `bash scripts/mac/build-driver.sh` only the driver, and
+  `bash scripts/mac/install-driver.sh` installs it, which needs an administrator's password.
+- **Permissions** (Microphone, Camera, Screen Recording, Local Network) are asked for by the app bundle. Core
+  Audio waits, without returning, on a device with inputs until the microphone prompt is answered, so inside the
+  bundle the engine asks first and reports "waiting for permission" instead. A program run outside a bundle is
+  judged as the terminal that started it: when testing, give the engine a config whose devices have no inputs.
+  Without Local Network, sends to the LAN fail (`EHOSTUNREACH`) and only loopback works, so two copies on one Mac
+  find each other with `RELAY_PEER_HINT=127.0.0.1:<port>`. Engineering notes are in [docs/NOTES.md](docs/NOTES.md).

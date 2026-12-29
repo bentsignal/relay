@@ -16,7 +16,7 @@ Download the latest build from [Releases](https://github.com/bentsignal/relay/re
 
 **Windows 10 and 11:** run `Relay-Setup.exe`. Relay installs for your user, adds itself to the Start menu and starts with Windows. It lives in the tray: click the icon to open the window, and closing the window leaves Relay running. The first time, it asks once for administrator rights to install its audio driver and firewall rule.
 
-**macOS:** being ported to Blood; not available yet.
+**macOS 15 and later, Apple silicon:** no download yet; build `Relay.app` yourself (below). Relay lives in the menu bar. The first time, macOS asks whether Relay may use the microphone and the local network; allow both. Sending a screen or a camera asks for Screen Recording or Camera access the first time. *Install* in the window installs the audio driver that makes the Relay devices, which needs an administrator's password once.
 
 ## How it works
 
@@ -33,6 +33,8 @@ Relay is written in [Blood](https://blood-lang.org). Each folder is a package (`
 | `codec` | Opus and RNNoise noise suppression. |
 | `video` | Screen, window and camera capture, hardware H.264 encode and decode, the viewer, the Relay Camera. |
 | `win` | Windows: audio devices, COM, Media Foundation, the shell. |
+| `mac` | macOS: Core Audio devices and streams, the menu bar, processes, screen and camera capture, the viewer window. |
+| `hal` | macOS virtual audio: `RelayAudio.driver`, an AudioServerPlugIn written in Blood. Its *Relay* device is listed only while the engine runs. |
 | `proto`, `ipc` | What the window and the engine say to each other, and how. |
 
 ## Build (Windows)
@@ -46,6 +48,20 @@ bash pack.sh 0.2.0 ../release  # signed installer, package and update feed
 ```
 
 `pack.sh` also needs `vpk`, Python with `binary-refinery`, the Relay Camera DLL (`scripts/windows/build-camera.ps1`) and a signing script (`git config relay.sign PATH`).
+
+## Build (macOS)
+
+Needs Blood 0.0.23 and Xcode's command line tools, on macOS 15 or later with Apple silicon.
+
+```sh
+bash codec/native/build-macos.sh          # Opus and RNNoise, once
+bash scripts/mac/build-app.sh             # out/mac/Relay.app, with the engine, relayctl and the driver inside
+bash scripts/mac/build-driver.sh          # just the driver: out/mac/RelayAudio.driver
+bash scripts/mac/install-driver.sh        # installs it by hand (sudo) and restarts Core Audio
+blood build halcheck.main -o out/mac/hal-check && out/mac/hal-check out/mac/RelayAudio.driver
+```
+
+`hal-check` loads the built driver as Core Audio would and moves sound through it, without installing it. `RELAY_SIGN="Developer ID Application: ..."` signs with that identity; without it everything is signed ad hoc, which runs on the Mac that built it.
 
 For testing, `RELAY_DATA_DIR`, `RELAY_IPC_NAME`, `RELAY_NET_PORT` and `RELAY_NO_VIRTUAL` let two engines run side by side on one computer, and `RELAY_PEER_HINT` gives addresses to dial when discovery can't see a device.
 

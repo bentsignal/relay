@@ -11,9 +11,14 @@ pub const VERSION: str = "0.2.0"
 priv const TASK_SLOTS: u32 = 96
 
 pub fn main() -> u8 {
-    provide { std.Unsafe } { provide { win.Api, win.Call, video.Sys, video.Late, video.Procs, win.Spawn, win.Opened, Proc, codec.Native, Winsock, std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { win.Api, win.Call, mac.Api, video.Sys, video.Late, video.Procs, win.Spawn, win.Opened, Proc, codec.Native, Winsock, std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         let first = if args.len() > 0 { args[0].clone() } else { "" }
+        if std.os.target() is .MacOs {
+            let start = mac_start(first)
+            if start is .Exit(code) { return code }
+            return provide { FileLog(log_file(ipc.data_dir())), MacPacer, MacSockets } { run(first != "--background") }
+        }
         // The installer runs the program around installs and expects it to finish at once.
         if first.starts_with("--veloapp-") {
             if first == "--veloapp-install" || first == "--veloapp-updated" { set_autostart(true) }
@@ -71,7 +76,7 @@ pub struct Shared {
 }
 
 priv fn run(open_window: bool) -> u8 needs { video.Os, win.Opened, win.Spawn, Proc, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Poll, std.tasks.Tasks, codec.Native, std.Log, mixer.Pacer, net.SocketOptions } {
-    let _ = win.Api.co_initialize(0, 2)
+    if std.os.target() is .Windows { let _ = win.Api.co_initialize(0, 2) }
     let hwnd = create_window()
     let token = try { ipc.new_token()? } catch { std.os.Errno { .. } => return 1 }
     // What needs the environment is read here: tasks can't.
@@ -191,8 +196,8 @@ priv fn open_network(data: str, cfg: Config) -> net.Service needs { std.sys.Net,
 }
 
 /// The virtual devices' task, or with `idle` one that only says there are none.
-priv fn virt_or_idle(idle: bool, ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.sync.Channel<VirtJob>, client: Option<str>, mic_terminal: u16) needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.Log, std.tasks.Tasks, mixer.Pacer, codec.Native } {
-    if !idle { return virt_task(ctl, jobs, client, mic_terminal) }
+priv fn virt_or_idle(idle: bool, ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.sync.Channel<VirtJob>, client: Option<str>, mic_terminal: u16) needs { mac.Os, std.sys.Process, std.sys.Clock, std.sys.Net, std.Log, std.tasks.Tasks, mixer.Pacer, codec.Native } {
+    if !idle { return if std.os.target() is .MacOs { mac_virt_task(ctl, jobs) } else { virt_task(ctl, jobs, client, mic_terminal) } }
     std.sync.Shared.with_mutex(ctl) { mut v => v.state = .Unsupported }
     while !std.sync.Shared.with_mutex(ctl, { mut v => v.quit }) {
         loop {
@@ -222,6 +227,7 @@ priv fn mixer_task(graphs: std.sync.Channel<mixer.Graph<mixer.NoProcessor>>, sto
 
 /// `Relay.exe`, the window, which sits beside the engine.
 pub fn app_path() -> str needs { video.Os } {
+    if std.os.target() is .MacOs { return mac_app_path() }
     let me = win.program_path()
     let cut = me.len()
     while cut > 0 && me.byte(cut - 1) != 92 && me.byte(cut - 1) != 47 { cut -= 1 }
@@ -230,6 +236,7 @@ pub fn app_path() -> str needs { video.Os } {
 
 /// Opens the window, or brings it forward when it is open already (the window sees to that).
 pub fn open_app() needs { video.Os } {
+    if std.os.target() is .MacOs { return mac_open_app() }
     // The user is at this program; let the window it opens come to the front.
     let _ = win.Api.allow_foreground(0xffff_ffff)
     win.open_path(app_path(), "")
@@ -237,6 +244,7 @@ pub fn open_app() needs { video.Os } {
 
 /// The hidden window's message loop: the tray icon and requests from other programs.
 priv fn messages(s: Shared, hwnd: u64) needs { video.Os, std.Unsafe } {
+    if std.os.target() is .MacOs { return mac_messages(s) }
     let tray = Tray.new(hwnd)
     tray.show("Relay", true)
     let taskbar = win.Api.register_message(win.wide("TaskbarCreated").view_of()).to_u64()
@@ -287,7 +295,7 @@ priv fn serve(s: Shared, token: str, file: str, data: str, cfg: Config, jobs: st
         s.control.with { mut c => c.stop = true }
         return
     }
-    let _ = win.Api.co_initialize(0, 0)
+    win.com()
     let (handle, graph) = mixer.graph<mixer.NoProcessor>()
     match move graphs.send(move graph) {
         .Ok(()) => {}
@@ -369,7 +377,7 @@ priv fn serve(s: Shared, token: str, file: str, data: str, cfg: Config, jobs: st
             last_meters = now
             clients.send(0, proto.encode_server(.Meters { meters: e.meters() }), true)
         }
-        win.Api.sleep(5)
+        win.nap(5)
     }
     e.save_due = true
     e.save()

@@ -1,0 +1,75 @@
+/// The C functions the driver calls, and the addresses of its own that it hands to Core Audio.
+/// Pointers are plain `u64` addresses.
+namespace hal
+
+/// A Core Audio property: what, which side and which element.
+@repr(C) @derive(Copy, Eq) pub struct Address {
+    pub selector: u32
+    pub scope: u32 = SCOPE_GLOBAL
+    pub element: u32 = 0
+}
+
+/// A CFUUID's sixteen bytes, as two words in memory order.
+@repr(C) @derive(Copy, Eq) pub struct Uuid { pub lo: u64, pub hi: u64 }
+
+@target(os: "macos")
+pub shareable extern service Sys {
+    fn calloc(n: u64, size: u64) -> u64 = "calloc";
+    fn free(p: u64) = "free";
+    fn mach_time() -> u64 = "mach_absolute_time";
+    fn timebase(@ptr mut info: [u32]) -> i32 = "mach_timebase_info";
+    fn usleep(us: u32) -> i32 = "usleep";
+    fn thread(out: u64, attr: u64, start: u64, arg: u64) -> i32 = "pthread_create";
+    fn detach(thread: u64) -> i32 = "pthread_detach";
+    /// Adds and returns the new value, with full barriers.
+    fn add32(amount: i32, at: u64) -> i32 = "OSAtomicAdd32Barrier";
+    fn swap32_if(old: i32, new: i32, at: u64) -> u8 = "OSAtomicCompareAndSwap32Barrier";
+    fn uuid_bytes(u: u64) -> Uuid = "CFUUIDGetUUIDBytes";
+    fn cf_string(alloc: u64, @ptr bytes: [u8], len: i64, encoding: u32, external: u8) -> u64 = "CFStringCreateWithBytes";
+    fn cf_utf8(s: u64, @ptr mut buf: [u8], size: i64, encoding: u32) -> u8 = "CFStringGetCString";
+    fn cf_type(p: u64) -> u64 = "CFGetTypeID";
+    fn cf_string_type() -> u64 = "CFStringGetTypeID";
+}
+
+/// The server's AudioServerPlugInHostInterface, called through its table.
+@target(os: "macos")
+pub shareable extern service Host {
+    @indirect fn properties_changed(fp: u64, host: u64, object: u32, count: u32, @ptr addrs: [Address]) -> i32;
+}
+
+/// Where the driver's own functions are, for its table (`driver.blood`).
+@target(os: "macos")
+pub shareable extern service Entries {
+    @c_symbol("relay_hal_query_interface") fn query_interface() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>;
+    @c_symbol("relay_hal_add_ref") fn add_ref() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("relay_hal_release") fn release() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("relay_hal_initialize") fn initialize() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("relay_hal_create_device") fn create_device() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>;
+    @c_symbol("relay_hal_destroy_device") fn destroy_device() -> std.ffi.CFn<fn(u64, u32) -> i32>;
+    @c_symbol("relay_hal_client") fn client() -> std.ffi.CFn<fn(u64, u32, u64) -> i32>;
+    @c_symbol("relay_hal_config_change") fn config_change() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>;
+    @c_symbol("relay_hal_has_property") fn has_property() -> std.ffi.CFn<fn(u64, u32, i32, u64) -> u8>;
+    @c_symbol("relay_hal_is_settable") fn is_settable() -> std.ffi.CFn<fn(u64, u32, i32, u64, u64) -> i32>;
+    @c_symbol("relay_hal_property_size") fn property_size() -> std.ffi.CFn<fn(u64, u32, i32, u64, u32, u64, u64) -> i32>;
+    @c_symbol("relay_hal_property") fn property() -> std.ffi.CFn<fn(u64, u32, i32, u64, u32, u64, u32, u64, u64) -> i32>;
+    @c_symbol("relay_hal_set_property") fn set_property() -> std.ffi.CFn<fn(u64, u32, i32, u64, u32, u64, u32, u64) -> i32>;
+    @c_symbol("relay_hal_start_io") fn start_io() -> std.ffi.CFn<fn(u64, u32, u32) -> i32>;
+    @c_symbol("relay_hal_stop_io") fn stop_io() -> std.ffi.CFn<fn(u64, u32, u32) -> i32>;
+    @c_symbol("relay_hal_zero_time") fn zero_time() -> std.ffi.CFn<fn(u64, u32, u32, u64, u64, u64) -> i32>;
+    @c_symbol("relay_hal_will_do") fn will_do() -> std.ffi.CFn<fn(u64, u32, u32, u32, u64, u64) -> i32>;
+    @c_symbol("relay_hal_begin_end") fn begin_end() -> std.ffi.CFn<fn(u64, u32, u32, u32, u32, u64) -> i32>;
+    @c_symbol("relay_hal_do_io") fn do_io() -> std.ffi.CFn<fn(u64, u32, u32, u32, u32, u32, u64, u64, u64) -> i32>;
+    @c_symbol("relay_hal_watch") fn watch() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+pub bundle Os = { Sys, Host }
+
+priv fn rd32(at: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr<u32>.from_raw(at).read() }
+priv fn rd64(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr<u64>.from_raw(at).read() }
+priv fn rdf32(at: u64) -> f32 needs { std.Unsafe } { std.ffi.Ptr<f32>.from_raw(at).read() }
+priv fn rdf64(at: u64) -> f64 needs { std.Unsafe } { std.ffi.Ptr<f64>.from_raw(at).read() }
+priv fn wr8(at: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr<u8>.from_raw(at).write(v) }
+priv fn wr32(at: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr<u32>.from_raw(at).write(v) }
+priv fn wr64(at: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr<u64>.from_raw(at).write(v) }
+priv fn wrf32(at: u64, v: f32) needs { std.Unsafe } { std.ffi.MutPtr<f32>.from_raw(at).write(v) }
+priv fn wrf64(at: u64, v: f64) needs { std.Unsafe } { std.ffi.MutPtr<f64>.from_raw(at).write(v) }

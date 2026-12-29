@@ -1,0 +1,44 @@
+namespace video
+
+test "a Mac lists its screens" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.Unsafe } { provide { win.Api, win.Call, mac.Api, Sys, Late, Procs } {
+        let all = sources()
+        let screens: u64 = 0
+        for s in all { if s.kind == .Screen && s.key.starts_with("screen:") { screens += 1 } }
+        for s in all { dbg("${s.key} ${s.name}") }
+        dbg("${all.len()} sources, ${screens} screens")
+        assert screens > 0
+    } }
+}
+
+test "VideoToolbox encodes test pictures that the viewer's samples take" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.Unsafe } { provide { win.Api, win.Call, mac.Api, Sys, Late, Procs } {
+        let e = MacEncoder.open(640, 360, 60, 4000)?
+        defer e.close()
+        let frames: Vec<(Vec<u8>, bool)> = []
+        for n in 0..30u64 {
+            let p = mac_test_picture(640, 360, n)
+            assert p != 0
+            let made = e.encode(p, 1000 + n * 16_666, n == 0 || n == 20)?
+            mac.Api.cf_release(p)
+            if move made is .Some(f) { frames.push(f) }
+        }
+        dbg("hw ${e.hw}: ${frames.len()} frames, first ${frames[0].0.len()} bytes")
+        assert frames.len() == 30
+        assert frames[0].1 && h264.is_complete_keyframe(frames[0].0)
+        assert !frames[1].1
+        assert frames[20].1 && h264.is_complete_keyframe(frames[20].0)
+        let sets = parameter_sets(frames[0].0) ?? (Vec<u8>.new(), Vec<u8>.new())
+        assert sets.0.len() > 0 && sets.1.len() > 0
+        let format = mac_format(sets.0, sets.1)
+        assert format != 0
+        for f in frames {
+            let s = mac_sample(format, f.0)
+            assert s != 0
+            mac.Api.cf_release(s)
+        }
+        mac.Api.cf_release(format)
+    } }
+}

@@ -18,7 +18,7 @@ pub fn Ring.new(frames: u64) -> Ring needs { Os } {
     Ring { data: zalloc(std.num.max(frames, 1) * 8), frames: std.num.max(frames, 1), written: Atomic.new(0u64), taken: Atomic.new(0u64), lost: Atomic.new(0u64), missed: Atomic.new(0u64) }
 }
 
-pub fn Ring.close(move r: Ring) needs { Os } { Api.mem_free(r.data) }
+pub fn Ring.close(move r: Ring) needs { Os } { zfree(r.data) }
 
 /// Frames waiting to be read.
 pub fn Ring.fill(r: Ring) -> u64 { r.written.load(.Acquire) - r.taken.load(.Acquire) }

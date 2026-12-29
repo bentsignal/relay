@@ -1,0 +1,16 @@
+/// The window on a Mac: one copy at a time (a lock file instead of a named mutex), and the engine
+/// beside it, as `relay-engine` in the same folder of the app bundle.
+namespace app
+
+/// Takes the window's lock. False when another window has it; that one is brought forward.
+pub fn mac_first_window() -> bool needs { win.Os, std.sys.Env, std.sys.Fs } {
+    let data = ipc.data_dir()
+    let _ = try { std.sys.Fs.make_dir_all(data)?; true } catch { std.sys.IoError { .. } => false }
+    let lock = std.path.join(data, "${ipc.ipc_name()}-window.lock")
+    if mac.hold_lock(lock) { return true }
+    let other = mac.lock_holder(lock)
+    if other != 0 { let _ = mac.activate(other) }
+    false
+}
+
+pub fn mac_engine_path() -> str needs { win.Os } { std.path.join(win.folder_of(mac.program_path()), "relay-engine") }

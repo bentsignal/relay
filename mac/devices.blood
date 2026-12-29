@@ -1,0 +1,187 @@
+/// Core Audio's devices: what there is, which are the defaults, and the settings the engine changes.
+/// A device is found by its UID, which stays the same across restarts; its object ID does not.
+namespace mac
+
+// AudioObjectPropertySelector and scope codes, four letters each.
+pub const SCOPE_GLOBAL: u32 = 0x676c_6f62
+pub const SCOPE_INPUT: u32 = 0x696e_7074
+pub const SCOPE_OUTPUT: u32 = 0x6f75_7470
+priv const SYSTEM: u32 = 1
+priv const DEVICES: u32 = 0x6465_7623
+priv const DEFAULT_INPUT: u32 = 0x6449_6e20
+priv const DEFAULT_OUTPUT: u32 = 0x644f_7574
+priv const DEFAULT_SYSTEM_OUTPUT: u32 = 0x734f_7574
+priv const UID_TO_DEVICE: u32 = 0x7569_6464
+priv const DEVICE_UID: u32 = 0x7569_6420
+priv const NAME: u32 = 0x6c6e_616d
+priv const STREAMS: u32 = 0x736c_6179
+priv const RATE: u32 = 0x6e73_7274
+priv const HIDDEN: u32 = 0x6869_646e
+priv const TRANSPORT: u32 = 0x7472_616e
+priv const FRAME_SIZE: u32 = 0x6673_697a
+priv const VOLUME: u32 = 0x766f_6c6d
+priv const MUTE: u32 = 0x6d75_7465
+priv const UTF8: u32 = 0x0800_0100
+
+/// A device as Relay lists it.
+@derive(Eq) pub struct Device {
+    pub id: u32
+    pub uid: str
+    pub name: str
+    /// Channels it records and plays; a device may do both.
+    pub inputs: u32
+    pub outputs: u32
+    pub rate: u32
+    /// Hidden from apps, like Relay's own engine-side device.
+    pub hidden: bool
+    /// kAudioDeviceTransportType*: 'bltn' built in, 'virt' virtual, 'grup' aggregate, ...
+    pub transport: u32
+}
+
+/// The devices Core Audio has now.
+pub fn devices() -> Vec<Device> needs { Os } {
+    let found: Vec<Device> = []
+    let size: u32 = 0
+    if Api.property_size(SYSTEM, Address { selector: DEVICES }, 0, 0, mut size) != 0 { return found }
+    let ids = Vec.filled(size.to_u64() / 4, 0u32)
+    if ids.is_empty() { return found }
+    if Api.property_u32s(SYSTEM, Address { selector: DEVICES }, 0, 0, mut size, mut ids.view_of_mut()) != 0 { return found }
+    for i in 0..size.to_u64() / 4 { found.push(device(ids[i])) }
+    found
+}
+
+/// What Core Audio says about the device `id`.
+pub fn device(id: u32) -> Device needs { Os } {
+    Device {
+        id
+        uid: text_of(id, DEVICE_UID)
+        name: text_of(id, NAME)
+        inputs: channels_of(id, SCOPE_INPUT)
+        outputs: channels_of(id, SCOPE_OUTPUT)
+        rate: rate_of(id)
+        hidden: u32_of(id, Address { selector: HIDDEN }) != 0
+        transport: u32_of(id, Address { selector: TRANSPORT })
+    }
+}
+
+/// The device whose UID is `uid`, hidden ones too; 0 when there is none.
+pub fn device_by_uid(uid: str) -> u32 needs { Os } {
+    let s = cf_from(uid)
+    if s == 0 { return 0 }
+    let q: Vec<u64> = [s]
+    let out: Vec<u32> = [0]
+    let size: u32 = 4
+    let status = Api.property_uid_device(SYSTEM, Address { selector: UID_TO_DEVICE }, 8, q.view_of(), mut size, mut out.view_of_mut())
+    Api.cf_release(s)
+    if status != 0 { 0 } else { out[0] }
+}
+
+/// The system's default input or output device, 0 when there is none.
+pub fn default_device(input: bool) -> u32 needs { Os } {
+    u32_of(SYSTEM, Address { selector: if input { DEFAULT_INPUT } else { DEFAULT_OUTPUT } })
+}
+
+/// The UID of the default input or output device, or empty.
+pub fn default_uid(input: bool) -> str needs { Os } {
+    let id = default_device(input)
+    if id == 0 { "" } else { text_of(id, DEVICE_UID) }
+}
+
+/// Makes `uid` the default input or output (and for output, where alerts play). False when it can't.
+pub fn set_default(uid: str, input: bool) -> bool needs { Os } {
+    let id = device_by_uid(uid)
+    if id == 0 { return false }
+    let v: Vec<u32> = [id]
+    let ok = Api.set_property_u32s(SYSTEM, Address { selector: if input { DEFAULT_INPUT } else { DEFAULT_OUTPUT } }, 0, 0, 4, v.view_of()) == 0
+    if ok && !input { let _ = Api.set_property_u32s(SYSTEM, Address { selector: DEFAULT_SYSTEM_OUTPUT }, 0, 0, 4, v.view_of()) }
+    ok
+}
+
+/// Full volume, unmuted, on every channel that has a control. Relay's faders set the level.
+pub fn set_full_volume(uid: str, input: bool) needs { Os } {
+    let id = device_by_uid(uid)
+    if id == 0 { return }
+    let scope = if input { SCOPE_INPUT } else { SCOPE_OUTPUT }
+    let one: Vec<f32> = [1.0]
+    let zero: Vec<u32> = [0]
+    for element in 0..3u32 {
+        let v = Address { selector: VOLUME, scope, element }
+        if Api.has_property(id, v) != 0 { let _ = Api.set_property_f32(id, v, 0, 0, 4, one.view_of()) }
+        let m = Address { selector: MUTE, scope, element }
+        if Api.has_property(id, m) != 0 { let _ = Api.set_property_u32s(id, m, 0, 0, 4, zero.view_of()) }
+    }
+}
+
+/// Asks the device to move `frames` frames each cycle; it keeps its own when it won't.
+pub fn set_buffer_frames(id: u32, frames: u32) needs { Os } {
+    let v: Vec<u32> = [frames]
+    let _ = Api.set_property_u32s(id, Address { selector: FRAME_SIZE }, 0, 0, 4, v.view_of())
+}
+
+/// A number that changes whenever a device comes or goes, or a default changes. Safe from any thread.
+pub fn device_changes() -> u32 needs { Os } { Api.device_changes() }
+
+priv fn u32_of(id: u32, a: Address) -> u32 needs { Os } {
+    let out: Vec<u32> = [0]
+    let size: u32 = 4
+    if Api.property_u32s(id, a, 0, 0, mut size, mut out.view_of_mut()) != 0 { return 0 }
+    out[0]
+}
+
+priv fn rate_of(id: u32) -> u32 needs { Os } {
+    let out: Vec<f64> = [0.0]
+    let size: u32 = 8
+    if Api.property_f64(id, Address { selector: RATE }, 0, 0, mut size, mut out.view_of_mut()) != 0 { return 48000 }
+    let r = out[0].to_u32()
+    if r == 0 { 48000 } else { r }
+}
+
+/// How many channels the device has on one side: the sum over its stream configuration.
+priv fn channels_of(id: u32, scope: u32) -> u32 needs { Os } {
+    let a = Address { selector: STREAMS, scope }
+    let size: u32 = 0
+    if Api.property_size(id, a, 0, 0, mut size) != 0 || size < 8 { return 0 }
+    let list = Vec.filled(size.to_u64(), 0u8)
+    if Api.property_bytes(id, a, 0, 0, mut size, mut list.view_of_mut()) != 0 { return 0 }
+    // AudioBufferList: a count, then 16-byte AudioBuffers from offset 8, channels first.
+    let count = le32(list, 0).to_u64()
+    let n: u32 = 0
+    for i in 0..count {
+        let at = 8 + i * 16
+        if at + 4 <= list.len() { n += le32(list, at) }
+    }
+    n
+}
+
+priv fn le32(b: Vec<u8>, at: u64) -> u32 {
+    b[at].to_u32() | b[at + 1].to_u32() << 8 | b[at + 2].to_u32() << 16 | b[at + 3].to_u32() << 24
+}
+
+/// A CFString property as text, or empty.
+priv fn text_of(id: u32, selector: u32) -> str needs { Os } {
+    let out: Vec<u64> = [0]
+    let size: u32 = 8
+    let none: Vec<u64> = [0]
+    if Api.property_ptr(id, Address { selector }, 0, none.view_of(), mut size, mut out.view_of_mut()) != 0 || out[0] == 0 { return "" }
+    let s = cf_text(out[0])
+    Api.cf_release(out[0])
+    s
+}
+
+/// A CFString's text.
+pub fn cf_text(s: u64) -> str needs { Os } {
+    let max = Api.cf_max_size(Api.cf_length(s), UTF8) + 1
+    if max <= 0 { return "" }
+    let buf = Vec.filled(max.to_u64(), 0u8)
+    if Api.cf_utf8(s, mut buf.view_of_mut(), max, UTF8) == 0 { return "" }
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 { n += 1 }
+    std.text.from_utf8_slice(buf.view_of()[0..n]) ?? ""
+}
+
+/// A new CFString holding `s`; release it. 0 when Core Foundation refuses.
+pub fn cf_from(s: str) -> u64 needs { Os } {
+    let b = std.bytes.of_str(s)
+    if b.is_empty() { b.push(0); return Api.cf_string(0, b.view_of(), 0, UTF8, 0) }
+    Api.cf_string(0, b.view_of(), b.len().to_i64(), UTF8, 0)
+}

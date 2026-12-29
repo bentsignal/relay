@@ -41,7 +41,7 @@ pub fn is_relay_name(name: str) -> bool {
 }
 
 /// Joins the multithreaded apartment, as the calls here need. Harmless when already in it.
-pub fn com() needs { Os } { let _ = Api.co_initialize(0, 0) }
+pub fn com() needs { Os } { if std.os.target() is .Windows { let _ = Api.co_initialize(0, 0) } }
 
 /// Windows' list of sound devices. Release it.
 priv fn enumerator() -> u64 needs { Os } fails { Error } {
@@ -54,6 +54,7 @@ priv fn flow_code(f: Flow) -> u64 { if f == .Render { 0 } else { 1 } }
 
 /// The active endpoints that go `flow`'s way.
 pub fn endpoints(flow: Flow) -> Vec<Endpoint> needs { Os, std.Unsafe } {
+    if std.os.target() is .MacOs { return mac_endpoints(flow) }
     let found: Vec<Endpoint> = []
     let all = try { enumerator()? } catch { Error { .. } => return found }
     defer release(all)
@@ -83,6 +84,7 @@ pub fn endpoints(flow: Flow) -> Vec<Endpoint> needs { Os, std.Unsafe } {
 
 /// The key of Windows' default endpoint for `flow`, or empty when there is none.
 pub fn default_endpoint(flow: Flow) -> str needs { Os, std.Unsafe } {
+    if std.os.target() is .MacOs { return mac_default_endpoint(flow) }
     let all = try { enumerator()? } catch { Error { .. } => return "" }
     let id = default_of(all, flow)
     release(all)
@@ -100,6 +102,7 @@ priv fn default_of(all: u64, flow: Flow) -> str needs { Os, std.Unsafe } {
 
 /// Whether the endpoint `key` is there and working.
 pub fn endpoint_active(key: str) -> bool needs { Os, std.Unsafe } {
+    if std.os.target() is .MacOs { return mac_endpoint_active(key) }
     let all = try { enumerator()? } catch { Error { .. } => return false }
     defer release(all)
     let device = try { find_device(all, key)? } catch { Error { .. } => return false }
@@ -170,6 +173,7 @@ priv fn mix_format(device: u64) -> (u32, u16) needs { Os, std.Unsafe } {
 
 /// Full volume, unmuted. Relay's faders set the level, so its devices pass sound through as it is.
 pub fn set_full_volume(key: str) needs { Os, std.Unsafe } fails { Error } {
+    if std.os.target() is .MacOs { return mac_set_full_volume(key) }
     let v = endpoint_volume(key)?
     defer release(v)
     ok(Call.level(method(v, IAudioEndpointVolume_SetMasterVolumeLevelScalar), v, 1.0, 0), "set the volume")?
@@ -178,6 +182,7 @@ pub fn set_full_volume(key: str) needs { Os, std.Unsafe } fails { Error } {
 
 /// The volume, from 0 to 1, and whether it is muted.
 pub fn endpoint_level(key: str) -> (f32, bool) needs { Os, std.Unsafe } fails { Error } {
+    if std.os.target() is .MacOs { return (1.0, false) }
     let v = endpoint_volume(key)?
     defer release(v)
     let m = zalloc(16)
@@ -218,6 +223,7 @@ priv fn policy_config() -> u64 needs { Os, std.Unsafe } fails { Error } {
 /// does; no administrator needed. They include echo cancellation, which would erase sound Relay
 /// routes into its microphone while the same sound is playing.
 pub fn disable_effects(key: str) needs { Os, std.Unsafe } fails { Error } {
+    if std.os.target() is .MacOs { return }
     let policy = policy_config()?
     defer release(policy)
     let m = zalloc(48)
@@ -237,6 +243,7 @@ pub fn disable_effects(key: str) needs { Os, std.Unsafe } fails { Error } {
 /// Sets the first part of what Windows calls an endpoint ("Microphone" in "Microphone (Relay Mic)"), as
 /// renaming it in Sound settings does, and its icon (`mmres.dll,-3014` is the microphone).
 pub fn set_endpoint_label(key: str, label: str, icon: str) needs { Os, std.Unsafe } fails { Error } {
+    if std.os.target() is .MacOs { return }
     // PKEY_Device_DeviceDesc, PKEY_DeviceClass_IconPath
     set_text_property(key, 0x4efd_df1c_a45c_254eu64, 0xe050_a846_d167_2080u64, 2, label)?
     set_text_property(key, 0x47ce_50a7_259a_bffcu64, 0x6633_d7a7_c968_08afu64, 12, icon)?
@@ -263,6 +270,7 @@ priv fn set_text_property(key: str, lo: u64, hi: u64, pid: u32, value: str) need
 
 /// Makes `key` Windows' default for every role: console, multimedia and communications.
 pub fn set_default(key: str) needs { Os, std.Unsafe } fails { Error } {
+    if std.os.target() is .MacOs { return mac_set_default(key)? }
     let policy = policy_config()?
     defer release(policy)
     let id = Api.text_new(wide(key).view_of())
@@ -282,6 +290,7 @@ priv const HEARD_SELF: u64 = 80
 priv const HEARD_NONE: u64 = 88
 
 pub fn Watcher.open() -> Watcher needs { Os, Opened, std.Unsafe } fails { Error } {
+    if std.os.target() is .MacOs { return mac_watcher(mac.Api.device_counter()) }
     let all = enumerator()?
     // An IMMNotificationClient: its table of eight functions follows its first field.
     let o = zalloc(96)
@@ -306,6 +315,7 @@ pub fn Watcher.open() -> Watcher needs { Os, Opened, std.Unsafe } fails { Error 
 pub fn Watcher.changes(w: Watcher) -> u32 needs { std.Unsafe } { rd32(w.client, HEARD_COUNT) }
 
 pub fn Watcher.close(move w: Watcher) needs { Os, std.Unsafe } {
+    if std.os.target() is .MacOs { return }
     // Returns once Windows calls the object no more.
     let _ = Call.i1(method(w.enumerator, IMMDeviceEnumerator_UnregisterEndpointNotificationCallback), w.enumerator, w.client)
     release(w.enumerator)
@@ -313,7 +323,7 @@ pub fn Watcher.close(move w: Watcher) needs { Os, std.Unsafe } {
 }
 
 /// IUnknown and IMMNotificationClient.
-@c_fn("relay_heard_query") pub fn heard_query(me: u64, iid: u64, out: u64) -> i32 needs { Api } {
+@target(os: "windows") @c_fn("relay_heard_query") pub fn heard_query(me: u64, iid: u64, out: u64) -> i32 needs { Api } {
     let a: [u8; 4] = [0, 0, 0, 0]
     let _ = Api.copy_out(mut a, iid, 4)
     let first = a[0].to_u32() | a[1].to_u32() << 8 | a[2].to_u32() << 16 | a[3].to_u32() << 24
@@ -323,10 +333,10 @@ pub fn Watcher.close(move w: Watcher) needs { Os, std.Unsafe } {
     Api.copy_mem(out, me + if yes { HEARD_SELF } else { HEARD_NONE }, 8)
     if yes { 0 } else { -2147467262 }
 }
-@c_fn("relay_heard_state") pub fn heard_state(me: u64, _id: u64, _state: u32) -> i32 needs { Api } { heard(me); 0 }
-@c_fn("relay_heard_device") pub fn heard_device(me: u64, _id: u64) -> i32 needs { Api } { heard(me); 0 }
-@c_fn("relay_heard_default") pub fn heard_default(me: u64, _flow: u32, _role: u32, _id: u64) -> i32 needs { Api } { heard(me); 0 }
-@c_fn("relay_heard_property") pub fn heard_property(me: u64, _id: u64, _key: u64) -> i32 needs { Api } { heard(me); 0 }
+@target(os: "windows") @c_fn("relay_heard_state") pub fn heard_state(me: u64, _id: u64, _state: u32) -> i32 needs { Api } { heard(me); 0 }
+@target(os: "windows") @c_fn("relay_heard_device") pub fn heard_device(me: u64, _id: u64) -> i32 needs { Api } { heard(me); 0 }
+@target(os: "windows") @c_fn("relay_heard_default") pub fn heard_default(me: u64, _flow: u32, _role: u32, _id: u64) -> i32 needs { Api } { heard(me); 0 }
+@target(os: "windows") @c_fn("relay_heard_property") pub fn heard_property(me: u64, _id: u64, _key: u64) -> i32 needs { Api } { heard(me); 0 }
 
 /// Counts one change. Two at once may count once, which still changes the number.
 priv fn heard(me: u64) needs { Api } {

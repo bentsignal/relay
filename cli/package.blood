@@ -8,6 +8,7 @@ Package {
         Dep { name: "dsp" }
         Dep { name: "ipc", caps: [.Net, .Fs, .Env, .Random] }
         Dep { name: "win", allow_ffi: true }
+        Dep { name: "mac", allow_ffi: true }
     ]
     ffi: Ffi { symbols: ["*", "@indirect"] }
 }

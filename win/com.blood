@@ -4,7 +4,11 @@ namespace win
 /// A failed Windows call: what was being done, and the HRESULT.
 pub struct Error { pub what: str, pub hr: u32 }
 
-pub fn Error.text(e: Error) -> str { "${e.what} failed (0x${std.text.fmt_hex_u64(e.hr.to_u64(), 8)})" }
+/// With no code (0, as macOS reports its own failures) the text is `what` alone.
+pub fn Error.text(e: Error) -> str {
+    if e.hr == 0 { return e.what.clone() }
+    "${e.what} failed (0x${std.text.fmt_hex_u64(e.hr.to_u64(), 8)})"
+}
 
 /// Fails with `what` when `hr` is a failure code.
 pub fn ok(hr: i32, what: str) fails { Error } {
@@ -24,7 +28,9 @@ pub fn wr32(p: u64, off: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from
 pub fn wr16(p: u64, off: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(p + off).write(v) }
 
 /// Zeroed memory. Vial allocates these once per object, so they are rarely freed.
-pub fn zalloc(bytes: u64) -> u64 needs { Os } { Api.calloc(1, bytes) }
+pub fn zalloc(bytes: u64) -> u64 needs { Os } { if std.os.target() is .MacOs { mac.Api.calloc(1, bytes) } else { Api.calloc(1, bytes) } }
+/// Frees what `zalloc` gave.
+pub fn zfree(p: u64) needs { Os } { if std.os.target() is .MacOs { mac.Api.free(p) } else { Api.mem_free(p) } }
 
 /// The address of `obj`'s method in vtable `slot`.
 pub fn method(obj: u64, slot: u64) -> u64 needs { std.Unsafe } { rd64(rd64(obj, 0), slot * 8) }
@@ -101,6 +107,7 @@ pub fn pair(hi: u32, lo: u32) -> u64 { hi.to_u64() << 32 | lo.to_u64() }
 
 /// Windows' performance counter in 100 ns units, the clock of captured frames and audio.
 pub fn now() -> i64 needs { Os } {
+    if std.os.target() is .MacOs { return mac.now_100ns() }
     let c: i64 = 0
     let f: i64 = 1
     let _ = Api.qpc(mut c)

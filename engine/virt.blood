@@ -89,7 +89,7 @@ priv linear struct Ends {
     priv buf: Vec<f32>
 }
 
-priv fn Ends.new() -> Ends {
+pub fn Ends.new() -> Ends {
     let e = Ends { plays: Vec.new_linear(), mics: Vec.new_linear(), cleans: Vec.new_linear(), buf: Vec.filled(9600, 0.0f32) }
     for _ in 0..MOST_VIRTUAL {
         e.plays.push_linear(.None)

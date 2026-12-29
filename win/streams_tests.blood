@@ -32,7 +32,7 @@ test "a program's top process is the one its own kind didn't start" {
 }
 
 test "a ring passes frames in order, drops what doesn't fit and fills gaps with silence" {
-    provide { std.Unsafe } { provide { Api, Call } {
+    provide { std.Unsafe } { provide { Api, Call, mac.Api } {
         let r = Ring.new(4)
         assert r.write([1.0, -1.0, 2.0, -2.0, 3.0, -3.0]) == 3
         assert r.fill() == 3 && r.room() == 1
@@ -53,7 +53,7 @@ test "a ring passes frames in order, drops what doesn't fit and fills gaps with 
 }
 
 test "a render stream's read takes what is there and pads silence only up to the least it needs" {
-    provide { std.Unsafe } { provide { Api, Call } {
+    provide { std.Unsafe } { provide { Api, Call, mac.Api } {
         let r = Ring.new(8)
         let out: Vec<f32> = [9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0]
         assert r.read_some(mut out.slice_mut(0, 8), 0) == 0

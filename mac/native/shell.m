@@ -1,0 +1,146 @@
+// What Blood can't do for AppKit: an object for the menu bar item's menu to call, and the run loop
+// that delivers its clicks. The engine pumps the loop from its main thread and reads what was
+// chosen. Also starting programs, which needs an argv of C strings.
+#import <AppKit/AppKit.h>
+#import <AVFoundation/AVFoundation.h>
+#include <crt_externs.h>
+#include <spawn.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static _Atomic int32_t chosen;
+
+@interface RelayMenuTarget : NSObject
+@end
+
+@implementation RelayMenuTarget
+- (void)open:(id)sender { (void)sender; atomic_store(&chosen, 1); }
+- (void)quit:(id)sender { (void)sender; atomic_store(&chosen, 2); }
+@end
+
+static NSStatusItem *item;
+static RelayMenuTarget *target;
+
+// Starts AppKit as a program with no Dock icon. 0 when not on the main thread, which AppKit needs.
+int32_t relay_shell_start(void) {
+    if (![NSThread isMainThread]) {
+        fprintf(stderr, "relay: AppKit needs the main thread; no menu bar item\n");
+        return 0;
+    }
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    [NSApp finishLaunching];
+    return 1;
+}
+
+// Shows the menu bar item: `open` and `quit` are its menu's two entries.
+void relay_menubar_show(const char *tip, const char *open, const char *quit) {
+    if (item) return;
+    target = [RelayMenuTarget new];
+    item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSSquareStatusItemLength];
+    NSImage *image = [NSImage imageWithSystemSymbolName:@"waveform.circle" accessibilityDescription:@(tip)];
+    [image setTemplate:YES];
+    item.button.image = image;
+    item.button.toolTip = @(tip);
+    NSMenu *menu = [NSMenu new];
+    NSMenuItem *o = [[NSMenuItem alloc] initWithTitle:@(open) action:@selector(open:) keyEquivalent:@""];
+    o.target = target;
+    [menu addItem:o];
+    [menu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *q = [[NSMenuItem alloc] initWithTitle:@(quit) action:@selector(quit:) keyEquivalent:@"q"];
+    q.target = target;
+    [menu addItem:q];
+    item.menu = menu;
+}
+
+void relay_menubar_remove(void) {
+    if (!item) return;
+    [[NSStatusBar systemStatusBar] removeStatusItem:item];
+    item = nil;
+}
+
+// Runs AppKit's events for up to `ms`; returns what the menu chose meanwhile: 1 open, 2 quit, 0 nothing.
+int32_t relay_shell_pump(int32_t ms) {
+    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:ms / 1000.0];
+    while (atomic_load(&chosen) == 0) {
+        @autoreleasepool {
+            NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES];
+            if (!e) break;
+            [NSApp sendEvent:e];
+        }
+    }
+    return atomic_exchange(&chosen, 0);
+}
+
+// Opens an app bundle, or brings it forward when it runs: as the Finder would.
+int32_t relay_open_app(const char *path) {
+    NSURL *url = [NSURL fileURLWithPath:@(path)];
+    NSWorkspaceOpenConfiguration *c = [NSWorkspaceOpenConfiguration configuration];
+    c.activates = YES;
+    [[NSWorkspace sharedWorkspace] openApplicationAtURL:url configuration:c completionHandler:nil];
+    return 1;
+}
+
+// Starts `path` with up to two arguments (empty ones end the list) and doesn't wait. Its pid, or 0.
+int32_t relay_spawn(const char *path, const char *a, const char *b) {
+    pid_t pid = 0;
+    char *argv[4] = {(char *)path, a[0] ? (char *)a : NULL, a[0] && b[0] ? (char *)b : NULL, NULL};
+    if (posix_spawn(&pid, path, NULL, NULL, argv, *_NSGetEnviron()) != 0) return 0;
+    return pid;
+}
+
+// Waits for `pid` to end: its exit status, or -1.
+int32_t relay_wait(int32_t pid) {
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+// Starts this program again in place with `name` set to `value`. Returns only when it can't.
+int32_t relay_exec_with_env(const char *name, const char *value) {
+    char path[4096];
+    uint32_t size = sizeof path;
+    if (_NSGetExecutablePath(path, &size) != 0) return 0;
+    setenv(name, value, 1);
+    execv(path, *_NSGetArgv());
+    return 0;
+}
+
+// Whether `pid` is running.
+int32_t relay_pid_alive(int32_t pid) { return pid > 0 && kill(pid, 0) == 0 ? 1 : 0; }
+
+// Brings this program's windows to the front.
+void relay_activate_self(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{ [NSApp activateIgnoringOtherApps:YES]; });
+}
+
+// Brings another program forward. 0 when it isn't running.
+int32_t relay_activate_pid(int32_t pid) {
+    NSRunningApplication *a = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (!a) return 0;
+    return [a activateWithOptions:NSApplicationActivateAllWindows] ? 1 : 0;
+}
+
+// 1 when the Mac is set to dark appearance.
+int32_t relay_dark_mode(void) {
+    NSString *style = [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleInterfaceStyle"];
+    return [style caseInsensitiveCompare:@"Dark"] == NSOrderedSame ? 1 : 0;
+}
+
+// The name this Mac goes by on the network, as Sharing settings show it, into `out`.
+int32_t relay_computer_name(char *out, int32_t size) {
+    NSString *name = [[NSHost currentHost] localizedName];
+    if (!name || size <= 0) return 0;
+    return [name getCString:out maxLength:(NSUInteger)size encoding:NSUTF8StringEncoding] ? 1 : 0;
+}
+
+void relay_set_env(const char *name, const char *value) { setenv(name, value, 1); }
+
+// Whether this program may record: 0 not asked yet, 1 restricted, 2 denied, 3 allowed. Opening an
+// input before it was asked blocks inside Core Audio until the user answers, so the engine asks
+// first, without waiting, and opens once allowed.
+int relay_mic_access(void) { return (int)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio]; }
+void relay_mic_request(void) { [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) { (void)granted; }]; }

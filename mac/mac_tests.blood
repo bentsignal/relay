@@ -1,0 +1,83 @@
+namespace mac
+
+test "Core Audio lists this Mac's devices, with the defaults among them" {
+    provide { Api } {
+        let all = devices()
+        assert all.len() > 0
+        let out = default_uid(false)
+        assert out.len() > 0
+        let found = false
+        for d in all { if d.uid == out { found = true; assert d.outputs > 0 } }
+        assert found
+        assert device_by_uid(out) == default_device(false)
+        assert device_by_uid("no such device") == 0
+        let _ = device_changes()
+    }
+}
+
+test "a status reads as its four letters" {
+    assert status_text(0x2177_686f) == "'!who'"
+    assert status_text(-50) == "-50"
+}
+
+/// To a device that only plays: Core Audio checks the microphone permission for one that records too.
+test "a stream plays silence to an output and its device runs" {
+    provide { Api, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let uid = ""
+        for d in devices() { if d.outputs > 0 && d.inputs == 0 && !d.hidden && uid.is_empty() { uid = d.uid.clone() } }
+        if uid.is_empty() { return }
+        let s = try { Stream.open(uid, false, true)? } catch { Error { what, status } => { dbg("${what} ${status}"); return } }
+        assert s.rate > 0 && s.channels > 0
+        let asked: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        scope {
+            let t = fork { s.play_with { out, least => { let _ = asked.fetch_add(1, .Relaxed); for i in 0..out.len() { out[i] = 0.0 }; out.len() / 2 } } }
+            std.sys.Clock.sleep(std.time.millis(300))
+            s.stop()
+            t.join_ok()
+        }
+        assert s.failure() == 0
+        assert s.cycles() > 5
+        assert s.frames() > 0
+        assert asked.load(.Relaxed) > 0
+        Stream.close(move s)
+    }
+}
+
+test "the host clock runs in nanoseconds and sleeps to a deadline" {
+    provide { Api } {
+        let a = now_ns()
+        sleep_until_ns(a + 2_000_000)
+        let b = now_ns()
+        assert b - a >= 2_000_000 && b - a < 50_000_000
+        assert now_100ns() > 0
+        assert program_path().len() > 0
+        assert pid_alive(pid())
+    }
+}
+
+test "a program in an app bundle knows the bundle" {
+    assert bundle_of("/Applications/Relay.app/Contents/MacOS/relay-engine") == "/Applications/Relay.app"
+    assert bundle_of("/tmp/out/relay-engine") == ""
+}
+
+/// Opt in with RELAY_TEST_MIC=1: until the terminal may use the microphone, Core Audio waits for
+/// the user to answer its prompt.
+test "a stream records the default input" {
+    provide { Api, std.tasks.PoolTasks, std.sys.Host } {
+        if std.sys.Env.var_non_empty("RELAY_TEST_MIC").is_none() { return }
+        let uid = default_uid(true)
+        if uid.is_empty() { return }
+        let s = try { Stream.open(uid, true, true)? } catch { Error { what, status } => { dbg("${what} ${status}"); return } }
+        let peak = std.sync.Atomic.new(0u32)
+        scope {
+            let t = fork { s.record_with { x => for v in x { let a = (if v < 0.0 { 0.0 - v } else { v } * 1000000.0).to_u32(); if a > peak.load(.Relaxed) { peak.store(a, .Relaxed) } } } }
+            std.sys.Clock.sleep(std.time.millis(400))
+            s.stop()
+            t.join_ok()
+        }
+        dbg("recorded ${s.frames()} frames in ${s.cycles()} cycles, peak ${peak.load(.Relaxed)} ppm")
+        assert s.failure() == 0
+        assert s.frames() > 0
+        Stream.close(move s)
+    }
+}

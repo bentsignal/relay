@@ -42,7 +42,7 @@ priv fn part(t: Target, g: Group) -> ui.Id {
 }
 
 test "pressing an output on an input sends it there, and again stops it" {
-    provide { std.Unsafe } { provide { win.Api, win.Call, std.sys.Host } {
+    provide { std.Unsafe } { provide { win.Api, win.Call, mac.Api, std.sys.Host } {
         let p = Post { mail: std.sync.Mutex.new(Mail {}) }
         let (s, w) = default_window()
         step(mut w, s)
@@ -59,7 +59,7 @@ test "pressing an output on an input sends it there, and again stops it" {
 }
 
 test "pressing a name renames it in place: Enter keeps the new one, Escape the old" {
-    provide { std.Unsafe } { provide { win.Api, win.Call, std.sys.Host } {
+    provide { std.Unsafe } { provide { win.Api, win.Call, mac.Api, std.sys.Host } {
         let p = Post { mail: std.sync.Mutex.new(Mail {}) }
         let (s, w) = default_window()
         step(mut w, s)
@@ -90,7 +90,7 @@ test "pressing a name renames it in place: Enter keeps the new one, Escape the o
 priv fn sheet(rest: str) -> ui.Id { ui.key("window").child("fx-editor").child("place").child("sheet").child(rest) }
 
 test "FX opens the editor for its card and never switches effects" {
-    provide { std.Unsafe } { provide { win.Api, win.Call, std.sys.Host } {
+    provide { std.Unsafe } { provide { win.Api, win.Call, mac.Api, std.sys.Host } {
         let p = Post { mail: std.sync.Mutex.new(Mail {}) }
         let (s, w) = default_window()
         step(mut w, s)
@@ -114,7 +114,7 @@ test "FX opens the editor for its card and never switches effects" {
 }
 
 test "resting on an output says who will hear it" {
-    provide { std.Unsafe } { provide { win.Api, win.Call, std.sys.Host } {
+    provide { std.Unsafe } { provide { win.Api, win.Call, mac.Api, std.sys.Host } {
         let p = Post { mail: std.sync.Mutex.new(Mail {}) }
         let (s, w) = default_window()
         step(mut w, s)

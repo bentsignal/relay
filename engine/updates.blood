@@ -163,8 +163,9 @@ priv fn hex(bytes: [u8]) -> str {
 /// Hands over to `Update.exe`, which waits for this program to end, installs, and starts Relay again. The
 /// caller then quits.
 pub fn install(package: str) needs { win.Os } {
+    if std.os.target() is .MacOs { return }
     let update = "${win.folder_of(win.folder_of(win.program_path()))}\\Update.exe"
-    win.open_path(update, "--silent apply --waitPid ${win.Api.process_id()} --package ${win.quoted(package)}")
+    win.open_path(update, "--silent apply --waitPid ${win.process_id()} --package ${win.quoted(package)}")
 }
 
 fn asset(v: str, kind: str) -> str {

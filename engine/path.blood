@@ -51,11 +51,13 @@ pub fn without_folder(path: str, folder: str) -> Option<str> {
 
 /// Puts `folder` on the user's PATH when it isn't there.
 pub fn put_on_path(folder: str) needs { win.Os } {
+    if std.os.target() is .MacOs { return }
     let .Some(path) = user_path() else { return }
     if with_folder(path, folder) is .Some(p) { set_user_path(p) }
 }
 
 pub fn take_off_path(folder: str) needs { win.Os } {
+    if std.os.target() is .MacOs { return }
     let .Some(path) = user_path() else { return }
     if without_folder(path, folder) is .Some(p) { set_user_path(p) }
 }

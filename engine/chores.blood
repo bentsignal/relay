@@ -30,6 +30,9 @@ pub enum ChoreDone {
     Camera { ok: bool, failed: bool }
 }
 
+/// A Mac copy doesn't update itself or offer builds to try yet.
+priv const MAC_NO_UPDATES: str = "Updates aren't offered on macOS yet."
+
 pub fn chore_worker(chores: std.sync.Channel<Chore>, done: std.sync.Channel<ChoreDone>) needs { video.Os, win.Spawn, std.Unsafe, std.sys.Fs, std.Log } {
     loop {
         let chore: Chore = try { chores.recv()? } catch { std.sync.ChannelClosed {} => return }
@@ -37,10 +40,10 @@ pub fn chore_worker(chores: std.sync.Channel<Chore>, done: std.sync.Channel<Chor
             .Setup => done.send(setup())
             .CheckFirewall => done.send(.Firewall { blocked: firewall_blocked() })
             .Update { current, download } => update(current, download, done)
-            .ListBuilds => done.send(try { let (released, builds) = list_builds()?; ChoreDone.Builds { released, builds } } catch {
+            .ListBuilds => if std.os.target() is .MacOs { done.send(.NoBuilds { why: MAC_NO_UPDATES }) } else { done.send(try { let (released, builds) = list_builds()?; ChoreDone.Builds { released, builds } } catch {
                 Trouble { why } => { std.Log.log(.Warn, "update", why); ChoreDone.NoBuilds { why: why.clone() } }
-            })
-            .Fetch { release, apply } => download(release, apply, done)
+            }) }
+            .Fetch { release, apply } => if std.os.target() is .MacOs { done.send(.Update { state: .Error { why: MAC_NO_UPDATES } }) } else { download(release, apply, done) }
             .CheckCamera => {
                 let (ok, failed) = check_camera()
                 done.send(.Camera { ok, failed })
@@ -50,6 +53,7 @@ pub fn chore_worker(chores: std.sync.Channel<Chore>, done: std.sync.Channel<Chor
 }
 
 priv fn setup() -> ChoreDone needs { win.Os, win.Spawn, std.Unsafe, std.sys.Fs, std.Log } {
+    if std.os.target() is .MacOs { return mac_setup() }
     let .Some(script) = setup_script() else { return .Setup { ok: false, why: "The setup script is missing. Reinstall Relay." } }
     match run_setup(script) {
         .Exited { code } => if code == 0 { .Setup { ok: true, why: "" } } else {
@@ -62,6 +66,8 @@ priv fn setup() -> ChoreDone needs { win.Os, win.Spawn, std.Unsafe, std.sys.Fs, 
 }
 
 priv fn update(current: str, download_it: bool, done: std.sync.Channel<ChoreDone>) -> Result<(), std.sync.SendError<ChoreDone>> needs { win.Os, std.Unsafe, std.sys.Fs, std.Log } {
+    // A Mac copy doesn't update itself yet.
+    if std.os.target() is .MacOs { return done.send(.Update { state: .UpToDate }) }
     done.send(.Update { state: .Checking })?
     let found: Result<Option<Release>, str> = try { .Ok(check(current)?) } catch { Trouble { why } => .Err(why) }
     match found {

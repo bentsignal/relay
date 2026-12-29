@@ -1,0 +1,9 @@
+/// `halcheck`: loads a built RelayAudio.driver as Core Audio's server would, and checks it
+/// (`check.blood`). Kept apart from `hal` so none of it goes into the driver.
+Package {
+    name: "halcheck"
+    ffi: Ffi {
+        symbols: ["*", "@indirect"]
+        macos: Link { frameworks: ["CoreFoundation"] }
+    }
+}

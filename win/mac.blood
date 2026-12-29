@@ -1,0 +1,96 @@
+/// On a Mac, the functions of `win` that the engine and the window share hand over to `mac`, so
+/// their callers stay the same on both systems. Each such function starts with
+/// `if std.os.target() is .MacOs { return mac_...() }`; what it hands over to is here.
+///
+/// An endpoint's key on a Mac is `in:` or `out:` and the device's UID: Core Audio's devices can go
+/// both ways, where Windows' endpoints go one.
+namespace win
+
+priv fn mac_key(input: bool, uid: str) -> str { if input { "in:${uid}" } else { "out:${uid}" } }
+
+/// The device UID in a key, and whether the key is for recording.
+pub fn mac_uid(key: str) -> (str, bool) {
+    if key.starts_with("in:") { return (key[3..].clone(), true) }
+    if key.starts_with("out:") { return (key[4..].clone(), false) }
+    (key.clone(), false)
+}
+
+pub fn mac_endpoints(flow: Flow) -> Vec<Endpoint> needs { Os } {
+    let input = flow == .Capture
+    let default = mac.default_uid(input)
+    let found: Vec<Endpoint> = []
+    for d in mac.devices() {
+        let channels = if input { d.inputs } else { d.outputs }
+        if d.hidden || channels == 0 || d.uid.is_empty() { continue }
+        let name = if d.name.is_empty() { d.uid.clone() } else { d.name.clone() }
+        found.push(Endpoint { key: mac_key(input, d.uid), is_relay: is_relay_name(name), name, flow, is_default: d.uid == default, rate: d.rate, channels: channels.to_u16() })
+    }
+    found
+}
+
+pub fn mac_default_endpoint(flow: Flow) -> str needs { Os } {
+    let input = flow == .Capture
+    let uid = mac.default_uid(input)
+    if uid.is_empty() { "" } else { mac_key(input, uid) }
+}
+
+pub fn mac_endpoint_active(key: str) -> bool needs { Os } {
+    let (uid, _) = mac_uid(key)
+    mac.device_by_uid(uid) != 0
+}
+
+pub fn mac_set_default(key: str) needs { Os } fails { Error } {
+    let (uid, input) = mac_uid(key)
+    if !mac.set_default(uid, input) { fail Error { what: "make it the default device", hr: 0x8000_4005u32 } }
+}
+
+pub fn mac_set_full_volume(key: str) needs { Os } {
+    let (uid, input) = mac_uid(key)
+    mac.set_full_volume(uid, input)
+}
+
+/// `Watcher.changes` reads a count at `client + HEARD_COUNT`: Core Audio's listener keeps one too.
+pub fn mac_watcher(count_at: u64) -> Watcher { Watcher { enumerator: 0, client: count_at - mac_heard_offset() } }
+
+pub fn mac_heard_offset() -> u64 { 72 }
+
+pub fn mac_stream(kind: Kind, key: str, low_latency: bool) -> Stream needs { Os } fails { Error } {
+    if kind == .Loopback || kind == .App { fail Error { what: "record what a Mac plays", hr: 0x8000_4001u32 } }
+    let (uid, input) = mac_uid(key)
+    let opened: Result<mac.Stream, Error> = try { .Ok(mac.Stream.open(uid, kind == .Capture, low_latency)?) } catch {
+        mac.Error { what, status } => .Err(Error { what, hr: status.to_u32() })
+    }
+    let m = match move opened {
+        .Ok(m) => m
+        .Err(e) => fail e
+    }
+    let _ = input
+    Stream { kind, key: key.clone(), rate: m.rate, channels: m.channels, period: mac.CYCLE_FRAMES, buffer: 0, latency: 0, client: 0, io: 0, event: 0, scratch: 0, stopping: Atomic.new(false), failure: Atomic.new(0u32), moved: Atomic.new(0u64), gaps: Atomic.new(0u64), on_mac: m }
+}
+
+pub fn mac_record_with(s: Stream, heard: [f32] -> ()) needs { Os } {
+    s.on_mac.record_with(heard)
+}
+
+pub fn mac_play_with(s: Stream, fill: (mut [f32], u64) -> u64) needs { Os } {
+    s.on_mac.play_with(fill)
+}
+
+pub fn mac_stop(s: Stream) needs { Os } {
+    if s.on_mac.is_open() { s.on_mac.stop() }
+}
+
+pub fn mac_failure(s: Stream) -> u32 { s.on_mac.failure() }
+
+pub fn mac_frames(s: Stream) -> u64 { s.on_mac.frames() }
+
+pub fn mac_close(move s: Stream) needs { Os } {
+    let Stream { on_mac, .. } = s
+    mac.Stream.close(move on_mac)
+}
+
+/// Sleeps `ms` milliseconds, on either system.
+pub fn nap(ms: u32) needs { Os } { if std.os.target() is .MacOs { mac.sleep_ms(ms) } else { Api.sleep(ms) } }
+
+/// This process's ID, on either system.
+pub fn process_id() -> u32 needs { Os } { if std.os.target() is .MacOs { mac.pid() } else { Api.process_id() } }

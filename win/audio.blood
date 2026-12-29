@@ -25,7 +25,7 @@ pub struct Listener {
 
 /// Windows opens some devices in its own time and tells an object when it is done. Vial asks
 /// instead, so the object only has to exist.
-@c_fn("vial_opened_query") pub fn opened_query(me: u64, iid: u64, out: u64) -> i32 needs { Api } {
+@target(os: "windows") @c_fn("vial_opened_query") pub fn opened_query(me: u64, iid: u64, out: u64) -> i32 needs { Api } {
     let kind: [u8; 4] = [0, 0, 0, 0]
     let _ = Api.copy_out(mut kind, iid, 4)
     let first = kind[0].to_u32() | kind[1].to_u32() << 8 | kind[2].to_u32() << 16 | kind[3].to_u32() << 24
@@ -40,7 +40,7 @@ pub struct Listener {
 @c_fn("vial_opened_count") pub fn opened_count(_me: u64) -> u32 { 1 }
 @c_fn("vial_opened_done") pub fn opened_done(_me: u64, _operation: u64) -> i32 { 0 }
 /// Called when the volume changes. The new one, a number from 0 to 1, is 20 bytes into `what`.
-@c_fn("vial_volume_changed") pub fn volume_changed(me: u64, what: u64) -> i32 needs { Api } { Api.copy_mem(me + 56, what + 20, 4); 0 }
+@target(os: "windows") @c_fn("vial_volume_changed") pub fn volume_changed(me: u64, what: u64) -> i32 needs { Api } { Api.copy_mem(me + 56, what + 20, 4); 0 }
 
 pub shareable extern service Opened {
     @c_symbol("vial_opened_query") fn query() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;

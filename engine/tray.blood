@@ -18,6 +18,7 @@ pub const DOUBLE_CLICK: u64 = 0x203
 pub const RIGHT_CLICK: u64 = 0x205
 
 /// The hidden window's procedure. It keeps no state: what arrives is posted to the message loop.
+@target(os: "windows")
 @c_fn("relay_engine_proc")
 pub fn window_proc(hwnd: u64, msg: u32, w: u64, l: u64) -> u64 needs { win.Api } {
     if msg >= 0xc000 { let _ = win.Api.post_message(hwnd, FROM_SHELL, msg.to_u64(), 0) }
@@ -50,6 +51,7 @@ pub fn class_name() -> str needs { std.sys.Env } {
 }
 
 pub fn create_window() -> u64 needs { win.Os, std.Unsafe, std.sys.Env, Proc } {
+    if std.os.target() is .MacOs { return 0 }
     let class = win.wide(class_name())
     // The class name must outlive the class.
     let name = win.zalloc(256)
