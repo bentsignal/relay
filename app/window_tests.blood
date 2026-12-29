@@ -132,3 +132,24 @@ test "a group's + offers only what fits it and isn't there yet" {
         assert computer[0].heading && computer[0].label == "One app" && computer[1].label == "Spotify"
     }
 }
+
+test "after an output is removed, its card and every Send to button show the same new tag" {
+    provide { std.sys.Host } {
+        let (s, w) = default_window()
+        let e = s.engine.clone()
+        let buses: Vec<proto.Bus> = [proto.Bus { id: 9, name: "HDMI", sink: .Device { key: "{hdmi-1}", name: "HDMI" } }]
+        for b in e.mixer.buses { buses.push(b.clone()) }
+        e.mixer.buses = buses
+        s.take_state(e.clone())
+        assert bus_tag(s.engine.mixer.buses, 1) == "A2"
+        // The engine sends the mixer without the first output.
+        e.mixer.buses.retain { b => b.id != 9 }
+        s.take_state(e)
+        step(mut w, s)
+        assert bus_tag(s.engine.mixer.buses, 1) == "A1"
+        // The card's tag and the input's button for that output are both drawn, from one call.
+        assert w.rect_of(part(.Bus { id: 1 }, .YouHear).child("title").child("tag")).is_some()
+        assert w.rect_of(part(.Strip { id: 3 }, .Mics).child("routes").child("b1").child("tag")).is_some()
+        assert w.rect_of(part(.Strip { id: 3 }, .Mics).child("routes").child("b9")).is_none()
+    }
+}
