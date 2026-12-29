@@ -1,0 +1,284 @@
+/// Video between devices. A capture or a viewer window each holds a video worker for as long as it
+/// runs; the media task (beside the network sound) moves encoded frames between them and the network.
+/// The engine keeps a share of each to stop it and to report on it.
+namespace engine
+
+/// How many captures and viewers can run at once.
+pub const VIDEO_WORKERS: u64 = 6
+/// Video stream numbers start here, above the bus numbers audio streams use.
+priv const FIRST_VIDEO_STREAM: u32 = 1000
+
+/// What a capture's worker, the media task and the engine share.
+pub struct SendCtl {
+    pub capture: video.Capture
+    /// Encoded frames, from the capture to the media task.
+    pub frames: std.sync.Channel<video.EncodedVideo>
+}
+
+pub struct ViewCtl {
+    pub viewer: video.Viewer
+}
+
+pub linear enum VideoJob {
+    Capture { ctl: std.sync.Shared<SendCtl>, key: str, settings: video.Settings }
+    Show { ctl: std.sync.Shared<ViewCtl>, title: str }
+}
+
+/// Runs captures and viewers as they come, until `jobs` closes.
+pub fn video_worker(jobs: std.sync.Channel<VideoJob>, owner: video.CameraOwner) needs { video.Os, std.Unsafe, std.Log } {
+    loop {
+        let job: VideoJob = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
+        match move job {
+            .Capture { ctl, key, settings } => {
+                std.sync.Shared.with(ctl) { c =>
+                    try { video.capture(key, settings, c.capture, c.frames)? } catch {
+                        win.Error { what, .. } => std.Log.log(.Warn, "video", "capture: couldn't ${what}")
+                    }
+                }
+                release_send(move ctl)
+            }
+            .Show { ctl, title } => {
+                std.sync.Shared.with(ctl) { c =>
+                    try { video.show(title, c.viewer, owner)? } catch {
+                        win.Error { what, .. } => std.Log.log(.Warn, "video", "viewer: couldn't ${what}")
+                    }
+                }
+                release_view(move ctl)
+            }
+        }
+    }
+}
+
+pub fn new_send() -> std.sync.Shared<SendCtl> {
+    std.sync.Shared.new(SendCtl { capture: video.Capture.new(), frames: std.sync.Channel.new(8) })
+}
+
+pub fn new_view() -> std.sync.Shared<ViewCtl> needs { video.Os } {
+    std.sync.Shared.new(ViewCtl { viewer: video.Viewer.open() })
+}
+
+/// Lets go of a capture; the last one out frees it.
+pub fn release_send(move ctl: std.sync.Shared<SendCtl>) {
+    std.sync.Shared.release_with(move ctl) { move c =>
+        let SendCtl { capture, frames } = c
+        capture.close()
+        let rest: Vec<video.EncodedVideo> = []
+        let _ = frames.drain(mut rest)
+        frames.release()
+    }
+}
+
+pub fn release_view(move ctl: std.sync.Shared<ViewCtl>) needs { video.Os } {
+    std.sync.Shared.release_with(move ctl) { move c =>
+        let ViewCtl { viewer } = c
+        viewer.release()
+    }
+}
+
+/// The engine's hold on a capture it sends.
+pub linear struct VideoOut {
+    pub id: u32
+    pub peer: str
+    pub source: str
+    pub with_audio: bool
+    pub ctl: std.sync.Shared<SendCtl>
+}
+
+/// The engine's hold on a viewer it opened.
+pub linear struct VideoIn {
+    pub peer: str
+    pub stream: u32
+    pub name: str
+    pub ctl: std.sync.Shared<ViewCtl>
+}
+
+pub fn video_frame(f: video.EncodedVideo) -> net.VideoFrame {
+    net.VideoFrame { stream: f.stream, seq: f.seq, pts_us: f.pts_us, key: f.key, codec: if f.codec is .Hevc { .Hevc } else { .H264 }, width: f.width, height: f.height, data: f.data.clone() }
+}
+
+pub fn encoded_video(f: net.VideoFrame) -> video.EncodedVideo {
+    video.EncodedVideo { stream: f.stream, seq: f.seq, pts_us: f.pts_us, key: f.key, codec: if f.codec is .Hevc { .Hevc } else { .H264 }, width: f.width, height: f.height, data: f.data.clone() }
+}
+
+// ------------------------------------------------------------------ The engine's side
+
+pub fn Engine.start_video(mut e: Engine, source: str, peer: str, with_audio: bool) needs { video.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
+    for s in e.sending.view_linear() {
+        if s.peer == peer && s.source == source { e.notice("Already sending that", false); return }
+    }
+    let id = e.next_video_stream
+    e.next_video_stream += 1
+    let name = ""
+    for s in e.video.sources { if s.key == source { name = s.name.clone() } }
+    let ctl = new_send()
+    e.net_send(.SendVideo { peer: peer.clone(), stream: id, name, ctl: ctl.share() })
+    match move e.video_jobs.send(.Capture { ctl: ctl.share(), key: source.clone(), settings: video.Settings {} }) {
+        .Ok(()) => {}
+        .Err(err) => {
+            let job = match move err { .Full { item } => item, .Closed { item } => item }
+            drop_video_job(move job)
+            e.notice("Too much video is running already", true)
+        }
+    }
+    e.sending.push_linear(VideoOut { id, peer: peer.clone(), source: source.clone(), with_audio, ctl })
+    if with_audio {
+        // Send this device's sound along with the picture.
+        let has_bus = false
+        for b in e.cfg.mixer.buses { if b.sink is .Network { peer: p } { if p == peer { has_bus = true } } }
+        if !has_bus {
+            e.handle(.AddBus { sink: .Network { peer: peer.clone() } })
+            let bus = e.cfg.mixer.buses[e.cfg.mixer.buses.len() - 1].id
+            let desktop: Vec<u32> = []
+            for s in e.cfg.mixer.strips { if s.source is .Virtual { .. } || s.source is .Loopback { .. } { desktop.push(s.id) } }
+            for strip in desktop { e.handle(.SetRoute { strip, bus, on: true }) }
+        }
+    }
+    e.dirty = true
+}
+
+pub fn Engine.stop_video(mut e: Engine, id: u32) needs { video.Os } {
+    let all = e.sending.view_linear()
+    for i in 0..all.len() {
+        if all[i].id == id {
+            match e.sending.try_remove(i) {
+                .Some(s) => e.end_send(move s)
+                .None => {}
+            }
+            e.dirty = true
+            return
+        }
+    }
+}
+
+priv fn Engine.end_send(mut e: Engine, move s: VideoOut) needs { video.Os } {
+    let VideoOut { peer, id, ctl, .. } = s
+    std.sync.Shared.with(ctl) { c => c.capture.stop() }
+    e.net_send(.StopVideo { peer, stream: id })
+    release_send(move ctl)
+}
+
+/// A device started sending video: show it, unless it shows already.
+pub fn Engine.watch_video(mut e: Engine, peer: str, stream: u32, name: str) needs { video.Os } {
+    for r in e.receiving.view_linear() {
+        if r.peer == peer && r.stream == stream && std.sync.Shared.with(r.ctl, { c => c.viewer.is_open() }) { return }
+    }
+    e.drop_viewer(peer, stream)
+    let peer_name = e.peer_name(peer)
+    let title = if name.is_empty() { peer_name } else if peer_name.is_empty() { name.clone() } else { "${peer_name} · ${name}" }
+    let ctl = new_view()
+    e.net_send(.ShowVideo { peer: peer.clone(), stream, ctl: ctl.share() })
+    match move e.video_jobs.send(.Show { ctl: ctl.share(), title: if title.is_empty() { "Relay" } else { title } }) {
+        .Ok(()) => {}
+        .Err(err) => {
+            let job = match move err { .Full { item } => item, .Closed { item } => item }
+            drop_video_job(move job)
+            e.notice("Too much video is running already", true)
+        }
+    }
+    e.receiving.push_linear(VideoIn { peer: peer.clone(), stream, name: name.clone(), ctl })
+    e.dirty = true
+}
+
+/// Closes the viewer of `peer`'s `stream`, if one is open.
+pub fn Engine.drop_viewer(mut e: Engine, peer: str, stream: u32) needs { video.Os } {
+    let all = e.receiving.view_linear()
+    for i in 0..all.len() {
+        if all[i].peer == peer && all[i].stream == stream {
+            match e.receiving.try_remove(i) {
+                .Some(r) => e.end_view(move r)
+                .None => {}
+            }
+            e.dirty = true
+            return
+        }
+    }
+}
+
+priv fn Engine.end_view(mut e: Engine, move r: VideoIn) needs { video.Os } {
+    let VideoIn { peer, stream, ctl, .. } = r
+    std.sync.Shared.with(ctl) { c => c.viewer.close() }
+    e.net_send(.HideVideo { peer, stream })
+    release_view(move ctl)
+}
+
+/// Forgets viewers the user closed, and lists video sources again now and then.
+pub fn Engine.tick_video(mut e: Engine, now: u64) needs { video.Os, std.Unsafe } {
+    let closed: Vec<(str, u32)> = []
+    for r in e.receiving.view_linear() {
+        if !std.sync.Shared.with(r.ctl, { c => c.viewer.is_open() }) { closed.push((r.peer.clone(), r.stream)) }
+    }
+    for (peer, stream) in closed { e.drop_viewer(peer, stream) }
+    if e.windows > 0 && now >= e.next_sources {
+        e.next_sources = now + 5_000_000_000
+        let sources = video.sources()
+        if sources != e.video.sources {
+            e.video.sources = sources
+            e.dirty = true
+        }
+    }
+    if now >= e.next_camera_check {
+        e.next_camera_check = now + (if e.camera_failed { 600 } else { 30 }) * 1_000_000_000
+        let _ = e.chores.send(.CheckCamera)
+    }
+}
+
+/// Stops every capture and closes every viewer.
+pub fn Engine.end_video(mut e: Engine) needs { video.Os } {
+    while e.sending.len_linear() > 0 {
+        match e.sending.try_remove(0) {
+            .Some(s) => e.end_send(move s)
+            .None => break
+        }
+    }
+    while e.receiving.len_linear() > 0 {
+        match e.receiving.try_remove(0) {
+            .Some(r) => e.end_view(move r)
+            .None => break
+        }
+    }
+}
+
+/// What the window shows of video.
+pub fn Engine.video_state(e: Engine) -> proto.Video {
+    let v = proto.Video { sources: e.video.sources.clone(), camera_supported: e.camera_ok }
+    for s in e.sending.view_linear() {
+        let (st, state, error, encoder) = std.sync.Shared.with(s.ctl) { c => (c.capture.stats(), c.capture.state(), c.capture.error(), c.capture.encoder()) }
+        let live = false
+        for p in e.network.peers { if p.id == s.peer && (p.state is .Live || p.state is .Degraded { .. }) { live = true } }
+        let status: proto.PortStatus = if state == video.FAILED { .Error { why: if error.is_empty() { "The capture stopped" } else { error } } } else if !live { .Missing { why: "Not connected" } } else { .Running }
+        v.sending.push(proto.VideoSend {
+            id: s.id, source: s.source.clone(), peer: s.peer.clone(), with_audio: s.with_audio, status
+            width: st.width, height: st.height, fps: st.fps, kbps: st.kbps
+            encoder: if encoder.is_empty() { if st.encoder_hw { "Hardware H.264" } else { "H.264" } } else { encoder }
+        })
+    }
+    for r in e.receiving.view_linear() {
+        let (open, st, camera) = std.sync.Shared.with(r.ctl) { c => (c.viewer.is_open(), c.viewer.stats(), c.viewer.is_camera()) }
+        if open {
+            v.receiving.push(proto.VideoReceive {
+                peer: r.peer.clone(), stream: r.stream, name: r.name.clone()
+                width: st.width, height: st.height, fps: st.fps, latency_ms: st.latency_ms
+                as_camera: camera
+                decoder: if st.decoder_hw { "Hardware H.264" } else { "H.264" }
+            })
+        }
+    }
+    v
+}
+
+pub fn drop_video_job(move j: VideoJob) needs { video.Os } {
+    match move j {
+        .Capture { ctl, .. } => release_send(move ctl)
+        .Show { ctl, .. } => release_view(move ctl)
+    }
+}
+
+/// Whether the Relay Camera can be used, setting it up for this user when its parts are installed.
+pub fn check_camera() -> (bool, bool) needs { video.Os, std.Unsafe, std.Log } {
+    try { (video.camera_ensure_registered()?, false) } catch {
+        win.Error { what, .. } => {
+            std.Log.log(.Warn, "video", "Relay Camera: couldn't ${what}")
+            (false, true)
+        }
+    }
+}

@@ -11,7 +11,7 @@ pub const VERSION: str = "0.2.0"
 priv const TASK_SLOTS: u32 = 96
 
 pub fn main() -> u8 {
-    provide { std.Unsafe } { provide { win.Api, win.Call, win.Spawn, win.Opened, Proc, codec.Native, Winsock, std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { win.Api, win.Call, video.Sys, video.Late, video.Procs, win.Spawn, win.Opened, Proc, codec.Native, Winsock, std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         let first = if args.len() > 0 { args[0].clone() } else { "" }
         // The installer runs the program around installs and expects it to finish at once.
@@ -45,7 +45,7 @@ pub fn main() -> u8 {
 }
 
 /// Posts a request to the running engine. False when none runs.
-priv fn ask(message: u32) -> bool needs { win.Os, std.sys.Env } {
+priv fn ask(message: u32) -> bool needs { video.Os, std.sys.Env } {
     let hwnd = engine_window()
     hwnd != 0 && win.Api.post_message(hwnd, message, 0, 0) != 0
 }
@@ -59,7 +59,7 @@ pub struct Control {
 
 pub struct Shared { pub control: std.sync.Mutex<Control>, pub hwnd: u64 }
 
-priv fn run(open_window: bool) -> u8 needs { win.Os, win.Opened, win.Spawn, Proc, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Poll, std.tasks.Tasks, codec.Native, std.Log, mixer.Pacer, net.SocketOptions } {
+priv fn run(open_window: bool) -> u8 needs { video.Os, win.Opened, win.Spawn, Proc, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Poll, std.tasks.Tasks, codec.Native, std.Log, mixer.Pacer, net.SocketOptions } {
     let _ = win.Api.co_initialize(0, 2)
     let hwnd = create_window()
     let token = try { ipc.new_token()? } catch { std.os.Errno { .. } => return 1 }
@@ -79,6 +79,8 @@ priv fn run(open_window: bool) -> u8 needs { win.Os, win.Opened, win.Spawn, Proc
     }
     let net_jobs: std.sync.Channel<NetAudioJob> = std.sync.Channel.new(64)
     let net_stop = std.sync.Atomic.new(false)
+    let video_jobs: std.sync.Channel<VideoJob> = std.sync.Channel.new(16)
+    let owner = video.CameraOwner.new()
     let s = Shared { control: std.sync.Mutex.new(Control {}), hwnd }
     let jobs: std.sync.Channel<Job> = std.sync.Channel.new(64)
     let virt_jobs: std.sync.Channel<VirtJob> = std.sync.Channel.new(16)
@@ -92,29 +94,42 @@ priv fn run(open_window: bool) -> u8 needs { win.Os, win.Opened, win.Spawn, Proc
         scope(max_concurrency = 48) {
             let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
             for _ in 0..STREAM_WORKERS { workers.push_linear(fork { stream_worker(jobs) }) }
+            let viewers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0..VIDEO_WORKERS { viewers.push_linear(fork { video_worker(video_jobs, owner) }) }
             let mix = fork { mixer_task(graphs, mixer_stop) }
             let devices = fork { virt_or_idle(no_virtual, virt, virt_jobs, client, ids) }
             let chore = fork { chore_worker(chores, done) }
             let netio = fork { svc.run() }
             let netsound = fork { net_audio_task(svc, net_jobs, net_stop) }
-            let work = fork { serve(s, token, file, data, cfg, jobs, virt_jobs, virt, chores, done, graphs, svc, net_jobs) }
+            let work = fork { serve(s, token, file, data, cfg, jobs, virt_jobs, virt, chores, done, graphs, svc, net_jobs, video_jobs) }
             if open_window { open_app() }
             messages(s, hwnd)
+            let stopping = win.now()
             s.control.with { mut c => c.quit = true }
             work.join_ok()
+            stopped(stopping, "the window link")
             net_stop.store(true, .Relaxed)
             netsound.join_ok()
+            stopped(stopping, "network media")
             svc.stop()
             netio.join_ok()
+            stopped(stopping, "the network")
+            video_jobs.close()
+            viewers.drain_with { move t => t.join_ok() }
+            stopped(stopping, "video")
             graphs.close()
             mixer_stop.store(true, .Relaxed)
             mix.join_ok()
+            stopped(stopping, "the mixer")
             virt_quit(virt)
             devices.join_ok()
+            stopped(stopping, "virtual devices")
             jobs.close()
             workers.drain_with { move t => t.join_ok() }
+            stopped(stopping, "device streams")
             chores.close()
             chore.join_ok()
+            stopped(stopping, "chores")
         }
         std.Log.log(.Info, "engine", "Relay stopped")
     }
@@ -122,6 +137,7 @@ priv fn run(open_window: bool) -> u8 needs { win.Os, win.Opened, win.Spawn, Proc
     std.sync.Channel.close_drain(move virt_jobs) { move j => drop_virt_job(move j) }
     std.sync.Channel.close_drain(move graphs) { move g => g.close() }
     std.sync.Channel.close_drain(move net_jobs) { move j => drop_net_job(move j) }
+    std.sync.Channel.close_drain(move video_jobs) { move j => drop_video_job(move j) }
     svc.close()
     std.sync.Channel.release(move chores)
     std.sync.Channel.release(move done)
@@ -173,6 +189,11 @@ priv fn virt_or_idle(idle: bool, ctl: std.sync.Shared<std.sync.Mutex<VirtShared>
     }
 }
 
+/// Notes in the log how long stopping has taken, by part.
+priv fn stopped(since: i64, what: str) needs { win.Os, std.Log } {
+    std.Log.log(.Debug, "engine", "stopped ${what} at ${(win.now() - since) / 10000} ms")
+}
+
 /// Runs the mixer graph the engine sends until told to stop.
 priv fn mixer_task(graphs: std.sync.Channel<mixer.Graph<mixer.NoProcessor>>, stop: std.sync.Atomic<bool>) needs { mixer.Pacer } {
     let got: Option<mixer.Graph<mixer.NoProcessor>> = try { .Some(graphs.recv()?) } catch { std.sync.ChannelClosed {} => .None }
@@ -183,7 +204,7 @@ priv fn mixer_task(graphs: std.sync.Channel<mixer.Graph<mixer.NoProcessor>>, sto
 }
 
 /// `Relay.exe`, the window, which sits beside the engine.
-pub fn app_path() -> str needs { win.Os } {
+pub fn app_path() -> str needs { video.Os } {
     let me = win.program_path()
     let cut = me.len()
     while cut > 0 && me.byte(cut - 1) != 92 && me.byte(cut - 1) != 47 { cut -= 1 }
@@ -191,14 +212,14 @@ pub fn app_path() -> str needs { win.Os } {
 }
 
 /// Opens the window, or brings it forward when it is open already (the window sees to that).
-pub fn open_app() needs { win.Os } {
+pub fn open_app() needs { video.Os } {
     // The user is at this program; let the window it opens come to the front.
     let _ = win.Api.allow_foreground(0xffff_ffff)
     win.open_path(app_path(), "")
 }
 
 /// The hidden window's message loop: the tray icon and requests from other programs.
-priv fn messages(s: Shared, hwnd: u64) needs { win.Os, std.Unsafe } {
+priv fn messages(s: Shared, hwnd: u64) needs { video.Os, std.Unsafe } {
     let tray = Tray.new(hwnd)
     tray.show("Relay", true)
     let taskbar = win.Api.register_message(win.wide("TaskbarCreated").view_of()).to_u64()
@@ -239,7 +260,7 @@ priv fn messages(s: Shared, hwnd: u64) needs { win.Os, std.Unsafe } {
 }
 
 /// The engine's work: the connected windows, the mixer's settings, devices and chores.
-priv fn serve(s: Shared, token: str, file: str, data: str, cfg: Config, jobs: std.sync.Channel<Job>, virt_jobs: std.sync.Channel<VirtJob>, virt: std.sync.Shared<std.sync.Mutex<VirtShared>>, chores: std.sync.Channel<Chore>, done: std.sync.Channel<ChoreDone>, graphs: std.sync.Channel<mixer.Graph<mixer.NoProcessor>>, svc: net.Service, net_jobs: std.sync.Channel<NetAudioJob>) needs { win.Os, win.Opened, std.Unsafe, std.sys.Net, std.sys.Fs, std.sys.Clock, std.Log } {
+priv fn serve(s: Shared, token: str, file: str, data: str, cfg: Config, jobs: std.sync.Channel<Job>, virt_jobs: std.sync.Channel<VirtJob>, virt: std.sync.Shared<std.sync.Mutex<VirtShared>>, chores: std.sync.Channel<Chore>, done: std.sync.Channel<ChoreDone>, graphs: std.sync.Channel<mixer.Graph<mixer.NoProcessor>>, svc: net.Service, net_jobs: std.sync.Channel<NetAudioJob>, video_jobs: std.sync.Channel<VideoJob>) needs { video.Os, win.Opened, std.Unsafe, std.sys.Net, std.sys.Fs, std.sys.Clock, std.Log } {
     let opened: Option<Clients> = try { .Some(Clients.open(VERSION, token, file)?) } catch { std.sys.IoError { .. } => .None }
     let .Some(clients) = move opened else {
         std.Log.log(.Error, "engine", "couldn't listen for windows")
@@ -255,7 +276,7 @@ priv fn serve(s: Shared, token: str, file: str, data: str, cfg: Config, jobs: st
             .Closed { item } => item.close()
         }
     }
-    let e = Engine.new(cfg.clone(), data, move handle, jobs.sink(), virt_jobs.sink(), virt.share(), chores.sink(), net_jobs.sink(), true)
+    let e = Engine.new(cfg.clone(), data, move handle, jobs.sink(), virt_jobs.sink(), virt.share(), chores.sink(), net_jobs.sink(), video_jobs.sink(), true)
     e.network = svc.network()
     let last_meters = win.now()
     let last_ping = last_meters
@@ -346,7 +367,7 @@ priv fn to_network(n: net.Service, command: proto.Command, device_name: str) nee
     }
 }
 
-priv fn drop_job(move j: Job) needs { win.Os, std.Unsafe } {
+priv fn drop_job(move j: Job) needs { video.Os, std.Unsafe } {
     match move j {
         .Record { port, writer } => { writer.close(); release_port(move port) }
         .Play { port, reader } => { reader.close(); release_port(move port) }

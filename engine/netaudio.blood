@@ -1,5 +1,6 @@
-/// Sound to and from other devices. One task, every millisecond: encodes what the mixer's network buses
-/// put in their pipes into Opus and sends it, and decodes what arrived into the pipes of network strips.
+/// Sound and video to and from other devices. One task, every millisecond: encodes what the mixer's
+/// network buses put in their pipes into Opus and sends it, decodes what arrived into the pipes of network
+/// strips, and moves encoded video from captures to the network and from the network to viewers.
 /// The sender runs on the mixer's clock, so its pipe needs no bridge; the receiver's pipe goes through
 /// a clock bridge, which also absorbs network jitter.
 namespace engine
@@ -15,6 +16,29 @@ pub linear enum NetAudioJob {
     StopReceive { peer: str, stream: u32 }
     Send { peer: str, stream: u32, name: str, reader: mixer.PipeReader }
     StopSend { peer: str, stream: u32 }
+    SendVideo { peer: str, stream: u32, name: str, ctl: std.sync.Shared<SendCtl> }
+    StopVideo { peer: str, stream: u32 }
+    ShowVideo { peer: str, stream: u32, ctl: std.sync.Shared<ViewCtl> }
+    HideVideo { peer: str, stream: u32 }
+}
+
+priv linear struct VideoSender {
+    priv peer: str
+    priv stream: u32
+    priv ctl: std.sync.Shared<SendCtl>
+}
+
+priv linear struct VideoViewer {
+    priv peer: str
+    priv stream: u32
+    priv ctl: std.sync.Shared<ViewCtl>
+}
+
+priv linear struct Media {
+    priv senders: Vec<Sender>
+    priv receivers: Vec<Receiver>
+    priv video_out: Vec<VideoSender>
+    priv video_in: Vec<VideoViewer>
 }
 
 priv linear struct Sender {
@@ -33,9 +57,8 @@ priv linear struct Receiver {
     priv next_seq: Option<u32> = .None
 }
 
-pub fn net_audio_task(svc: net.Service, jobs: std.sync.Channel<NetAudioJob>, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock, mixer.Pacer, codec.Native, std.Log } {
-    let senders: Vec<Sender> = Vec.new_linear()
-    let receivers: Vec<Receiver> = Vec.new_linear()
+pub fn net_audio_task(svc: net.Service, jobs: std.sync.Channel<NetAudioJob>, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock, mixer.Pacer, codec.Native, video.Os, std.Log } {
+    let m = Media { senders: Vec.new_linear(), receivers: Vec.new_linear(), video_out: Vec.new_linear(), video_in: Vec.new_linear() }
     let pcm = Vec.filled(codec.MAX_FRAME * 2, 0.0f32)
     let packet = Vec.filled(codec.MAX_PACKET, 0u8)
     let next = mixer.Pacer.now_ns()
@@ -43,25 +66,86 @@ pub fn net_audio_task(svc: net.Service, jobs: std.sync.Channel<NetAudioJob>, sto
         loop {
             let got: Result<NetAudioJob, std.sync.TryRecvError> = jobs.try_recv()
             match move got {
-                .Ok(job) => take_job(svc, mut senders, mut receivers, move job)
+                .Ok(job) => take_job(svc, mut m, move job)
                 .Err(_) => break
             }
         }
         for f in svc.take_audio() {
-            for i in 0..receivers.len_linear() {
-                if receivers.view_linear()[i].peer == f.peer && receivers.view_linear()[i].stream == f.stream { receive(mut receivers[i], f, mut pcm) }
+            for i in 0..m.receivers.len_linear() {
+                if m.receivers.view_linear()[i].peer == f.peer && m.receivers.view_linear()[i].stream == f.stream { receive(mut m.receivers[i], f, mut pcm) }
             }
         }
-        for i in 0..senders.len_linear() { send(svc, mut senders[i], mut pcm, mut packet) }
+        for i in 0..m.senders.len_linear() { send(svc, mut m.senders[i], mut pcm, mut packet) }
+        move_video(svc, m)
         next += 1_000_000
         let now = mixer.Pacer.now_ns()
         if next < now { next = now } else { mixer.Pacer.sleep_until(next) }
     }
+    let Media { senders, receivers, video_out, video_in } = m
     senders.drain_with { move s => close_sender(move s) }
     receivers.drain_with { move r => close_receiver(move r) }
+    video_out.drain_with { move v => { let VideoSender { ctl, .. } = v; release_send(move ctl) } }
+    video_in.drain_with { move v => { let VideoViewer { ctl, .. } = v; release_view(move ctl) } }
 }
 
-priv fn take_job(svc: net.Service, mut senders: Vec<Sender>, mut receivers: Vec<Receiver>, move job: NetAudioJob) needs { std.sys.Net, std.sys.Clock, codec.Native, std.Log } {
+/// Frames from captures out, frames from the network to their viewers, and keyframe requests both ways.
+priv fn move_video(svc: net.Service, m: Media) needs { std.sys.Net, std.sys.Clock, video.Os } {
+    for v in m.video_out.view_linear() {
+        std.sync.Shared.with(v.ctl) { c =>
+            loop {
+                let got: Result<video.EncodedVideo, std.sync.TryRecvError> = c.frames.try_recv()
+                match got {
+                    .Ok(f) => { let _ = svc.send_video(v.peer, v.stream, video_frame(f)) }
+                    .Err(_) => break
+                }
+            }
+            if svc.take_keyframe_request(v.peer, v.stream) { c.capture.request_keyframe() }
+        }
+    }
+    for a in svc.take_video() {
+        for v in m.video_in.view_linear() {
+            if v.peer == a.peer && v.stream == a.frame.stream { std.sync.Shared.with(v.ctl) { c => { let _ = c.viewer.push(encoded_video(a.frame)) } } }
+        }
+    }
+    for v in m.video_in.view_linear() {
+        if std.sync.Shared.with(v.ctl, { c => c.viewer.take_keyframe_request() }) { svc.request_keyframe(v.peer, v.stream) }
+    }
+}
+
+priv fn take_job(svc: net.Service, mut m: Media, move job: NetAudioJob) needs { std.sys.Net, std.sys.Clock, codec.Native, video.Os, std.Log } {
+    match move job {
+        .SendVideo { peer, stream, name, ctl } => {
+            svc.open_video(peer, stream, name)
+            m.video_out.push_linear(VideoSender { peer, stream, ctl })
+        }
+        .StopVideo { peer, stream } => {
+            svc.close_video(peer, stream)
+            let all = m.video_out.view_linear()
+            for i in 0..all.len() {
+                if all[i].peer == peer && all[i].stream == stream {
+                    match m.video_out.try_remove(i) { .Some(v) => { let VideoSender { ctl, .. } = v; release_send(move ctl) }, .None => {} }
+                    break
+                }
+            }
+        }
+        .ShowVideo { peer, stream, ctl } => {
+            svc.watch_video(peer, stream)
+            m.video_in.push_linear(VideoViewer { peer, stream, ctl })
+        }
+        .HideVideo { peer, stream } => {
+            let all = m.video_in.view_linear()
+            for i in 0..all.len() {
+                if all[i].peer == peer && all[i].stream == stream {
+                    match m.video_in.try_remove(i) { .Some(v) => { let VideoViewer { ctl, .. } = v; release_view(move ctl) }, .None => {} }
+                    break
+                }
+            }
+        }
+        other => take_sound_job(svc, mut m.senders, mut m.receivers, move other)
+    }
+}
+
+priv fn take_sound_job(svc: net.Service, mut senders: Vec<Sender>, mut receivers: Vec<Receiver>, move job: NetAudioJob) needs { std.sys.Net, std.sys.Clock, codec.Native, video.Os, std.Log } {
     match move job {
         .Receive { peer, stream, writer } => {
             drop_receiver(mut receivers, peer, stream)
@@ -91,6 +175,7 @@ priv fn take_job(svc: net.Service, mut senders: Vec<Sender>, mut receivers: Vec<
             }
         }
         .StopSend { peer, stream } => drop_sender(svc, mut senders, peer, stream)
+        other => drop_net_job(move other)
     }
 }
 

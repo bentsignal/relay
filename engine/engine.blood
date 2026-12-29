@@ -14,7 +14,7 @@ pub linear enum Live {
     Network { peer: str, stream: u32, sending: bool }
 }
 
-pub fn Live.close(move l: Live) needs { win.Os, std.Unsafe } {
+pub fn Live.close(move l: Live) needs { video.Os, std.Unsafe } {
     match move l {
         .Nothing => {}
         .Device(d) => d.close()
@@ -54,6 +54,14 @@ pub linear struct Engine {
     priv virt_seen: proto.VirtualAudioState = .Unknown
     priv chores: std.sync.Sink<Chore>
     priv net_jobs: std.sync.Sink<NetAudioJob>
+    priv video_jobs: std.sync.Sink<VideoJob>
+    priv sending: Vec<VideoOut>
+    priv receiving: Vec<VideoIn>
+    priv next_video_stream: u32 = FIRST_VIDEO_STREAM
+    priv next_sources: u64 = 0
+    priv next_camera_check: u64 = 0
+    priv camera_ok: bool = false
+    priv camera_failed: bool = false
     /// The network service is open.
     priv net_on: bool
     priv installing: bool = false
@@ -83,16 +91,17 @@ pub linear struct Engine {
 }
 
 /// Nanoseconds on the performance counter.
-priv fn now_ns() -> u64 needs { win.Os } { win.now().to_u64() * 100 }
+priv fn now_ns() -> u64 needs { video.Os } { win.now().to_u64() * 100 }
 
-pub fn Engine.new(move cfg: Config, data: str, move graph: mixer.GraphHandle<mixer.NoProcessor>, move jobs: std.sync.Sink<Job>, move virt_jobs: std.sync.Sink<VirtJob>, move virt: std.sync.Shared<std.sync.Mutex<VirtShared>>, move chores: std.sync.Sink<Chore>, move net_jobs: std.sync.Sink<NetAudioJob>, net_on: bool) -> Engine needs { win.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
+pub fn Engine.new(move cfg: Config, data: str, move graph: mixer.GraphHandle<mixer.NoProcessor>, move jobs: std.sync.Sink<Job>, move virt_jobs: std.sync.Sink<VirtJob>, move virt: std.sync.Shared<std.sync.Mutex<VirtShared>>, move chores: std.sync.Sink<Chore>, move net_jobs: std.sync.Sink<NetAudioJob>, move video_jobs: std.sync.Sink<VideoJob>, net_on: bool) -> Engine needs { video.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
     let devices = list_devices()
     if !cfg.initialized { first_run_layout(mut cfg, devices) }
     let watcher: Option<win.Watcher> = try { .Some(win.Watcher.open()?) } catch { win.Error { .. } => .None }
     let installed = installed_version()
     let now = now_ns()
     let e = Engine {
-        cfg, data: data.clone(), graph, strips: Vec.new_linear(), buses: Vec.new_linear(), devices, watcher, jobs, virt_jobs, virt, chores, net_jobs, net_on
+        cfg, data: data.clone(), graph, strips: Vec.new_linear(), buses: Vec.new_linear(), devices, watcher, jobs, virt_jobs, virt, chores, net_jobs, net_on, video_jobs
+        sending: Vec.new_linear(), receiving: Vec.new_linear()
         installed: !installed.is_empty()
         next_update_check: now + 20_000_000_000
         started: now
@@ -106,8 +115,12 @@ pub fn Engine.new(move cfg: Config, data: str, move graph: mixer.GraphHandle<mix
 }
 
 /// Stops every stream and lets go of the graph. The mixer task closes the graph itself.
-pub fn Engine.close(move e: Engine) needs { win.Os, std.Unsafe } {
-    let Engine { graph, strips, buses, watcher, jobs, virt_jobs, virt, chores, net_jobs, .. } = e
+pub fn Engine.close(move e: Engine) needs { video.Os, std.Unsafe } {
+    e.end_video()
+    let Engine { graph, strips, buses, watcher, jobs, virt_jobs, virt, chores, net_jobs, video_jobs, sending, receiving, .. } = e
+    sending.drain_with { move s => { let VideoOut { ctl, .. } = s; release_send(move ctl) } }
+    receiving.drain_with { move r => { let VideoIn { ctl, .. } = r; release_view(move ctl) } }
+    video_jobs.release()
     strips.drain_with { move p => { let PortRt { live, .. } = p; live.close() } }
     buses.drain_with { move p => { let PortRt { live, .. } = p; live.close() } }
     graph.close()
@@ -122,7 +135,7 @@ pub fn Engine.close(move e: Engine) needs { win.Os, std.Unsafe } {
     std.sync.Shared.release_mutex(move virt)
 }
 
-pub fn list_devices() -> proto.Devices needs { win.Os, std.Unsafe } {
+pub fn list_devices() -> proto.Devices needs { video.Os, std.Unsafe } {
     let d = proto.Devices {}
     for x in win.endpoints(.Capture) { d.inputs.push(device_info(x)) }
     for x in win.endpoints(.Render) { d.outputs.push(device_info(x)) }
@@ -169,7 +182,7 @@ priv fn Engine.route_mask(e: Engine, routes: [u32]) -> u64 {
 
 priv fn Engine.virt_ready(e: Engine) -> bool { virt_state(e.virt) is .Ready }
 
-priv fn Engine.open_source(mut e: Engine, src: proto.Source, denoise: bool) -> (mixer.Source, Live, str) needs { win.Os, win.Opened, std.Unsafe, std.Log } {
+priv fn Engine.open_source(mut e: Engine, src: proto.Source, denoise: bool) -> (mixer.Source, Live, str) needs { video.Os, win.Opened, std.Unsafe, std.Log } {
     match src {
         .Device { key, .. } => from_record(open_record(e.jobs, .Capture, key, 0, denoise))
         .Loopback { key, .. } => from_record(open_record(e.jobs, .Loopback, key, 0, denoise))
@@ -209,7 +222,7 @@ priv fn from_record(move o: Opened<mixer.Source>) -> (mixer.Source, Live, str) n
     }
 }
 
-priv fn Engine.open_sink(mut e: Engine, bus: proto.Bus) -> (mixer.Sink, Live, str) needs { win.Os, std.Unsafe, std.Log } {
+priv fn Engine.open_sink(mut e: Engine, bus: proto.Bus) -> (mixer.Sink, Live, str) needs { video.Os, std.Unsafe, std.Log } {
     match bus.sink {
         .Device { key, .. } => match move open_play(e.jobs, key) {
             .Running { port, end } => (end, .Device(move port), "")
@@ -240,16 +253,18 @@ priv fn Engine.open_sink(mut e: Engine, bus: proto.Bus) -> (mixer.Sink, Live, st
 }
 
 /// Lets go of what feeds a port. A network port also tells the network task to stop.
-priv fn Engine.release(mut e: Engine, move l: Live) needs { win.Os, std.Unsafe } {
+priv fn Engine.release(mut e: Engine, move l: Live) needs { video.Os, std.Unsafe } {
     match move l {
-        .Network { peer, stream, sending } => {
-            let job: NetAudioJob = if sending { .StopSend { peer, stream } } else { .StopReceive { peer, stream } }
-            match move e.net_jobs.send(move job) {
-                .Ok(()) => {}
-                .Err(err) => drop_net_job(net_unsent(move err))
-            }
-        }
+        .Network { peer, stream, sending } => e.net_send(if sending { .StopSend { peer, stream } } else { .StopReceive { peer, stream } })
         other => other.close()
+    }
+}
+
+/// Hands the media task a job.
+pub fn Engine.net_send(mut e: Engine, move job: NetAudioJob) needs { video.Os } {
+    match move e.net_jobs.send(move job) {
+        .Ok(()) => {}
+        .Err(err) => drop_net_job(net_unsent(move err))
     }
 }
 
@@ -260,12 +275,13 @@ priv fn net_unsent(move err: std.sync.SendError<NetAudioJob>) -> NetAudioJob {
     }
 }
 
-pub fn drop_net_job(move j: NetAudioJob) {
+pub fn drop_net_job(move j: NetAudioJob) needs { video.Os } {
     match move j {
         .Receive { writer, .. } => writer.close()
         .Send { reader, .. } => reader.close()
-        .StopReceive { .. } => {}
-        .StopSend { .. } => {}
+        .SendVideo { ctl, .. } => release_send(move ctl)
+        .ShowVideo { ctl, .. } => release_view(move ctl)
+        .StopReceive { .. } | .StopSend { .. } | .StopVideo { .. } | .HideVideo { .. } => {}
     }
 }
 
@@ -289,7 +305,7 @@ priv fn port_status(live: Live, missing: str, why: str) -> proto.PortStatus {
     }
 }
 
-priv fn Engine.build_bus(mut e: Engine, id: u32) needs { win.Os, std.Unsafe, std.Log } {
+priv fn Engine.build_bus(mut e: Engine, id: u32) needs { video.Os, std.Unsafe, std.Log } {
     let .Some(bi) = e.bus_index(id) else { return }
     let bus = e.cfg.mixer.buses[bi].clone()
     let old = take_port(mut e.buses, id)
@@ -312,7 +328,7 @@ priv fn Engine.build_bus(mut e: Engine, id: u32) needs { win.Os, std.Unsafe, std
     e.cfg.mixer.buses[bi].status = status
 }
 
-priv fn Engine.build_strip(mut e: Engine, id: u32) needs { win.Os, win.Opened, std.Unsafe, std.Log } {
+priv fn Engine.build_strip(mut e: Engine, id: u32) needs { video.Os, win.Opened, std.Unsafe, std.Log } {
     let .Some(si) = e.strip_index(id) else { return }
     let strip = e.cfg.mixer.strips[si].clone()
     let old = take_port(mut e.strips, id)
@@ -356,7 +372,7 @@ priv fn Engine.slot_of_bus(e: Engine, id: u32) -> Option<u64> {
     .None
 }
 
-priv fn Engine.rebuild_all(mut e: Engine) needs { win.Os, win.Opened, std.Unsafe, std.Log } {
+priv fn Engine.rebuild_all(mut e: Engine) needs { video.Os, win.Opened, std.Unsafe, std.Log } {
     let bus_ids: Vec<u32> = []
     for b in e.cfg.mixer.buses { bus_ids.push(b.id) }
     for id in bus_ids { e.build_bus(id) }
@@ -386,7 +402,7 @@ pub fn Engine.notice(mut e: Engine, text: str, error: bool) { e.notices.push((te
 
 // ------------------------------------------------------------------ Commands
 
-pub fn Engine.handle(mut e: Engine, cmd: proto.Command) needs { win.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
+pub fn Engine.handle(mut e: Engine, cmd: proto.Command) needs { video.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
     match cmd {
         .AddStrip { source } => {
             // To the first bus, unless that would play an output's own sound back into it.
@@ -556,8 +572,17 @@ pub fn Engine.handle(mut e: Engine, cmd: proto.Command) needs { win.Os, win.Open
             e.cfg.peers.retain { p => p.id != peer }
             e.changed()
         }
-        // Connecting, pairing and the service's settings are seen to by `serve`, which has the service;
-        // video comes next.
+        .StartVideo { source, peer, with_audio } => e.start_video(source, peer, with_audio)
+        .StopVideo { id } => e.stop_video(id)
+        .WatchVideo { peer, stream } => {
+            let name = ""
+            for p in e.network.peers {
+                if p.id == peer { for s in p.incoming { if s.id == stream { name = s.name.clone() } } }
+            }
+            e.watch_video(peer, stream, name)
+        }
+        // Connecting, pairing and the service's settings are seen to by `serve`, which has the service.
+        // The viewer's own button makes it the Relay Camera.
         _ => {}
     }
 }
@@ -577,7 +602,7 @@ priv fn Engine.set_denoise(mut e: Engine, id: u32, on: bool) {
 
 // ------------------------------------------------------------------ Default devices
 
-priv fn Engine.restore_hardware_defaults(mut e: Engine) needs { win.Os, std.Unsafe } {
+priv fn Engine.restore_hardware_defaults(mut e: Engine) needs { video.Os, std.Unsafe } {
     for b in e.cfg.mixer.buses {
         if b.sink is .Device { key, .. } { let _ = try { win.set_default(key)?; true } catch { win.Error { .. } => false }; break }
     }
@@ -588,7 +613,7 @@ priv fn Engine.restore_hardware_defaults(mut e: Engine) needs { win.Os, std.Unsa
 
 /// Makes Relay's devices Windows' defaults, once they are there. They pass sound through untouched: full
 /// volume and no Windows effects; Relay's faders set the level.
-priv fn Engine.apply_relay_defaults(mut e: Engine) needs { win.Os, std.Unsafe, std.Log } {
+priv fn Engine.apply_relay_defaults(mut e: Engine) needs { video.Os, std.Unsafe, std.Log } {
     if e.defaults_applied || !e.cfg.relay_default || !e.virt_ready() { return }
     let out = ""
     let inp = ""
@@ -609,7 +634,7 @@ priv fn Engine.apply_relay_defaults(mut e: Engine) needs { win.Os, std.Unsafe, s
 // ------------------------------------------------------------------ Housekeeping
 
 /// About every half second: devices, failed ports, virtual devices, programs, load, updates.
-pub fn Engine.tick(mut e: Engine) needs { win.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
+pub fn Engine.tick(mut e: Engine) needs { video.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
     e.ticks += 1
     let now = now_ns()
     let virt = virt_state(e.virt)
@@ -681,6 +706,7 @@ pub fn Engine.tick(mut e: Engine) needs { win.Os, win.Opened, std.Unsafe, std.sy
         e.next_update_check = now + CHECK_EVERY_MS * 1_000_000
         let _ = e.chores.send(.Update { channel: e.cfg.channel, changed_channel: false })
     }
+    e.tick_video(now)
     if e.net_on && e.cfg.network_enabled && now >= e.next_firewall_check {
         e.next_firewall_check = now + 60_000_000_000
         let _ = e.chores.send(.CheckFirewall)
@@ -701,6 +727,10 @@ pub fn Engine.on_chore(mut e: Engine, done: ChoreDone) {
         }
         .Firewall { blocked } => e.network.firewall_blocked = blocked
         .Update { state } => e.update.state = state.clone()
+        .Camera { ok, failed } => {
+            e.camera_ok = ok
+            e.camera_failed = failed
+        }
         .Ready { version, package } => {
             e.update_package = package.clone()
             e.update.state = .Ready { version: version.clone() }
@@ -722,13 +752,13 @@ priv fn Engine.sink_display_name(e: Engine, sink: proto.Sink) -> str {
     }
 }
 
-priv fn Engine.peer_name(e: Engine, id: str) -> str {
+pub fn Engine.peer_name(e: Engine, id: str) -> str {
     for p in e.network.peers { if p.id == id { return p.name.clone() } }
     ""
 }
 
 /// What the network service reported, besides a new snapshot.
-pub fn Engine.on_net_event(mut e: Engine, ev: net.Event) needs { win.Os, win.Opened, std.Unsafe, std.Log } {
+pub fn Engine.on_net_event(mut e: Engine, ev: net.Event) needs { video.Os, win.Opened, std.Unsafe, std.Log } {
     match ev {
         .Paired { id, name, key } => {
             let addrs: Vec<str> = []
@@ -749,8 +779,12 @@ pub fn Engine.on_net_event(mut e: Engine, ev: net.Event) needs { win.Os, win.Ope
             e.cfg.peers.retain { p => p.id != id }
             e.changed()
         }
+        .StreamEnded { peer, stream } => e.drop_viewer(peer, stream)
         .IncomingStream { peer, stream, kind, name } => {
-            if kind != .Audio { return }
+            if kind == .Video {
+                e.watch_video(peer, stream, name)
+                return
+            }
             for s in e.cfg.mixer.strips {
                 if s.source is .Network { peer: p, stream: st } { if p == peer && st == stream { return } }
             }
@@ -810,7 +844,7 @@ pub fn Engine.meters(e: Engine) -> proto.Meters {
     m
 }
 
-pub fn Engine.state(e: Engine) -> proto.EngineState needs { win.Os } {
+pub fn Engine.state(e: Engine) -> proto.EngineState needs { video.Os } {
     let network = e.network.clone()
     network.this_name = e.cfg.device_name.clone()
     network.enabled = e.cfg.network_enabled
@@ -832,7 +866,7 @@ pub fn Engine.state(e: Engine) -> proto.EngineState needs { win.Os } {
         apps: e.apps.clone()
         virtual_audio: proto.VirtualAudio { state: virt, is_default: e.cfg.relay_default && e.defaults_applied }
         network
-        video: e.video.clone()
+        video: e.video_state()
         update: e.update.clone()
         engine: proto.EngineHealth {
             cpu_pct: e.cpu_pct

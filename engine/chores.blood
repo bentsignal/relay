@@ -8,6 +8,8 @@ pub enum Chore {
     CheckFirewall
     /// Looks for an update and downloads it.
     Update { channel: proto.Channel, changed_channel: bool }
+    /// Sees that the Relay Camera is there for this user.
+    CheckCamera
 }
 
 pub enum ChoreDone {
@@ -16,15 +18,21 @@ pub enum ChoreDone {
     Update { state: proto.UpdateState }
     /// An update is downloaded and checked; `install(package)` applies it.
     Ready { version: str, package: str }
+    /// The Relay Camera can be used; `failed` when setting it up went wrong.
+    Camera { ok: bool, failed: bool }
 }
 
-pub fn chore_worker(chores: std.sync.Channel<Chore>, done: std.sync.Channel<ChoreDone>) needs { win.Os, win.Spawn, std.Unsafe, std.sys.Fs, std.Log } {
+pub fn chore_worker(chores: std.sync.Channel<Chore>, done: std.sync.Channel<ChoreDone>) needs { video.Os, win.Spawn, std.Unsafe, std.sys.Fs, std.Log } {
     loop {
         let chore: Chore = try { chores.recv()? } catch { std.sync.ChannelClosed {} => return }
         let _ = match chore {
             .Setup => done.send(setup())
             .CheckFirewall => done.send(.Firewall { blocked: firewall_blocked() })
             .Update { channel, changed_channel } => update(channel, changed_channel, done)
+            .CheckCamera => {
+                let (ok, failed) = check_camera()
+                done.send(.Camera { ok, failed })
+            }
         }
     }
 }
