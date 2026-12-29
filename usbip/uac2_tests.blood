@@ -98,3 +98,58 @@ test "configuration and alternate settings" {
     assert st == UsbState { configuration: 1 }
     assert control(d, mut st, Setup { request_type: 0x00, request: 0x09, value: 2, index: 0, length: 0 }) == .Stall
 }
+
+test "a speaker-only or microphone-only device has two interfaces" {
+    let speaker = Descriptors.new(Identity { capture: false, ..test_identity() })
+    let mic = Descriptors.new(Identity { playback: false, ..test_identity() })
+    for d in [speaker.clone(), mic.clone()] {
+        assert d.interfaces() == 2
+        assert le_u16(d.config, 2).to_u64() == d.config.len()
+        let items = walk(d.config)
+        let alts: u64 = 0
+        let eps: u64 = 0
+        for (t, _) in items {
+            if t == 4 { alts += 1 }
+            if t == 5 { eps += 1 }
+        }
+        assert alts == 3 && eps == 1
+    }
+    assert speaker.playback_if == 1 && speaker.capture_if == NO_INTERFACE
+    assert mic.capture_if == 1 && mic.playback_if == NO_INTERFACE
+    // The interface association covers both.
+    assert speaker.config[9 + 3] == 2
+}
+
+test "a microphone-only device streams on interface 1" {
+    let d = Descriptors.new(Identity { playback: false, ..test_identity() })
+    let st = UsbState {}
+    let _ = control(d, mut st, Setup { request_type: 0, request: 0x09, value: 1, index: 0, length: 0 })
+    assert control(d, mut st, Setup { request_type: 0x01, request: 0x0B, value: 1, index: 1, length: 0 }) == .Ack
+    assert st.capture_alt == 1 && st.playback_alt == 0
+    assert control(d, mut st, Setup { request_type: 0x01, request: 0x0B, value: 1, index: 2, length: 0 }) == .Stall
+}
+
+test "an identity survives its cell" {
+    let id = Identity { product: "Relay Mic ünï", serial: "RELAY-M-1", product_id: 3, playback: false }
+    let c = IdentityCell.new(.Some(id.clone()))
+    assert c.load() == .Some(id)
+    c.store(.None)
+    assert c.load() is .None
+    let long = Identity { product: std.text.repeat("é", 400), serial: "S", product_id: 2 }
+    c.store(.Some(long))
+    let .Some(back) = c.load() else { assert false; return }
+    assert back.product.len() <= 480 && back.product.len() % 2 == 0 && back.serial == "S"
+}
+
+test "empty slots aren't listed or imported" {
+    let va = VirtualAudio.slots(DEFAULT_PORT, 3, .None)
+    va.devices[1].set_identity(.Some(Identity { product: "Relay Speakers", serial: "S1", product_id: 2, capture: false }))
+    let b = va.devlist()
+    let v = b.view_of()
+    // Header, then a count of one.
+    assert be_u32(v, 8) == 1
+    // The record names bus 1-2 and two interfaces.
+    assert v[12 + 256] == '1' && v[12 + 258] == '2'
+    assert v[12 + 256 + 32 + 23] == 2
+    assert va.devices[1].present() && !va.devices[0].present()
+}

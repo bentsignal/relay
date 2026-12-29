@@ -2,8 +2,9 @@
 ///
 /// Each device is a user-mode USB Audio 2.0 device served over USB/IP on loopback and attached
 /// through the Microsoft-signed usbip-win2 virtual host controller. Windows' own USB audio driver
-/// then exposes a "Relay" speaker and a "Line (Relay)" input. No custom kernel driver is
-/// involved.
+/// then exposes its speaker ("Speakers (<product>)"), its line input ("Line (<product>)"), or
+/// both. No custom kernel driver is involved. Devices can also be slots that are given an
+/// identity and plugged in while the server runs (`VirtualAudio.slots`).
 ///
 /// The engine runs it like this (`serve.blood` is a complete example):
 ///
@@ -45,6 +46,14 @@ pub struct VirtualAudio {
 pub fn VirtualAudio.new(port: u16, identities: Vec<Identity>, move client: Option<str>) -> VirtualAudio {
     let devices: Vec<Device> = []
     for i in 0..identities.len() { devices.push(Device.new(i, identities[i])) }
+    VirtualAudio { port, devices, client, stopping: Atomic.new(false), attached: Atomic.new(0u64) }
+}
+
+/// `count` empty slots, to be given identities (`Device.set_identity`) and plugged in one at a time
+/// (`plug`, `unplug`) while the server runs.
+pub fn VirtualAudio.slots(port: u16, count: u64, move client: Option<str>) -> VirtualAudio {
+    let devices: Vec<Device> = []
+    for i in 0..count { devices.push(Device.slot(i, .None)) }
     VirtualAudio { port, devices, client, stopping: Atomic.new(false), attached: Atomic.new(0u64) }
 }
 
@@ -124,18 +133,47 @@ priv fn VirtualAudio.note_attached(va: VirtualAudio, port: u8) {
 
 /// Plugs every device in. Detaches stale attachments of our server from a previous run first.
 pub fn VirtualAudio.attach_all(va: VirtualAudio) needs { std.sys.Process, std.sys.Clock, std.Log } fails { AttachError } {
+    va.prepare()?
+    for i in 0..va.devices.len() { if va.devices[i].present() { va.plug(i)? } }
+}
+
+/// Before the first `plug`: ends what a previous run left plugged in or retrying.
+pub fn VirtualAudio.prepare(va: VirtualAudio) needs { std.sys.Process, std.sys.Clock, std.Log } fails { AttachError } {
     let .Some(client) = va.client else { fail AttachError { why: "usbip client not found" } }
     stop_reattach_attempts(client)
     for stale in our_ports(client, va.port) { quiet_detach(client, stale) }
     // A reconnect left over from a previous run may plug a device in by itself.
     std.sys.Clock.sleep(std.time.millis(300))
-    for i in 0..va.devices.len() { va.attach_one(client, va.devices[i])? }
-    for p in our_ports(client, va.port) { va.note_attached(p) }
+}
+
+/// Plugs device `index` in.
+pub fn VirtualAudio.plug(va: VirtualAudio, index: u64) needs { std.sys.Process, std.sys.Clock, std.Log } fails { AttachError } {
+    let .Some(client) = va.client else { fail AttachError { why: "usbip client not found" } }
+    va.attach_one(client, va.devices[index])?
+}
+
+/// Unplugs device `index` and waits, up to 3 s, for Windows to let go of it.
+pub fn VirtualAudio.unplug(va: VirtualAudio, index: u64) needs { std.sys.Process, std.sys.Clock, std.Log } {
+    let .Some(client) = va.client else { return }
+    let d = va.devices[index]
+    match d.hub_port() {
+        .Some(p) => {
+            quiet_detach(client, p)
+            if p < 64 { let _ = va.attached.fetch_and(!(1u64 << p), .Relaxed) }
+            d.set_hub_port(.None)
+        }
+        .None => {}
+    }
+    let t = std.sys.Clock.now()
+    while d.stats.connected.load(.Relaxed) && std.sys.Clock.now() - t < 3_000_000_000 {
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
 }
 
 priv fn VirtualAudio.attach_one(va: VirtualAudio, client: str, d: Device) needs { std.sys.Process, std.sys.Clock, std.Log } fails { AttachError } {
     if d.stats.connected.load(.Relaxed) {
         std.Log.log(.Info, "usbip", "virtual device ${d.busid} already attached")
+        va.adopt(client, d)
         return
     }
     let r = try { Result<u8, str>.Ok(attach(client, va.port, d.busid)?) } catch { AttachError { why } => Result<u8, str>.Err(why) }
@@ -143,6 +181,7 @@ priv fn VirtualAudio.attach_one(va: VirtualAudio, client: str, d: Device) needs 
         .Ok(port) => {
             std.Log.log(.Info, "usbip", "virtual device ${d.busid} attached at port $port")
             va.note_attached(port)
+            d.set_hub_port(.Some(port))
         }
         .Err(why) => {
             // The import may have been taken by that leftover reconnect.
@@ -152,13 +191,25 @@ priv fn VirtualAudio.attach_one(va: VirtualAudio, client: str, d: Device) needs 
             }
             if !d.stats.connected.load(.Relaxed) { fail AttachError { why } }
             std.Log.log(.Info, "usbip", "virtual device ${d.busid} attached by an earlier request")
+            va.adopt(client, d)
         }
     }
 }
 
-/// Unplugs every device `attach_all` plugged in.
+/// Finds the hub port of a device something else plugged in, so it can be unplugged.
+priv fn VirtualAudio.adopt(va: VirtualAudio, client: str, d: Device) needs { std.sys.Process } {
+    for (port, busid) in our_imports(client, va.port) {
+        if busid == d.busid {
+            va.note_attached(port)
+            d.set_hub_port(.Some(port))
+        }
+    }
+}
+
+/// Unplugs every device `attach_all` or `plug` plugged in.
 pub fn VirtualAudio.detach_all(va: VirtualAudio) needs { std.sys.Process, std.Log } {
     let .Some(client) = va.client else { return }
+    for d in va.devices { d.set_hub_port(.None) }
     let ports = va.attached.swap(0, .Relaxed)
     for p in 0..64 {
         if ports >> p & 1 == 1 { quiet_detach(client, p.to_u8()) }

@@ -51,7 +51,7 @@ test "a GET_DESCRIPTOR is answered at once" {
         assert be_u32(b, 0) == RET_SUBMIT && be_u32(b, 4) == 7
         assert be_u32(b, 20) == 0 && be_u32(b, 24) == 18
         assert be_u32(b, 32) == NO_ISO
-        assert b.view_range(48, 66) == d.desc.device
+        assert b.view_range(48, 66) == d.desc().device
     }
 }
 

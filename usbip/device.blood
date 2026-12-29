@@ -52,10 +52,10 @@ priv fn DeviceStats.new() -> DeviceStats {
 }
 
 pub struct Device {
-    pub name: str
     pub busid: str
     pub number: u32
-    pub desc: Descriptors
+    /// What the device is, or none while the slot is empty. Change it only while it is unplugged.
+    priv ident: IdentityCell
     /// Apps -> Relay: the device writes what apps play, the engine reads it.
     pub playback: Ring
     /// Relay -> apps: the engine writes what the line input records, the device reads it.
@@ -68,15 +68,19 @@ pub struct Device {
     /// Exactly one import may be active at a time.
     priv claimed: Atomic<bool>
     priv flush_capture: Atomic<bool>
+    /// The hub port we plugged it into, plus one; 0 when we didn't.
+    priv hub_port: Atomic<u32>
 }
 
 /// Device `index` (from 0) is bus ID `1-<index + 1>`. Each ring holds half a second.
-pub fn Device.new(index: u64, id: Identity) -> Device {
+pub fn Device.new(index: u64, id: Identity) -> Device { Device.slot(index, .Some(id.clone())) }
+
+/// Device `index`, or an empty slot for one: not listed and not importable until it has an identity.
+pub fn Device.slot(index: u64, id: Option<Identity>) -> Device {
     Device {
-        name: id.product.clone()
         busid: "1-${index + 1}"
         number: (index + 1).to_u32()
-        desc: Descriptors.new(id)
+        ident: IdentityCell.new(id)
         playback: Ring.new(RATE, RATE.to_u64() / 2)
         capture: Ring.new(RATE, RATE.to_u64() / 2)
         stats: DeviceStats.new()
@@ -85,7 +89,30 @@ pub fn Device.new(index: u64, id: Identity) -> Device {
         capture_alt: Atomic.new(0u8)
         claimed: Atomic.new(false)
         flush_capture: Atomic.new(true)
+        hub_port: Atomic.new(0u32)
     }
+}
+
+pub fn Device.identity(d: Device) -> Option<Identity> { d.ident.load() }
+
+pub fn Device.present(d: Device) -> bool { d.ident.load() is .Some(_) }
+
+/// Its descriptors; an empty slot answers with a placeholder's.
+pub fn Device.desc(d: Device) -> Descriptors {
+    Descriptors.new(d.ident.load() ?? Identity { product: "Relay", serial: "RELAY-EMPTY", product_id: 1 })
+}
+
+/// Gives the slot a new identity, or empties it. Unplug it first.
+pub fn Device.set_identity(d: Device, id: Option<Identity>) { d.ident.store(id) }
+
+/// The hub port it was plugged into by us.
+pub fn Device.hub_port(d: Device) -> Option<u8> {
+    let p = d.hub_port.load(.Relaxed)
+    if p == 0 { .None } else { .Some((p - 1).to_u8()) }
+}
+
+pub fn Device.set_hub_port(d: Device, port: Option<u8>) {
+    d.hub_port.store(match port { .Some(p) => p.to_u32() + 1, .None => 0 }, .Relaxed)
 }
 
 pub fn Device.usb(d: Device) -> UsbState {
@@ -178,7 +205,7 @@ priv fn Device.control_urb(d: Device, sub: Submit) -> std.bytes.Bytes needs { st
     let setup = Setup.parse(sub.setup)
     let prev = d.usb()
     let st = prev
-    let result = control(d.desc, mut st, setup)
+    let result = control(d.desc(), mut st, setup)
     d.set_usb(st)
     if st.playback_alt != prev.playback_alt || st.capture_alt != prev.capture_alt {
         std.Log.log(.Info, "usbip", "interface change: playback ${st.playback_alt}, capture ${st.capture_alt}")

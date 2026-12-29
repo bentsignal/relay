@@ -105,12 +105,18 @@ priv fn until_nul(b: [u8]) -> str {
 pub fn VirtualAudio.devlist(va: VirtualAudio) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     op_header(mut out, OP_REP_DEVLIST, 0)
-    out.push_u32_be(va.devices.len().to_u32())
+    // Empty slots aren't listed.
+    let descs: Vec<(u64, Descriptors)> = []
     for i in 0..va.devices.len() {
-        write_device(mut out, va.devices[i])
-        for (class, sub) in [(1u8, 1u8), (1, 2), (1, 2)] {
-            out.push_byte(class)
-            out.push_byte(sub)
+        if va.devices[i].identity() is .Some(id) { descs.push((i, Descriptors.new(id))) }
+    }
+    out.push_u32_be(descs.len().to_u32())
+    for (i, desc) in descs {
+        write_record(mut out, va.devices[i], desc)
+        for k in 0..desc.interfaces() {
+            // Audio control, then audio streaming.
+            out.push_byte(1)
+            out.push_byte(if k == 0 { 1 } else { 2 })
             out.push_byte(0x20)
             out.push_byte(0)
         }
@@ -119,8 +125,10 @@ pub fn VirtualAudio.devlist(va: VirtualAudio) -> std.bytes.Bytes {
 }
 
 /// The device record both OP_REP_DEVLIST and OP_REP_IMPORT carry.
-pub fn write_device(mut out: std.bytes.Bytes, d: Device) {
-    let dd = d.desc.device
+pub fn write_device(mut out: std.bytes.Bytes, d: Device) { write_record(mut out, d, d.desc()) }
+
+priv fn write_record(mut out: std.bytes.Bytes, d: Device, desc: Descriptors) {
+    let dd = desc.device
     fixed_str(mut out, "/sys/devices/platform/relay/${d.busid}", 256)
     fixed_str(mut out, d.busid, 32)
     out.push_u32_be(1)
@@ -128,14 +136,14 @@ pub fn write_device(mut out: std.bytes.Bytes, d: Device) {
     out.push_u32_be(SPEED_FULL)
     // idVendor, idProduct, bcdDevice (the descriptor stores them little-endian).
     for off in [8u64, 10, 12] { out.push_u16_be(le_u16(dd, off)) }
-    for b in [dd[4], dd[5], dd[6], 1, dd[17], 3] { out.push_byte(b) }
+    for b in [dd[4], dd[5], dd[6], 1, dd[17], desc.interfaces()] { out.push_byte(b) }
 }
 
 priv fn VirtualAudio.import(va: VirtualAudio, fd: std.os.Fd, mut r: Inbox, busid: str) needs { std.sys.Net, std.sys.Clock, std.Log, std.tasks.Tasks } fails { std.sys.IoError } {
     let refused = std.bytes.Bytes.new()
     op_header(mut refused, OP_REP_IMPORT, 1)
     let found: Option<u64> = .None
-    for i in 0..va.devices.len() { if va.devices[i].busid == busid { found = .Some(i) } }
+    for i in 0..va.devices.len() { if va.devices[i].busid == busid && va.devices[i].present() { found = .Some(i) } }
     let .Some(i) = found else {
         std.sys.Net.send(fd, refused)?
         return

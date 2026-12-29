@@ -1,6 +1,7 @@
-/// A full-speed USB Audio Class 2.0 device with one stereo playback path (host -> device, what
-/// apps send to "Relay") and one stereo capture path (device -> host, "Line (Relay)"). Windows
-/// binds its in-box usbaudio2.sys class driver to it.
+/// A full-speed USB Audio Class 2.0 device with a stereo playback path (host -> device, what apps
+/// play to it), a stereo capture path (device -> host, what apps record from it), or both. Windows
+/// binds its in-box usbaudio2.sys class driver to it and names each endpoint after the terminal
+/// type and the product string: "Speakers (<product>)", "Line (<product>)".
 namespace usbip
 
 pub const RATE: u32 = 48_000
@@ -45,6 +46,9 @@ pub struct Identity {
     pub product_id: u16
     /// See `LINE_TERMINAL`; `mic_terminal_type` reads the development override.
     pub mic_terminal: u16 = LINE_TERMINAL
+    /// The sides it has: a speaker only, a microphone only, or both.
+    pub playback: bool = true
+    pub capture: bool = true
 }
 
 /// `LINE_TERMINAL`, or the hex value in `RELAY_MIC_TERMINAL` (development only).
@@ -70,7 +74,15 @@ pub struct Descriptors {
     pub device: Vec<u8>
     pub config: Vec<u8>
     pub strings: Vec<Vec<u8>>
+    /// The streaming interfaces' numbers; `NO_INTERFACE` for a side the device doesn't have.
+    pub playback_if: u8 = NO_INTERFACE
+    pub capture_if: u8 = NO_INTERFACE
 }
+
+pub const NO_INTERFACE: u8 = 0xff
+
+/// How many interfaces the configuration has.
+pub fn Descriptors.interfaces(d: Descriptors) -> u8 { d.config[4] }
 
 priv fn push_all(mut v: Vec<u8>, bytes: [u8]) { for b in bytes { v.push(b) } }
 
@@ -118,29 +130,39 @@ pub fn Descriptors.new(id: Identity) -> Descriptors {
     // bcdDevice 1.00; iManufacturer, iProduct, iSerial, bNumConfigurations
     push_all(mut device, [0x00, 0x01, 1, 2, 3, 1])
 
+    // Interface 0 controls; the streaming ones follow, playback first.
+    let next: u8 = 1
+    let playback_if = NO_INTERFACE
+    let capture_if = NO_INTERFACE
+    if id.playback { playback_if = next; next += 1 }
+    if id.capture { capture_if = next; next += 1 }
     let c: Vec<u8> = []
     // Configuration header, wTotalLength patched below.
-    push_all(mut c, [9, 2, 0, 0, 3, 1, 0, 0x80, 50])
-    // Interface association: interfaces 0..2 form one audio function.
-    push_all(mut c, [8, 11, 0, 3, 1, 0, 0x20, 2])
+    push_all(mut c, [9, 2, 0, 0, next, 1, 0, 0x80, 50])
+    // Interface association: every interface forms one audio function.
+    push_all(mut c, [8, 11, 0, next, 1, 0, 0x20, 2])
     // Interface 0: AudioControl.
     push_all(mut c, [9, 4, IF_CONTROL, 0, 0, 1, 1, 0x20, 2])
     let ac_start = c.len()
     // Header, bcdADC 2.0, category I/O box; then the internal fixed clock.
     push_all(mut c, [9, 0x24, 1, 0x00, 0x02, 0x08, 0, 0, 0])
     push_all(mut c, [8, 0x24, 0x0A, CLOCK_ID, 0x01, 0x05, 0, 0])
-    input_terminal(mut c, IT_USB, 0x0101, 0)
-    output_terminal(mut c, OT_SPEAKER, 0x0301, IT_USB, 4)
-    input_terminal(mut c, IT_MIC, id.mic_terminal, 5)
-    output_terminal(mut c, OT_USB, 0x0101, IT_MIC, 0)
+    if id.playback {
+        input_terminal(mut c, IT_USB, 0x0101, 0)
+        output_terminal(mut c, OT_SPEAKER, 0x0301, IT_USB, 4)
+    }
+    if id.capture {
+        input_terminal(mut c, IT_MIC, id.mic_terminal, 5)
+        output_terminal(mut c, OT_USB, 0x0101, IT_MIC, 0)
+    }
     let ac_len = (c.len() - ac_start).to_u16()
     c[ac_start + 6] = (ac_len & 0xff).to_u8()
     c[ac_start + 7] = (ac_len >> 8).to_u8()
 
-    // Interface 1: playback, isochronous adaptive OUT.
-    streaming(mut c, IF_PLAYBACK, IT_USB, EP_OUT.to_u8(), 0x09, OUT_MAX_PACKET)
-    // Interface 2: capture, isochronous asynchronous IN.
-    streaming(mut c, IF_CAPTURE, OT_USB, 0x80 | EP_IN.to_u8(), 0x05, IN_MAX_PACKET)
+    // Playback: isochronous adaptive OUT.
+    if id.playback { streaming(mut c, playback_if, IT_USB, EP_OUT.to_u8(), 0x09, OUT_MAX_PACKET) }
+    // Capture: isochronous asynchronous IN.
+    if id.capture { streaming(mut c, capture_if, OT_USB, 0x80 | EP_IN.to_u8(), 0x05, IN_MAX_PACKET) }
 
     let total = c.len().to_u16()
     c[2] = (total & 0xff).to_u8()
@@ -154,7 +176,7 @@ pub fn Descriptors.new(id: Identity) -> Descriptors {
         string_desc(id.product)
         string_desc("${id.product} Mic")
     ]
-    Descriptors { device, config: c, strings }
+    Descriptors { device, config: c, strings, playback_if, capture_if }
 }
 
 @derive(Copy, Eq, Show)
@@ -256,9 +278,9 @@ priv fn standard(desc: Descriptors, mut st: UsbState, s: Setup) -> ControlResult
             let alt = (s.value & 0xff).to_u8()
             if st.configuration != 1 || alt > 1 { return .Stall }
             if iface == IF_CONTROL && alt == 0 {
-            } else if iface == IF_PLAYBACK {
+            } else if iface == desc.playback_if {
                 st.playback_alt = alt
-            } else if iface == IF_CAPTURE {
+            } else if iface == desc.capture_if {
                 st.capture_alt = alt
             } else {
                 return .Stall
@@ -268,7 +290,7 @@ priv fn standard(desc: Descriptors, mut st: UsbState, s: Setup) -> ControlResult
         // GET_INTERFACE
         0x0A => {
             let iface = (s.index & 0xff).to_u8()
-            let alt = if iface == IF_CONTROL { 0 } else if iface == IF_PLAYBACK { st.playback_alt } else if iface == IF_CAPTURE { st.capture_alt } else { return .Stall }
+            let alt = if iface == IF_CONTROL { 0 } else if iface == desc.playback_if { st.playback_alt } else if iface == desc.capture_if { st.capture_alt } else { return .Stall }
             trunc([alt], s.length)
         }
         // GET_STATUS

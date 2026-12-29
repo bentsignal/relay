@@ -103,8 +103,15 @@ pub fn detach(client: str, port: u8) needs { std.sys.Process } fails { AttachErr
 
 /// Ports imported from our server, from `usbip port` output.
 pub fn parse_ports(text: str, tcp_port: u16) -> Vec<u8> {
-    let needle = "127.0.0.1:$tcp_port"
     let ports: Vec<u8> = []
+    for (p, _) in parse_imports(text, tcp_port) { ports.push(p) }
+    ports
+}
+
+/// Each port imported from our server and the bus ID it imported, from `usbip port` output.
+pub fn parse_imports(text: str, tcp_port: u16) -> Vec<(u8, str)> {
+    let needle = "127.0.0.1:$tcp_port"
+    let found: Vec<(u8, str)> = []
     let current: Option<u8> = .None
     for line in text.lines() {
         let l = line.trim()
@@ -119,15 +126,26 @@ pub fn parse_ports(text: str, tcp_port: u16) -> Vec<u8> {
             }
             current = if digits > 0 && n <= 255 { .Some(n.to_u8()) } else { .None }
         }
-        if l.contains(needle) && current is .Some(p) { ports.push(p) }
+        if l.contains(needle) && current is .Some(p) {
+            // "... -> usbip://127.0.0.1:3250/1-2": the bus ID follows the last slash.
+            let cut = l.len()
+            while cut > 0 && l.byte(cut - 1) != '/' { cut -= 1 }
+            found.push((p, l[cut..].clone()))
+        }
     }
-    ports
+    found
 }
 
 /// Ports currently imported from our server, from `usbip port`.
 pub fn our_ports(client: str, tcp_port: u16) -> Vec<u8> needs { std.sys.Process } {
     let .Some(out) = run(client, ["port"]) else { return [] }
     parse_ports(out.stdout, tcp_port)
+}
+
+/// Ports currently imported from our server, with their bus IDs.
+pub fn our_imports(client: str, tcp_port: u16) -> Vec<(u8, str)> needs { std.sys.Process } {
+    let .Some(out) = run(client, ["port"]) else { return [] }
+    parse_imports(out.stdout, tcp_port)
 }
 
 /// Cancels pending automatic re-attach attempts. usbip-win2 starts one when an attached

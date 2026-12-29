@@ -79,7 +79,7 @@ priv fn client_script(va: VirtualAudio, port: u16) needs { std.sys.Net, std.sys.
 
     // Enumeration and streaming setup.
     let d = control_urb(c, 1, [0x80, 0x06, 0x00, 0x01, 0, 0, 18, 0], 18)?
-    assert d.view_range(48, 66) == dev.desc.device
+    assert d.view_range(48, 66) == dev.desc().device
     let _ = control_urb(c, 2, [0x00, 0x09, 1, 0, 0, 0, 0, 0], 0)?
     let _ = control_urb(c, 3, [0x01, 0x0B, 1, 0, 1, 0, 0, 0], 0)?
     let _ = control_urb(c, 4, [0x01, 0x0B, 1, 0, 2, 0, 0, 0], 0)?
