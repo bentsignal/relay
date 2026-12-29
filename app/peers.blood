@@ -15,13 +15,11 @@ pub fn network_page(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
     let side = std.f32.max((w - NET_W) / 2.0, 24.0)
     v.scroll("network", ui.Box { h: .Fixed(h), gap: 12.0, style: v.style(ui.Style { pad: ui.Insets { left: side, top: 26.0, right: side, bottom: 32.0 } }) }) { mut v =>
         v.row("head", ui.Box { w: .Fixed(NET_W), align: .Center, gap: 12.0 }) { mut v =>
-            v.col("words", ui.Box { w: .Fixed(NET_W - 80.0), gap: 4.0 }) { mut v =>
-                say(mut v, "title", "Other computers", T_HEAD, ui.FACE_SEMIBOLD, t.text)
-                v.text("note", "Send sound and video to other computers running Relay on this network, and hear or watch what they send.", v.style(ink(T_LABEL, ui.FACE_REGULAR, t.muted)))
-            }
+            say(mut v, "title", "Other computers", T_HEAD, ui.FACE_SEMIBOLD, t.text)
             v.space()
             toggle(mut v, "on", "Find other computers on this network", net.enabled, t, .Cmd { command: .SetNetworkEnabled { on: !net.enabled } })
         }
+        hover_tip(mut v, "Send sound and video to other computers running Relay on this network, and hear or watch what they send.")
         if !net.enabled {
             v.col("off", ui.Box { w: .Fixed(NET_W), pad: ui.Insets.xy(0.0, 24.0), align: .Center }) { mut v =>
                 say(mut v, "text", "Off. Turn it on to find other computers.", T_BODY, ui.FACE_REGULAR, t.muted)
@@ -199,7 +197,10 @@ priv fn media(s: State, p: proto.Peer, mut v: ui.View<Msg>) {
             if x.peer != p.id { continue }
             let what = "Video"
             for src in video.sources { if src.key == x.source { what = src.name.clone() } }
-            v.row_ix(i, ui.Box {}) { mut v => say_fit(mut v, "line", sending_text(x, what), INSIDE_W, T_SMALL, ui.FACE_REGULAR, if x.status is .Error { .. } { t.bad } else { t.muted }) }
+            v.row_ix(i, ui.Box {}) { mut v =>
+                say_fit(mut v, "line", sending_short(x, what), INSIDE_W, T_SMALL, ui.FACE_REGULAR, if x.status is .Error { .. } { t.bad } else { t.muted })
+                hover_tip(mut v, sending_text(x, what))
+            }
         }
         for i in 0..p.incoming.len() {
             let inc = p.incoming[i]
@@ -209,10 +210,12 @@ priv fn media(s: State, p: proto.Peer, mut v: ui.View<Msg>) {
             for r in video.receiving { if r.peer == p.id && r.stream == inc.id { shown = .Some(r.clone()) } }
             v.row_at("in", i, ui.Box { gap: 6.0, align: .Center }) { mut v =>
                 if shown is .Some(r) {
-                    say_fit(mut v, "line", receiving_text(r, label), INSIDE_W - (if video.camera_supported { 90.0 } else { 0.0 }), T_SMALL, ui.FACE_REGULAR, t.muted)
+                    say_fit(mut v, "line", "Showing ${label}", INSIDE_W - (if video.camera_supported { 90.0 } else { 0.0 }), T_SMALL, ui.FACE_REGULAR, t.muted)
+                    hover_tip(mut v, receiving_text(r, label))
                     if video.camera_supported {
                         v.space()
                         chip(mut v, "camera", "Camera", r.as_camera, 80.0, t, .Cmd { command: .SetVideoCamera { peer: p.id.clone(), stream: inc.id, on: !r.as_camera } })
+                        hover_tip(mut v, if r.as_camera { "Apps such as OBS and Discord see this as the webcam Relay Camera. Click to stop." } else { "Offer it to apps such as OBS and Discord as the webcam Relay Camera" })
                     }
                 } else {
                     say_fit(mut v, "line", "${label} available", INSIDE_W - 90.0, T_SMALL, ui.FACE_REGULAR, t.muted)

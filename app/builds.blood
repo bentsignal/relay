@@ -11,7 +11,7 @@ pub fn updates_section(s: State, w: f32, mut v: ui.View<Msg>) {
     let tries = u.offer_builds || u.dev.is_some()
     let bad = u.state is .Error { .. }
     settings_heading(mut v, "updates", "Updates", t)
-    update_row(mut v, "version", version_title(u), update_note(u), bad, w, t) { mut v =>
+    update_row(mut v, "version", version_title(u), update_note(u), update_tip(u), bad, w, t) { mut v =>
         if u.dev.is_none() && u.state is .Ready { .. } { primary_button(mut v, "apply", "Restart to update", t, .Cmd { command: .ApplyUpdate }) }
         if tries {
             if made_again(u) { primary_button(mut v, "builds", "New build", t, .Go { page: .Builds }) } else { button(mut v, "builds", "Pick a build", t, .Go { page: .Builds }) }
@@ -21,7 +21,7 @@ pub fn updates_section(s: State, w: f32, mut v: ui.View<Msg>) {
     }
     // A build to try has the page of builds anyway.
     if u.dev.is_none() {
-        update_row(mut v, "offer", "Offer builds that are not released yet", "To try changes before they are released. You can go back at any time.", false, w, t) { mut v =>
+        update_row(mut v, "offer", "Offer builds that are not released yet", "", "To try changes before they are released. You can go back at any time.", false, w, t) { mut v =>
             toggle(mut v, "on", "Offer builds that are not released yet", u.offer_builds, t, .Cmd { command: .SetOfferBuilds { on: !u.offer_builds } })
         }
     }
@@ -43,16 +43,23 @@ pub fn update_note(u: proto.Update) -> str {
             _ => what
         }
     }
-    let installed = u.installed
     match u.state {
-        .Idle => if installed { "Updates by itself" } else { "This copy wasn't installed, so it can't update itself" }
+        .Idle => if u.installed { "Updates by itself" } else { "Not installed" }
         .Checking => "Checking for updates…"
-        .UpToDate => if installed { "Up to date" } else { "Up to date. This copy wasn't installed, so it can't update itself" }
-        .Available { version } => if installed { "Relay ${version} is available" } else { "Relay ${version} is out. This copy wasn't installed, so it can't update itself" }
+        .UpToDate => "Up to date"
+        .Available { version } => if u.installed { "Relay ${version} is available" } else { "Relay ${version} is out" }
         .Downloading { done } => "Downloading Relay ${u.fetching}… ${percent(done)}"
-        .Ready { version } => "Relay ${version} is ready. Restart Relay to update"
+        .Ready { version } => "Relay ${version} is ready"
         .Error { why } => why.clone()
     }
+}
+
+/// What the line under the version leaves out, shown while the pointer rests on it.
+pub fn update_tip(u: proto.Update) -> str {
+    if u.dev.is_some() { return "A build to try keeps settings of its own, so the released Relay finds yours as you left them." }
+    if !u.installed { return "This copy wasn't installed with Relay's installer, so it can't update itself." }
+    if u.state is .Ready { .. } { return "Restarting Relay installs it." }
+    "Relay looks for updates every half hour."
 }
 
 priv fn percent(done: f32) -> str { "${std.f32.round(std.f32.clamp(done, 0.0, 1.0) * 100.0).to_u64()}%" }
@@ -121,19 +128,17 @@ pub fn builds_page(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
     v.scroll("builds", ui.Box { h: .Fixed(h), gap: 6.0, style: v.style(ui.Style { pad: ui.Insets { left: side, top: 18.0, right: side, bottom: 32.0 } }) }) { mut v =>
         v.row("top", ui.Box { w: .Fixed(BUILDS_W), align: .Center, gap: 12.0 }) { mut v =>
             button(mut v, "back", "Back", t, .Go { page: .Settings })
-            say(mut v, "title", "Builds", T_HEAD, ui.FACE_SEMIBOLD, t.text)
-        }
-        v.col("intro", ui.Box { w: .Fixed(BUILDS_W), pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-            v.text("text", "Builds to try are made from each change before it is released. Switching installs one in place of this Relay and restarts it. A build to try keeps settings of its own, starting from a copy of yours, so the released Relay finds yours as you left them.", v.style(ink(T_LABEL, ui.FACE_REGULAR, t.muted)))
+            v.row("title", ui.Box { w: .Hug, h: .Fixed(BUTTON_H), align: .Center }) { mut v => say(mut v, "text", "Builds", T_HEAD, ui.FACE_SEMIBOLD, t.text) }
+            hover_tip(mut v, "Builds to try are made from each change before it is released. Switching installs one in place of this Relay and restarts it. A build to try keeps settings of its own, starting from a copy of yours.")
         }
         settings_heading(mut v, "released", "Released", t)
         match u.released {
             .Some(r) => build_row(s, "stable", "Relay ${r.version}", "What everyone has", r.version, u.dev.is_none(), .SwitchBuild { pr: .None }, mut v)
-            .None => update_row(mut v, "stable", if u.builds_note.is_empty() || u.builds_note == "There are no builds to try right now" { "Nothing is released yet" } else { u.builds_note }, "", false, BUILDS_W, t) { mut v => {} }
+            .None => update_row(mut v, "stable", if u.builds_note.is_empty() || u.builds_note == "There are no builds to try right now" { "Nothing is released yet" } else { u.builds_note }, "", "", false, BUILDS_W, t) { mut v => {} }
         }
         settings_heading(mut v, "dev", "Builds to try", t)
         if u.builds.is_empty() {
-            update_row(mut v, "none", if u.builds_note.is_empty() { "Looking for builds" } else { u.builds_note }, "", false, BUILDS_W, t) { mut v => {} }
+            update_row(mut v, "none", if u.builds_note.is_empty() { "Looking for builds" } else { u.builds_note }, "", "", false, BUILDS_W, t) { mut v => {} }
         }
         for i in 0..u.builds.len() {
             let b = u.builds[i]
@@ -151,7 +156,7 @@ pub fn builds_page(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
 priv fn build_row(s: State, key: str, title: str, note: str, version: str, here: bool, command: proto.Command, mut v: ui.View<Msg>) {
     let t = s.theme
     let u = s.engine.update
-    update_row(mut v, key, title, note, false, BUILDS_W, t) { mut v =>
+    update_row(mut v, key, title, note, "", false, BUILDS_W, t) { mut v =>
         if u.fetching == version {
             let done = match u.state { .Downloading { done } => done, _ => 0.0 }
             say(mut v, "coming", percent(done), T_BODY, ui.FACE_MEDIUM, t.text)
@@ -165,15 +170,16 @@ priv fn build_row(s: State, key: str, title: str, note: str, version: str, here:
     }
 }
 
-/// A card as in Settings: a title with a note under it on the left, controls on the right. The note is red
-/// when `bad`.
-priv fn update_row(mut v: ui.View<Msg>, key: str, title: str, note: str, bad: bool, w: f32, t: Theme, body: |mut ui.View<Msg>| -> ()) {
+/// A card as in Settings: a title with a note under it on the left, controls on the right, and `tip`
+/// while the pointer rests on it. The note is red when `bad`.
+priv fn update_row(mut v: ui.View<Msg>, key: str, title: str, note: str, tip: str, bad: bool, w: f32, t: Theme, body: |mut ui.View<Msg>| -> ()) {
     let st = v.style(ui.Style { radius: 10.0, bg: .Some(t.card), border_w: 1.0, border: .Some(t.border) })
-    v.row(key, ui.Box { w: .Fixed(w), align: .Center, gap: 20.0, pad: ui.Insets.xy(18.0, 14.0), min_h: 60.0, style: st }) { mut v =>
+    v.row(key, ui.Box { w: .Fixed(w), align: .Center, gap: 20.0, pad: ui.Insets.xy(18.0, 12.0), min_h: 54.0, style: st }) { mut v =>
         v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
             say(mut v, "label", title, T_BODY, ui.FACE_MEDIUM, t.text)
             if note.len() > 0 { v.text("note", note, v.style(ink(T_LABEL, ui.FACE_REGULAR, if bad { t.bad } else { t.muted }))) }
         }
         v.row("controls", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v => body(mut v) }
     }
+    if tip.len() > 0 { hover_tip(mut v, tip) }
 }

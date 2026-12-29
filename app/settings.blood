@@ -12,21 +12,21 @@ pub fn settings_page(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
     v.scroll("settings", ui.Box { h: .Fixed(h), gap: 6.0, style: v.style(ui.Style { pad: ui.Insets { left: side, top: 8.0, right: side, bottom: 32.0 } }) }) { mut v =>
         settings_heading(mut v, "sound", "Sound", t)
         let relay_default = e.virtual_audio.is_default
-        row(mut v, "default", "Use Relay as the ${proto.os_name()} sound device", "Apps play to ${speaker_name(s, first_virtual(s, .Speaker))} and hear ${mic_name(s, first_virtual(s, .Mic))} as the microphone, unless you choose otherwise in them.", t) { mut v =>
+        row(mut v, "default", "Use Relay as the ${proto.os_name()} sound device", "", "Apps play to ${speaker_name(s, first_virtual(s, .Speaker))} and hear ${mic_name(s, first_virtual(s, .Mic))} as the microphone, unless you choose otherwise in them.", t) { mut v =>
             toggle(mut v, "on", "Use Relay as the ${proto.os_name()} sound device", relay_default, t, .Cmd { command: .MakeRelayDefault { on: !relay_default } })
         }
         settings_heading(mut v, "network", "Other computers", t)
         let net_on = e.network.enabled
-        row(mut v, "net", "Find other computers on this network", "Send sound and video between computers running Relay.", t) { mut v =>
+        row(mut v, "net", "Find other computers on this network", "", "Send sound and video between computers running Relay", t) { mut v =>
             toggle(mut v, "on", "Find other computers on this network", net_on, t, .Cmd { command: .SetNetworkEnabled { on: !net_on } })
         }
-        row(mut v, "me", "This computer's name", e.network.this_name, t) { mut v =>
+        row(mut v, "me", "This computer's name", e.network.this_name, "Other computers see this name", t) { mut v =>
             button(mut v, "rename", "Rename", t, .StartRename { what: .Device })
         }
         updates_section(s, SETTINGS_W, mut v)
         settings_heading(mut v, "relay", "Relay", t)
-        row(mut v, "quit", "Quit Relay", "Stops the mixer and Relay's audio devices. Closing the window keeps Relay running in the notification area.", t) { mut v =>
-            button(mut v, "quit", "Quit Relay", t, .QuitRelay)
+        row(mut v, "quit", "Quit Relay", "", "Stops the mixer and Relay's audio devices. Closing the window keeps Relay running ${if std.os.target() is .MacOs { "in the menu bar" } else { "in the notification area" }}.", t) { mut v =>
+            button(mut v, "quit", "Quit", t, .QuitRelay)
         }
     }
 }
@@ -38,10 +38,11 @@ pub fn settings_heading(mut v: ui.View<Msg>, key: str, text: str, t: Theme) {
     }
 }
 
-/// A setting: its name and what it does on the left, its control on the right.
-priv fn row(mut v: ui.View<Msg>, key: str, label: str, note: str, t: Theme, body: |mut ui.View<Msg>| -> ()) {
+/// A setting: its name, and a short value under it when `note` isn't empty, on the left; its
+/// control on the right. What it does shows as `tip` while the pointer rests on it.
+priv fn row(mut v: ui.View<Msg>, key: str, label: str, note: str, tip: str, t: Theme, body: |mut ui.View<Msg>| -> ()) {
     let st = v.style(ui.Style { radius: 10.0, bg: .Some(t.card), border_w: 1.0, border: .Some(t.border) })
-    v.row(key, ui.Box { w: .Fixed(SETTINGS_W), align: .Center, gap: 20.0, pad: ui.Insets.xy(18.0, 14.0), min_h: 60.0, style: st }) { mut v =>
+    v.row(key, ui.Box { w: .Fixed(SETTINGS_W), align: .Center, gap: 20.0, pad: ui.Insets.xy(18.0, 12.0), min_h: 54.0, style: st }) { mut v =>
         v.col("words", ui.Box { w: .Fixed(SETTINGS_W - 36.0 - 20.0 - 170.0), gap: 3.0 }) { mut v =>
             say(mut v, "label", label, T_BODY, ui.FACE_MEDIUM, t.text)
             if note.len() > 0 { v.text("note", note, v.style(ink(T_LABEL, ui.FACE_REGULAR, t.muted))) }
@@ -49,4 +50,5 @@ priv fn row(mut v: ui.View<Msg>, key: str, label: str, note: str, t: Theme, body
         v.space()
         v.row("controls", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v => body(mut v) }
     }
+    if tip.len() > 0 { hover_tip(mut v, tip) }
 }

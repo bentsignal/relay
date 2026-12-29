@@ -3,7 +3,7 @@ namespace app
 test "the version line says what updating does" {
     assert version_title(proto.Update { current: "0.2.0" }) == "Relay 0.2.0"
     assert update_note(proto.Update { installed: true, state: .UpToDate }) == "Up to date"
-    assert update_note(proto.Update { state: .UpToDate }).contains("wasn't installed")
+    assert update_note(proto.Update { state: .UpToDate }) == "Up to date" && update_tip(proto.Update { state: .UpToDate }).contains("wasn't installed")
     assert update_note(proto.Update { installed: true, fetching: "0.2.1", state: .Downloading { done: 0.426 } }) == "Downloading Relay 0.2.1… 43%"
     assert update_note(proto.Update { state: .Error { why: "GitHub answered HTTP 503 when asked for the list of releases" } }).contains("HTTP 503")
     let dev = proto.Update { current: "0.0.7", dev: .Some(proto.DevBuild { pr: 12, title: "Quieter meters" }) }

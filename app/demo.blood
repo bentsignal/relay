@@ -1,6 +1,6 @@
 /// A developer switch for trying the window without an engine. `RELAY_DEMO_STATE=<file>` shows
 /// the `proto.EngineState` in that JSON file, with levels that move. `RELAY_DEMO_VIEW` opens parts
-/// of the window, with or without a demo state, comma separated: `settings`, `network`, `status`, `lost`, `lost:fresh`,
+/// of the window, with or without a demo state, comma separated: `settings`, `builds`, `network`, `status`, `lost`, `lost:fresh`,
 /// `tip:<text>`, `fx:strip:<id>`, `fx:bus:<id>`, `menu:add:<group>` (`mics`, `computer`, `from-net`,
 /// `you-hear`, `apps-hear`, `to-net`), `menu:strip:<id>`, `menu:bus:<id>`, `menu:apps:<strip id>`, `menu:share:<peer>`,
 /// `peer:<id>`, `rename:device`, `rename:strip:<id>`, `rename:virtual:<speaker|mic>:<index>`,
@@ -38,6 +38,7 @@ priv fn State.open_demo(mut s: State, part: str) {
     let id = if bits.len() > 2 { (std.num.parse_u64(bits[2]) ?? 0).to_u32() } else { (std.num.parse_u64(arg) ?? 0).to_u32() }
     let rest = if part.len() > what.len() + 1 { part[what.len() + 1..].clone() } else { "" }
     if what == "settings" { s.page = .Settings }
+    else if what == "builds" { s.page = .Builds }
     else if what == "network" { s.page = .Network }
     else if what == "status" { s.status_open = true }
     // The engine stopped; `lost:fresh` before it ever sent anything.

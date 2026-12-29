@@ -140,6 +140,14 @@ pub fn sending_text(v: proto.VideoSend, what: str) -> str {
     }
 }
 
+/// The same, in a few words: what is sent, or what went wrong.
+pub fn sending_short(v: proto.VideoSend, what: str) -> str {
+    match v.status {
+        .Error { why } => "${what}: ${why}"
+        _ => "Sending ${what}"
+    }
+}
+
 /// A line about a video that is being shown.
 pub fn receiving_text(r: proto.VideoReceive, label: str) -> str {
     let out = "Showing ${label}"
