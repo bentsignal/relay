@@ -84,7 +84,8 @@ pub fn health(s: State) -> (ui.Color, str) {
 priv fn status_item(s: State, mut v: ui.View<Msg>) {
     let t = s.theme
     let (color, word) = health(s)
-    if s.conn() == .Lost { primary_button(mut v, "restart", "Start Relay", t, .Restart) }
+    // Before any state, the page itself offers to start it.
+    if s.conn() == .Lost && s.has_state { primary_button(mut v, "restart", "Start Relay", t, .Restart) }
     let st = v.style(ui.Style { radius: 8.0, bg: .Some(if s.status_open { t.raised } else { ui.Color.clear() }), hover_bg: .Some(t.card_hover) })
     v.row("status", ui.Box { w: .Hug, h: .Fixed(34.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(if word.is_empty() { 12.0 } else { 12.0 }, 0.0), style: st }) { mut v =>
         v.on_click(.ToggleStatus)

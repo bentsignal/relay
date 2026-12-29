@@ -95,9 +95,10 @@ pub enum Msg {
     NameDone
     NameCancel
     Channel { channel: proto.Channel }
-    /// Moves the mixer sideways by whole cards.
-    Shift { by: i64 }
-    ShiftTo { at: f32 }
+    /// Moves the mixer sideways by whole cards, no further than `last`, the first card shown when
+    /// the last is at the right edge.
+    Shift { by: i64, last: u64 }
+    ShiftTo { at: f32, last: u64 }
     DismissNotice
     QuitRelay
 }
@@ -302,11 +303,8 @@ pub fn State.on(mut s: State, p: Post, move m: Msg) needs { win.Os } {
         }
         .NameCancel => s.naming = .None
         .Channel { channel } => s.send(p, .SetChannel { channel })
-        .Shift { by } => {
-            let n = s.cards().to_i64()
-            s.first = std.num.clamp(s.first.to_i64() + by, 0, std.num.max(n - 1, 0)).to_u64()
-        }
-        .ShiftTo { at } => s.first = (std.f32.clamp(at, 0.0, 1.0) * s.cards().to_f32()).to_u64()
+        .Shift { by, last } => s.first = std.num.clamp(std.num.min(s.first, last).to_i64() + by, 0, last.to_i64()).to_u64()
+        .ShiftTo { at, last } => s.first = std.num.min(std.f32.round(std.f32.clamp(at, 0.0, 1.0) * last.to_f32()).to_u64(), last)
         .DismissNotice => s.notice = ""
         .QuitRelay => {
             p.send(.Command { command: .Quit })

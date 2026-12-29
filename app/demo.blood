@@ -1,8 +1,10 @@
 /// A developer switch for trying the window without an engine. `RELAY_DEMO_STATE=<file>` shows
 /// the `proto.EngineState` in that JSON file, with levels that move. `RELAY_DEMO_VIEW` opens parts
-/// of the window, comma separated: `settings`, `network`, `status`, `tip:<text>`, `fx:strip:<id>`, `fx:bus:<id>`, `menu:add:<group>` (`mics`, `computer`,
-/// `from-net`, `you-hear`, `apps-hear`, `to-net`), `menu:strip:<id>`, `menu:bus:<id>`, `menu:share:<peer>`, `peer:<id>`,
-/// `rename:device`, `rename:strip:<id>`, `notice:<text>`, `error:<text>` and `scroll:<cards>`.
+/// of the window, comma separated: `settings`, `network`, `status`, `lost`, `lost:fresh`,
+/// `tip:<text>`, `fx:strip:<id>`, `fx:bus:<id>`, `menu:add:<group>` (`mics`, `computer`, `from-net`,
+/// `you-hear`, `apps-hear`, `to-net`), `menu:strip:<id>`, `menu:bus:<id>`, `menu:share:<peer>`,
+/// `peer:<id>`, `rename:device`, `rename:strip:<id>`, `notice:<text>`, `error:<text>` and
+/// `scroll:<cards>`.
 /// `RELAY_DEMO_LOG=<file>` collects the commands the window sends, one JSON line each.
 namespace app
 
@@ -33,6 +35,8 @@ priv fn State.open_demo(mut s: State, part: str) {
     if what == "settings" { s.page = .Settings }
     else if what == "network" { s.page = .Network }
     else if what == "status" { s.status_open = true }
+    // The engine stopped; `lost:fresh` before it ever sent anything.
+    else if what == "lost" { s.connected = false; if arg == "fresh" { s.has_state = false } }
     else if what == "tip" { s.tip = .Some(Tip { text: rest, x: 200.0, y: 300.0, since: 0, shown: true }) }
     else if what == "fx" { s.fx = .Some(if arg == "bus" { Target.Bus { id } } else { Target.Strip { id } }) }
     else if what == "peer" { s.expanded = rest }

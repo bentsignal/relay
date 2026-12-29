@@ -101,7 +101,8 @@ priv fn cards(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
     total += 1.0
     let over = total > w
     let bar_h: f32 = if over { 12.0 } else { 0.0 }
-    let first = if over { s.first } else { 0 }
+    let last = last_first(ls, w)
+    let first = if over { std.num.min(s.first, last) } else { 0 }
     let room = h - bar_h - 2.0 * EDGE - 8.0
     let fit = fit_for(room - LANE_HEAD, mix.buses.len())
     let card_h = std.f32.max(room - head_h(fit), 160.0)
@@ -127,24 +128,50 @@ priv fn cards(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
         match e.kind {
             .Wheel { dx, dy, .. } => {
                 let d = if std.f32.abs(dx) > std.f32.abs(dy) { dx } else { dy }
-                if std.f32.abs(d) < 0.5 { .Take } else { .Send(.Shift { by: if d > 0.0 { 1 } else { -1 } }) }
+                if std.f32.abs(d) < 0.5 { .Take } else { .Send(.Shift { by: if d > 0.0 { 1 } else { -1 }, last }) }
             }
             _ => .Pass
         }
     })
     // A bar under the cards shows where they are; dragging it moves them.
-    let n = s.cards().to_f32()
     let shown = std.f32.clamp((w - EDGE * 2.0) / (total - EDGE * 2.0), 0.05, 1.0)
     let track_w = w - EDGE * 2.0
     v.col("bar", ui.Box { h: .Fixed(bar_h), pad: ui.Insets { left: EDGE, top: 0.0, right: EDGE, bottom: 6.0 } }) { mut v =>
         v.stack("track", ui.Box { h: .Fixed(6.0) }) { mut v =>
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, track_w, 6.0), radius: 3.0, fill: t.raised })
-            let at = std.f32.min(first.to_f32() / n, 1.0 - shown) * track_w
+            let at = (if last > 0 { first.to_f32() / last.to_f32() } else { 0.0 }) * (1.0 - shown) * track_w
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at, 0.0, shown * track_w, 6.0), radius: 3.0, fill: t.faint })
             v.rect("hit", ui.Box { h: .Fill })
         }
-        v.on_drag({ e => if e.kind is .Cancel { .None } else { .Some(.ShiftTo { at: e.ratio_x() }) } })
+        v.on_drag({ e => if e.kind is .Cancel { .None } else { .Some(.ShiftTo { at: e.ratio_x(), last }) } })
     }
+}
+
+/// How wide the groups are once the first `skip` cards are scrolled past.
+priv fn width_from(ls: [Lane], skip: u64) -> f32 {
+    let left = skip
+    let w: f32 = 0.0
+    let ins = false
+    let outs = false
+    for l in ls {
+        let n = l.slots()
+        if left >= n { left -= n; continue }
+        let rest = (n - left).to_f32()
+        w += std.f32.max(rest * CARD_W + (rest - 1.0) * CARD_GAP, LANE_MIN) + LANE_GAP
+        if l.group.is_input() { ins = true } else { outs = true }
+        left = 0
+    }
+    // The line between inputs and outputs.
+    if ins && outs { w += 1.0 + LANE_GAP }
+    w - LANE_GAP
+}
+
+/// The furthest the cards scroll: the first card shown when the last one reaches the right edge.
+pub fn last_first(ls: [Lane], w: f32) -> u64 {
+    let n: u64 = 0
+    for l in ls { n += l.slots() }
+    for k in 0..n { if width_from(ls, k) <= w - 2.0 * EDGE { return k } }
+    if n > 0 { n - 1 } else { 0 }
 }
 
 /// A card's key, which stays the same while the card is there wherever it stands.
