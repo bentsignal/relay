@@ -11,12 +11,14 @@ pub fn Target.id(t: Target) -> u32 { match t { .Strip { id } | .Bus { id } => id
 /// What a drag changes.
 @derive(Copy, Eq) pub enum Param { Gain, Band { i: u64 }, GateThreshold, CompThreshold, CompRatio, CompMakeup, LimiterCeiling }
 
-@derive(Copy, Eq) pub enum Page { Mixer, Settings }
+/// The pages under the header. `Network` is "Other computers".
+@derive(Copy, Eq) pub enum Page { Mixer, Network, Settings }
 
 /// The parts of an effects chain that switch on and off.
 @derive(Copy, Eq) pub enum FxSwitch { Eq, Denoise, Gate, Compressor, Limiter }
 
-@derive(Eq) pub enum MenuKind { StripSource { id: u32 }, BusSink { id: u32 }, AddStrip, AddBus, ShareVideo { peer: str } }
+/// `AddTo` is a group's `+`.
+@derive(Eq) pub enum MenuKind { StripSource { id: u32 }, BusSink { id: u32 }, AddTo { group: Group }, ShareVideo { peer: str } }
 
 /// A menu, open below the point `x`, `y`.
 pub struct Menu { pub kind: MenuKind, pub x: f32, pub y: f32 }
@@ -52,6 +54,12 @@ pub struct Disp {
 
 @derive(Copy) pub struct Meter { pub target: Target, pub d: Disp }
 
+/// Text shown over what the pointer rests on, below the point `x`, `y`, once it has rested there
+/// for `TIP_DELAY`.
+pub struct Tip { pub text: str, pub x: f32, pub y: f32, pub since: i64, pub shown: bool = false }
+
+pub const TIP_DELAY: i64 = 4_000_000
+
 pub enum Msg {
     /// Sends a command to the engine as it is.
     Cmd { command: proto.Command }
@@ -77,6 +85,11 @@ pub enum Msg {
     EqWheel { target: Target, x: f32, y: f32, w: f32, h: f32, lines: f32 }
     /// Shows a peer's details, or hides them.
     Expand { peer: str }
+    /// The pointer rests on something that explains itself, whose bottom left is at `x`, `y`.
+    Hover { text: str, x: f32, y: f32 }
+    Unhover { text: str }
+    /// Opens or closes the details of how Relay is doing.
+    ToggleStatus
     StartRename { what: Naming }
     NameText { text: str }
     NameDone
@@ -109,6 +122,9 @@ pub struct State {
     /// The peer whose details show, or "".
     pub expanded: str = ""
     pub naming: Option<Rename> = .None
+    pub tip: Option<Tip> = .None
+    /// The details under the status dot are open.
+    pub status_open: bool = false
     pub notice: str = ""
     pub notice_error: bool = false
     pub notice_at: i64 = 0
@@ -226,13 +242,13 @@ pub fn State.on(mut s: State, p: Post, move m: Msg) needs { win.Os } {
             s.menu = .None
             s.send(p, command)
         }
-        .Go { page } => { s.page = page; s.menu = .None }
+        .Go { page } => { s.page = page; s.menu = .None; s.status_open = false; s.tip = .None }
         .Restart => {
             if !s.demo { win.open_path(engine_path(), "--background") }
             s.started = s.now
             s.ever = false
         }
-        .OpenMenu { kind, x, y } => s.menu = .Some(Menu { kind, x, y })
+        .OpenMenu { kind, x, y } => { s.menu = .Some(Menu { kind, x, y }); s.tip = .None }
         .CloseMenu => s.menu = .None
         .Fx { target } => s.fx = if s.fx == .Some(target) { .None } else { .Some(target) }
         .CloseFx => s.fx = .None
@@ -263,6 +279,12 @@ pub fn State.on(mut s: State, p: Post, move m: Msg) needs { win.Os } {
         .EqPress { target, x, y, w, h, clicks } => s.eq_press(p, target, x, y, w, h, clicks)
         .EqWheel { target, x, y, w, h, lines } => s.eq_wheel(p, target, x, y, w, h, lines)
         .Expand { peer } => s.expanded = if s.expanded == peer { "" } else { peer.clone() }
+        .Hover { text, x, y } => {
+            let same = if s.tip is .Some(old) { old.text == text } else { false }
+            if !same { s.tip = .Some(Tip { text: text.clone(), x, y, since: s.now }) }
+        }
+        .Unhover { text } => if s.tip is .Some(old) { if old.text == text { s.tip = .None } }
+        .ToggleStatus => { s.status_open = !s.status_open; s.menu = .None }
         .StartRename { what } => s.begin_rename(what)
         .NameText { text } => if s.naming is .Some(n) { s.naming = .Some(Rename { what: n.what, text: text.clone() }) }
         .NameDone => {
@@ -293,8 +315,12 @@ pub fn State.on(mut s: State, p: Post, move m: Msg) needs { win.Os } {
     }
 }
 
-/// How many cards the mixer has, its two `+` cards among them.
-pub fn State.cards(s: State) -> u64 { s.engine.mixer.strips.len() + s.engine.mixer.buses.len() + 2 }
+/// How many cards the mixer has, counting the card an empty group shows.
+pub fn State.cards(s: State) -> u64 {
+    let n: u64 = 0
+    for l in lanes(s.engine.mixer) { n += l.slots() }
+    n
+}
 
 priv fn State.grab(mut s: State, t: Target, param: Param, x: f32, y: f32, w: f32, h: f32) {
     let fx = s.effects_of(t) ?? proto.Effects {}
@@ -437,6 +463,12 @@ pub fn State.tick(mut s: State, now: i64) -> bool {
     if s.notice.len() > 0 && now - s.notice_at > 5 * SECOND {
         s.notice = ""
         moved = true
+    }
+    if s.tip is .Some(tip) {
+        if !tip.shown && now - tip.since >= TIP_DELAY {
+            s.tip = .Some(Tip { text: tip.text.clone(), x: tip.x, y: tip.y, since: tip.since, shown: true })
+            moved = true
+        }
     }
     moved
 }

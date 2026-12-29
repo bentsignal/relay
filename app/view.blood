@@ -1,5 +1,6 @@
-/// The window: the header with the engine's health and the pages, and what lies over them:
-/// menus, the rename question and notices.
+/// The window: the header with its pages and, only when something is wrong, how Relay is doing;
+/// the banners for what needs the user; and what lies over the pages: menus, the details of
+/// Relay's health, the rename question, notices and the text over what the pointer rests on.
 namespace app
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
@@ -11,49 +12,232 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             header(s, mut v)
             let body_h = std.f32.max(h - HEADER_H, 0.0)
             match s.page {
-                .Mixer => v.row("body", ui.Box { h: .Fixed(body_h) }) { mut v =>
-                    mixer_page(s, std.f32.max(w - PEERS_W, 200.0), body_h, mut v)
-                    peers_panel(s, body_h, mut v)
-                }
+                .Mixer => mixer_page(s, w, body_h, mut v)
+                .Network => network_page(s, w, body_h, mut v)
                 .Settings => settings_page(s, w, body_h, mut v)
             }
         }
+        if s.status_open { status_details(s, w, mut v) }
         if s.menu is .Some(m) { menu(s, m, w, h, mut v) }
-        if s.naming is .Some(n) { rename(s, n, mut v) }
+        if s.naming is .Some(n) { if n.what == .Device { rename(s, n, mut v) } }
         if s.notice.len() > 0 { notice(s, mut v) }
+        if s.tip is .Some(tip) { if tip.shown && s.menu.is_none() { tooltip(s, tip, w, h, mut v) } }
     }
 }
 
+// ---- Header --------------------------------------------------------------------------------------
+
+/// The pages on the left; on the right, how Relay is doing: a word only when something is wrong.
 priv fn header(s: State, mut v: ui.View<Msg>) {
     let t = s.theme
-    let conn = s.conn()
-    let (color, label) = match conn { .Starting => (t.warn, "Starting"), .Connected => (t.good, "Running"), .Lost => (t.bad, "Engine stopped") }
     v.col("header", ui.Box { h: .Fixed(HEADER_H) }) { mut v =>
-        v.row("bar", ui.Box { h: .Fixed(HEADER_H - 1.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 16.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
-            say(mut v, "title", "Relay", 15.0, ui.FACE_BOLD, t.text)
-            v.row("status", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                dot(mut v, "dot", color, 8.0)
-                say(mut v, "text", label, 12.0, ui.FACE_REGULAR, t.muted)
-            }
-            if conn == .Lost { button(mut v, "restart", "Restart", t, .Restart) }
+        v.row("bar", ui.Box { h: .Fixed(HEADER_H - 1.0), align: .Center, gap: 4.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
+            tab(mut v, "mixer", "Mixer", s.page == .Mixer, "", t, .Go { page: .Mixer })
+            tab(mut v, "network", "Other computers", s.page == .Network, network_badge(s), t, .Go { page: .Network })
+            tab(mut v, "settings", "Settings", s.page == .Settings, "", t, .Go { page: .Settings })
             v.space()
-            chip(mut v, "mixer", "Mixer", s.page == .Mixer, 0.0, t, .Go { page: .Mixer })
-            chip(mut v, "settings", "Settings", s.page == .Settings, 0.0, t, .Go { page: .Settings })
+            status_item(s, mut v)
         }
         rule(mut v, "rule", t)
     }
 }
 
-priv const MENU_W: f32 = 260.0
-priv const MENU_ROW: f32 = 28.0
-priv const MENU_MAX_H: f32 = 420.0
+/// A page's name in the header, raised while it is shown, with a count beside it when `badge` isn't empty.
+priv fn tab(mut v: ui.View<Msg>, key: str, label: str, on: bool, badge: str, t: Theme, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 8.0, bg: .Some(if on { t.raised } else { ui.Color.clear() }), hover_bg: .Some(if on { t.raised } else { t.card_hover }) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(34.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(14.0, 0.0), style: st }) { mut v =>
+        v.on_click(msg)
+        say(mut v, "label", label, T_BODY, if on { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, if on { t.text } else { t.muted })
+        if badge.len() > 0 {
+            let bst = v.style(ui.Style { corners: .Capsule, bg: .Some(t.accent), pad: ui.Insets.xy(7.0, 1.0) })
+            v.row("badge", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, style: bst }) { mut v =>
+                say(mut v, "n", badge, T_SMALL, ui.FACE_BOLD, t.accent_text)
+            }
+        }
+    }
+}
+
+/// The count on "Other computers": the ones asking to connect.
+pub fn network_badge(s: State) -> str {
+    let n: u64 = 0
+    for p in s.engine.network.peers { if p.state is .Incoming { n += 1 } }
+    if n > 0 { "${n}" } else { "" }
+}
+
+/// How Relay is doing, as the header says it: a colour, and a word only when something is wrong.
+pub fn health(s: State) -> (ui.Color, str) {
+    let t = s.theme
+    match s.conn() {
+        .Starting => return (t.muted, "Starting…")
+        .Lost => return (t.bad, "Relay's engine stopped")
+        .Connected => {}
+    }
+    if !s.has_state { return (t.muted, "Starting…") }
+    match s.engine.virtual_audio.state {
+        .NeedsInstall => (t.warn, "Setup needed")
+        .Installing => (t.accent, "Setting up…")
+        .Error { .. } => (t.bad, "Audio devices failed")
+        _ => (t.good, "")
+    }
+}
+
+priv fn status_item(s: State, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let (color, word) = health(s)
+    if s.conn() == .Lost { primary_button(mut v, "restart", "Start Relay", t, .Restart) }
+    let st = v.style(ui.Style { radius: 8.0, bg: .Some(if s.status_open { t.raised } else { ui.Color.clear() }), hover_bg: .Some(t.card_hover) })
+    v.row("status", ui.Box { w: .Hug, h: .Fixed(34.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(if word.is_empty() { 12.0 } else { 12.0 }, 0.0), style: st }) { mut v =>
+        v.on_click(.ToggleStatus)
+        dot(mut v, "dot", color, if word.is_empty() { 8.0 } else { 9.0 })
+        if word.len() > 0 { say(mut v, "word", word, T_LABEL, ui.FACE_MEDIUM, color) }
+    }
+    hover_tip(mut v, "How Relay is doing")
+}
+
+priv const DETAILS_W: f32 = 380.0
+
+/// The details under the status dot: the engine, Relay's devices, the sound devices, the version.
+priv fn status_details(s: State, w: f32, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let e = s.engine
+    v.stack("details", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        v.rect("away", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.ToggleStatus)
+        v.key(.Escape, ui.Mods {}, .ToggleStatus)
+        v.col("place", ui.Box { pad: ui.Insets { left: std.f32.max(w - DETAILS_W - 12.0, 8.0), top: HEADER_H - 4.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let panel = v.style(ui.Style { radius: 10.0, bg: .Some(t.card), border_w: 1.0, border: .Some(t.border), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.45, pad: ui.Insets.all(16.0) })
+            v.col("panel", ui.Box { w: .Fixed(DETAILS_W), gap: 12.0, style: panel }) { mut v =>
+                say(mut v, "title", "How Relay is doing", T_TITLE, ui.FACE_SEMIBOLD, t.text)
+                let connected = s.conn() == .Connected
+                detail(mut v, "engine", "Engine", if connected { if e.engine.uptime_s > 0 { "Running for ${uptime_text(e.engine.uptime_s)}" } else { "Running" } } else if s.conn() == .Lost { "Not running" } else { "Starting…" }, if connected { t.text } else { t.bad }, t) { mut v =>
+                    if s.conn() == .Lost { button(mut v, "restart", "Start", t, .Restart) }
+                }
+                if connected && s.has_state {
+                    detail(mut v, "load", "Load", load_text(e.engine), t.text, t) { mut _v => }
+                    let va = e.virtual_audio.state
+                    detail(mut v, "va", "Relay's audio devices", virtual_audio_text(va), if va is .Error { .. } { t.bad } else { t.text }, t) { mut v =>
+                        if va is .NeedsInstall { primary_button(mut v, "install", "Install", t, .Cmd { command: .InstallVirtualAudio }) }
+                        if va is .Error { .. } { button(mut v, "retry", "Try again", t, .Cmd { command: .InstallVirtualAudio }) }
+                    }
+                    detail(mut v, "camera", "Relay Camera", if e.video.camera_supported { "Ready" } else { "Not set up" }, t.text, t) { mut v =>
+                        if !e.video.camera_supported { button(mut v, "setup", "Set up", t, .Cmd { command: .InstallVirtualAudio }) }
+                    }
+                    detail(mut v, "devices", "Sound devices", "${hardware(e.devices.inputs)} in · ${hardware(e.devices.outputs)} out · ${e.apps.len()} apps playing", t.text, t) { mut _v => }
+                    detail(mut v, "version", "Version", "Relay ${e.version}", t.text, t) { mut _v => }
+                }
+            }
+        }
+    }
+}
+
+/// How hard the engine works: its share of the processor, and the blocks of sound that came late.
+pub fn load_text(h: proto.EngineHealth) -> str {
+    let cpu = "${fixed(h.cpu_pct, 1)}% of the processor"
+    if h.overruns == 0 { cpu } else { "${cpu} · ${h.overruns} late blocks" }
+}
+
+/// How many devices are not Relay's own.
+pub fn hardware(ds: [proto.DeviceInfo]) -> u64 {
+    let n: u64 = 0
+    for d in ds { if !d.is_relay { n += 1 } }
+    n
+}
+
+/// A line of the details: what, how it is, and a button when there is something to do.
+priv fn detail(mut v: ui.View<Msg>, key: str, label: str, value: str, color: ui.Color, t: Theme, body: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { align: .Center, gap: 10.0, min_h: 30.0 }) { mut v =>
+        v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            say(mut v, "label", label, T_SMALL, ui.FACE_REGULAR, t.muted)
+            say_fit(mut v, "value", value, DETAILS_W - 130.0, T_LABEL, ui.FACE_REGULAR, color)
+        }
+        v.space()
+        body(mut v)
+    }
+}
+
+// ---- Banners -------------------------------------------------------------------------------------
+
+priv const BANNER_H: f32 = 46.0
+priv const BANNER_GAP: f32 = 8.0
+
+/// Something on the mixer page that needs the user, with what they can do about it.
+priv struct Banner { key: str, color: ui.Color, text: str, actions: Vec<(str, Msg, bool)> }
+
+/// Whether the network is being used: something paired, or sound going either way.
+pub fn network_in_use(s: State) -> bool {
+    let e = s.engine
+    if !e.network.enabled { return false }
+    for p in e.network.peers { if p.paired { return true } }
+    for x in e.mixer.strips { if x.source is .Network { .. } { return true } }
+    for b in e.mixer.buses { if b.sink is .Network { .. } { return true } }
+    false
+}
+
+priv fn banner_list(s: State) -> Vec<Banner> {
+    let t = s.theme
+    let e = s.engine
+    let out: Vec<Banner> = []
+    match e.virtual_audio.state {
+        .NeedsInstall => out.push(Banner { key: "va", color: t.warn, text: "Relay's audio devices need a one-time install before apps can use them.", actions: [("Install", .Cmd { command: .InstallVirtualAudio }, true)] })
+        .Installing => out.push(Banner { key: "va", color: t.accent, text: "Installing Relay's audio devices…", actions: [] })
+        .Error { why } => out.push(Banner { key: "va", color: t.bad, text: "Relay's audio devices failed: ${why}", actions: [("Try again", .Cmd { command: .InstallVirtualAudio }, false)] })
+        _ => {}
+    }
+    for p in e.network.peers {
+        if !(p.state is .Incoming) { continue }
+        out.push(Banner { key: "ask-${p.id}", color: t.accent, text: "${p.name} wants to connect to this computer.", actions: [
+            ("Allow", .Cmd { command: .AcceptPeer { peer: p.id.clone() } }, true)
+            ("Decline", .Cmd { command: .RejectPeer { peer: p.id.clone() } }, false)
+        ] })
+    }
+    if e.network.firewall_blocked && network_in_use(s) {
+        out.push(Banner { key: "firewall", color: t.warn, text: "Windows Firewall is blocking other computers from reaching this one.", actions: [("Fix", .Cmd { command: .FixFirewall }, true)] })
+    }
+    out
+}
+
+/// The banners at the top of the mixer page. Returns how tall they are together.
+pub fn banners(s: State, w: f32, mut v: ui.View<Msg>) -> f32 {
+    let t = s.theme
+    let list = banner_list(s)
+    if list.is_empty() { return 0.0 }
+    let n = list.len().to_f32()
+    let h = EDGE + n * BANNER_H + (n - 1.0) * BANNER_GAP
+    v.col("banners", ui.Box { h: .Fixed(h), gap: BANNER_GAP, pad: ui.Insets { left: EDGE, top: EDGE, right: EDGE, bottom: 0.0 } }) { mut v =>
+        for b in list {
+            let st = v.style(ui.Style { radius: 9.0, bg: .Some(ui.Color.mix_srgb(t.card, b.color, 0.1)), border_w: 1.0, border: .Some(ui.Color.mix_srgb(t.card, b.color, 0.45)) })
+            v.row(b.key, ui.Box { h: .Fixed(BANNER_H), align: .Center, gap: 12.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 8.0, bottom: 0.0 }, style: st }) { mut v =>
+                dot(mut v, "dot", b.color, 9.0)
+                let room = w - 2.0 * EDGE - 60.0 - (b.actions.len().to_f32() * 96.0)
+                say_fit(mut v, "text", b.text, room, T_BODY, ui.FACE_REGULAR, t.text)
+                v.space()
+                for i in 0..b.actions.len() {
+                    let a = b.actions[i]
+                    if a.2 { primary_button(mut v, a.0, a.0, t, a.1.clone()) } else { button(mut v, a.0, a.0, t, a.1.clone()) }
+                }
+            }
+        }
+    }
+    h
+}
+
+// ---- Overlays ------------------------------------------------------------------------------------
+
+priv const MENU_W: f32 = 290.0
+priv const MENU_ROW: f32 = 32.0
+priv const MENU_HEAD: f32 = 26.0
+priv const MENU_LINE: f32 = 9.0
+priv const MENU_MAX_H: f32 = 460.0
+
+priv fn item_h(it: Item) -> f32 { if !it.heading { MENU_ROW } else if it.label.is_empty() { MENU_LINE } else { MENU_HEAD } }
 
 /// A menu by where it was opened. A press anywhere else closes it.
 priv fn menu(s: State, m: Menu, w: f32, h: f32, mut v: ui.View<Msg>) {
     let t = s.theme
     let items = menu_items(s, m.kind)
-    let full = items.len().to_f32() * MENU_ROW + 8.0
-    let panel_h = std.f32.min(full, MENU_MAX_H)
+    let full: f32 = 8.0
+    for it in items { full += item_h(it) }
+    let panel_h = std.f32.min(full, std.f32.min(MENU_MAX_H, h - 16.0))
     let left = std.f32.clamp(m.x, 8.0, std.f32.max(w - MENU_W - 8.0, 8.0))
     let top = std.f32.clamp(m.y, 8.0, std.f32.max(h - panel_h - 8.0, 8.0))
     v.stack("menu", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
@@ -61,7 +245,7 @@ priv fn menu(s: State, m: Menu, w: f32, h: f32, mut v: ui.View<Msg>) {
         v.on_click(.CloseMenu)
         v.key(.Escape, ui.Mods {}, .CloseMenu)
         v.col("place", ui.Box { pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } }) { mut v =>
-            let panel = v.style(ui.Style { radius: 8.0, bg: .Some(t.card), border_w: 1.0, border: .Some(t.border), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.45 })
+            let panel = v.style(ui.Style { radius: 9.0, bg: .Some(t.card), border_w: 1.0, border: .Some(t.border), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.45 })
             v.col("panel", ui.Box { w: .Fixed(MENU_W), h: .Fixed(panel_h), style: panel }) { mut v =>
                 v.scroll("items", ui.Box { h: .Fill, pad: ui.Insets.all(4.0) }) { mut v =>
                     for i in 0..items.len() { v.row_ix(i, ui.Box {}) { mut v => menu_row(mut v, items[i], t) } }
@@ -72,33 +256,69 @@ priv fn menu(s: State, m: Menu, w: f32, h: f32, mut v: ui.View<Msg>) {
 }
 
 priv fn menu_row(mut v: ui.View<Msg>, it: Item, t: Theme) {
-    let f = font(12.0, ui.FACE_REGULAR)
-    let label = fit(mut v, it.label, f, MENU_W - 28.0)
-    let st = v.style(ui.Style { font: f, color: .Some(if it.danger { t.bad } else { t.text }), radius: 5.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(t.raised), pad: ui.Insets.xy(10.0, 6.0) })
+    if it.heading {
+        if it.label.is_empty() {
+            v.col("line", ui.Box { h: .Fixed(MENU_LINE), justify: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => rule(mut v, "rule", t) }
+        } else {
+            v.row("head", ui.Box { h: .Fixed(MENU_HEAD), align: .End, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 4.0 } }) { mut v =>
+                say_fit(mut v, "text", it.label, MENU_W - 28.0, T_SMALL, ui.FACE_SEMIBOLD, t.faint)
+            }
+        }
+        return
+    }
+    let f = font(T_LABEL, ui.FACE_REGULAR)
+    let label = fit(mut v, it.label, f, MENU_W - 32.0)
+    let st = v.style(ui.Style { font: f, color: .Some(if it.danger { t.bad } else { t.text }), radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(t.raised), pad: ui.Insets.xy(10.0, 7.0) })
     v.button_box("item", label, .Fill, .Fixed(MENU_ROW), st, it.msg.clone())
+}
+
+/// What the pointer rests on says what it does.
+priv fn tooltip(s: State, tip: Tip, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let f = font(T_LABEL, ui.FACE_REGULAR)
+    let tw = std.f32.min(v.measure_text(tip.text, f) + 22.0, 340.0)
+    let left = std.f32.clamp(tip.x, 8.0, std.f32.max(w - tw - 8.0, 8.0))
+    // Above what it explains when there is no room below.
+    let top = if tip.y + 40.0 > h { tip.y - 70.0 } else { tip.y }
+    v.col("tip", ui.Box { h: .Fill, pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.decorative()
+        let st = v.style(ui.Style { radius: 7.0, bg: .Some(if t.light { rgb(0x23252b) } else { rgb(0xeceef2) }), pad: ui.Insets.xy(11.0, 7.0), shadow_blur: 10.0, shadow_dy: 3.0, shadow_alpha: 0.35, fade_enter: true })
+        v.col("box", ui.Box { w: .Fixed(tw), style: st }) { mut v =>
+            v.text("text", tip.text, v.style(ui.Style { font: f, color: .Some(if t.light { rgb(0xf4f5f7) } else { rgb(0x16181c) }) }))
+        }
+    }
 }
 
 /// The field of the rename question, to give it the keys.
 pub fn name_field() -> ui.Id { ui.key("window").child("rename").child("place").child("panel").child("name").child("field") }
 
+/// Where the keys go when `what` is being renamed.
+pub fn rename_field(s: State, what: Naming) -> ui.Id {
+    match what {
+        .Strip { id } => card_name_field(s, .Strip { id })
+        .Bus { id } => card_name_field(s, .Bus { id })
+        .Device => name_field()
+    }
+}
+
 priv fn rename(s: State, n: Rename, mut v: ui.View<Msg>) {
     let t = s.theme
-    let title = match n.what { .Strip { .. } => "Rename input", .Bus { .. } => "Rename output", .Device => "Name this device" }
-    let note = match n.what { .Device => "Other devices on the network see this name.", _ => "" }
+    let title = match n.what { .Strip { .. } => "Rename input", .Bus { .. } => "Rename output", .Device => "Name this computer" }
+    let note = match n.what { .Device => "Other computers on the network see this name.", _ => "" }
     v.stack("rename", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.overlay) }) }) { mut v =>
         v.rect("away", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
         v.on_click(.NameCancel)
         v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            let panel = v.style(ui.Style { radius: 12.0, bg: .Some(t.card), border_w: 1.0, border: .Some(t.border), pad: ui.Insets.all(20.0), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.5 })
-            v.col("panel", ui.Box { w: .Fixed(380.0), gap: 14.0, style: panel }) { mut v =>
+            let panel = v.style(ui.Style { radius: 12.0, bg: .Some(t.card), border_w: 1.0, border: .Some(t.border), pad: ui.Insets.all(22.0), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.5 })
+            v.col("panel", ui.Box { w: .Fixed(400.0), gap: 14.0, style: panel }) { mut v =>
                 v.key(.Escape, ui.Mods {}, .NameCancel)
                 v.key(.Enter, ui.Mods {}, .NameDone)
-                say(mut v, "title", title, 15.0, ui.FACE_SEMIBOLD, t.text)
-                v.stack("name", ui.Box { h: .Fixed(34.0) }) { mut v =>
-                    let st = v.style(ui.Style { font: font(13.0, ui.FACE_REGULAR), color: .Some(t.text), caret_ink: .Some(t.text), radius: 6.0, bg: .Some(t.track), border_w: 1.0, border: .Some(t.border), pad: ui.Insets.xy(10.0, 8.0) })
+                say(mut v, "title", title, T_HEAD, ui.FACE_SEMIBOLD, t.text)
+                v.stack("name", ui.Box { h: .Fixed(36.0) }) { mut v =>
+                    let st = v.style(ui.Style { font: font(T_BODY, ui.FACE_REGULAR), color: .Some(t.text), caret_ink: .Some(t.text), radius: 7.0, bg: .Some(t.track), border_w: 1.0, border: .Some(t.border), pad: ui.Insets.xy(10.0, 8.0) })
                     v.field("field", title, n.text, ui.FieldSpec { h: .Fill, style: st }, { move text => .NameText { text } })
                 }
-                if note.len() > 0 { say(mut v, "note", note, 12.0, ui.FACE_REGULAR, t.muted) }
+                if note.len() > 0 { say(mut v, "note", note, T_LABEL, ui.FACE_REGULAR, t.muted) }
                 v.row("answers", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                     v.space()
                     button(mut v, "cancel", "Cancel", t, .NameCancel)
@@ -113,10 +333,10 @@ priv fn rename(s: State, n: Rename, mut v: ui.View<Msg>) {
 priv fn notice(s: State, mut v: ui.View<Msg>) {
     let t = s.theme
     v.col("notice", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 16.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
-        let st = v.style(ui.Style { radius: 8.0, bg: .Some(t.raised), border_w: 1.0, border: .Some(if s.notice_error { t.bad } else { t.border }), shadow_blur: 12.0, shadow_dy: 4.0, shadow_alpha: 0.35, fade_enter: true })
-        v.row("pill", ui.Box { w: .Hug, align: .Center, pad: ui.Insets.xy(12.0, 8.0), style: st }) { mut v =>
+        let st = v.style(ui.Style { radius: 9.0, bg: .Some(t.raised), border_w: 1.0, border: .Some(if s.notice_error { t.bad } else { t.border }), shadow_blur: 12.0, shadow_dy: 4.0, shadow_alpha: 0.35, fade_enter: true })
+        v.row("pill", ui.Box { w: .Hug, align: .Center, pad: ui.Insets.xy(14.0, 10.0), style: st }) { mut v =>
             v.on_click(.DismissNotice)
-            say(mut v, "text", s.notice, 12.0, ui.FACE_REGULAR, t.text)
+            say(mut v, "text", s.notice, T_LABEL, ui.FACE_REGULAR, t.text)
         }
     }
 }

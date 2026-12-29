@@ -41,10 +41,12 @@ test "meters jump up and fall at 24 dB a second" {
 
 test "the mixer moves by whole cards and stays on them" {
     let s = sample()
+    // Mic; the empty Computer sound; A and B, both what you hear; the empty Apps hear.
     assert s.cards() == 5
-    s.first = 3
+    s.first = 4
+    // Four groups, each empty: four cards.
     s.take_state(proto.EngineState {})
-    assert s.first == 0
+    assert s.cards() == 4 && s.first == 0
 }
 
 test "every demo state reads" {
@@ -52,7 +54,7 @@ test "every demo state reads" {
 }
 
 priv fn check_demos() needs { std.sys.Fs } {
-    for f in ["app/demo/first-run.json", "app/demo/busy.json", "app/demo/problems.json"] {
+    for f in ["app/demo/first-run.json", "app/demo/default.json", "app/demo/busy.json", "app/demo/problems.json"] {
         let e = read_demo(f)
         assert e.is_some()
     }

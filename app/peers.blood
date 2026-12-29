@@ -1,73 +1,87 @@
-/// The devices panel: this device, the others on the network and the state of each link, what
-/// can be done with each, and the video going either way.
+/// "Other computers": this computer's name, the others running Relay on the network and the state
+/// of each link, what can be done with each, and the video going either way. Optional, so it has
+/// a page of its own rather than room on the mixer.
 namespace app
 
-priv const ROW_W: f32 = PEERS_W - 28.0
+priv const NET_W: f32 = 640.0
+priv const ROW_W: f32 = NET_W
 /// Room inside a card, less a little so measured text never wraps.
-priv const INSIDE_W: f32 = ROW_W - 28.0
+priv const INSIDE_W: f32 = ROW_W - 40.0
 
-pub fn peers_panel(s: State, h: f32, mut v: ui.View<Msg>) {
+pub fn network_page(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
     let t = s.theme
+    if !s.has_state { v.rect("empty", ui.Box { h: .Fixed(h) }); return }
     let net = s.engine.network
-    v.row("peers", ui.Box { w: .Fixed(PEERS_W), h: .Fixed(h) }) { mut v =>
-        v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(t.border) }) })
-        v.scroll("list", ui.Box { h: .Fill, gap: 10.0, style: v.style(ui.Style { bg: .Some(t.panel), pad: ui.Insets.all(14.0) }) }) { mut v =>
-            if !s.has_state { return }
-            v.row("head", ui.Box { h: .Fixed(16.0), align: .Center }) { mut v =>
-                section_title(mut v, "title", "DEVICES", t)
-                v.space()
-                say_fit(mut v, "me", net.this_name, 150.0, 11.0, ui.FACE_REGULAR, t.muted)
+    let side = std.f32.max((w - NET_W) / 2.0, 24.0)
+    v.scroll("network", ui.Box { h: .Fixed(h), gap: 12.0, style: v.style(ui.Style { pad: ui.Insets { left: side, top: 26.0, right: side, bottom: 32.0 } }) }) { mut v =>
+        v.row("head", ui.Box { w: .Fixed(NET_W), align: .Center, gap: 12.0 }) { mut v =>
+            v.col("words", ui.Box { w: .Fixed(NET_W - 80.0), gap: 4.0 }) { mut v =>
+                say(mut v, "title", "Other computers", T_HEAD, ui.FACE_SEMIBOLD, t.text)
+                v.text("note", "Send sound and video to other computers running Relay on this network, and hear or watch what they send.", v.style(ink(T_LABEL, ui.FACE_REGULAR, t.muted)))
             }
-            v.col("items", ui.Box { gap: 6.0 }) { mut v =>
-                if !net.enabled {
-                    say(mut v, "off", "Network is off.", 12.0, ui.FACE_REGULAR, t.muted)
-                } else if net.problem is .Some(why) {
-                    v.row("problem", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                        dot(mut v, "dot", t.bad, 8.0)
-                        say_fit(mut v, "text", why, ROW_W - 14.0, 12.0, ui.FACE_REGULAR, t.bad)
-                    }
-                }
-                if net.enabled && net.firewall_blocked {
-                    v.row("firewall", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                        dot(mut v, "dot", t.warn, 8.0)
-                        say(mut v, "text", "Windows Firewall is blocking Relay", 12.0, ui.FACE_REGULAR, t.warn)
-                        v.space()
-                        button(mut v, "fix", "Fix", t, .Cmd { command: .FixFirewall })
-                    }
-                }
-                if net.enabled && net.peers.is_empty() && net.problem.is_none() {
-                    say(mut v, "looking", "Looking for devices…", 12.0, ui.FACE_REGULAR, t.muted)
-                }
-                for i in 0..net.peers.len() { v.col_ix(i, ui.Box {}) { mut v => peer_row(s, net.peers[i], mut v) } }
+            v.space()
+            toggle(mut v, "on", "Find other computers on this network", net.enabled, t, .Cmd { command: .SetNetworkEnabled { on: !net.enabled } })
+        }
+        if !net.enabled {
+            v.col("off", ui.Box { w: .Fixed(NET_W), pad: ui.Insets.xy(0.0, 24.0), align: .Center }) { mut v =>
+                say(mut v, "text", "Off. Turn it on to find other computers.", T_BODY, ui.FACE_REGULAR, t.muted)
+            }
+            return
+        }
+        v.row("me", ui.Box { w: .Fixed(NET_W), align: .Center, gap: 10.0 }) { mut v =>
+            say(mut v, "label", "This computer is", T_LABEL, ui.FACE_REGULAR, t.muted)
+            say_fit(mut v, "name", net.this_name, NET_W - 260.0, T_LABEL, ui.FACE_SEMIBOLD, t.text)
+            let st = v.style(ui.Style { font: font(T_LABEL, ui.FACE_REGULAR), color: .Some(t.accent), hover_color: .Some(t.text), bg: .Some(ui.Color.clear()) })
+            v.button_styled("rename", "Rename", st, .StartRename { what: .Device })
+        }
+        if net.problem is .Some(why) { warning(mut v, "problem", why, t.bad, "", .CloseMenu, t) }
+        if net.firewall_blocked { warning(mut v, "firewall", "Windows Firewall is blocking other computers from reaching this one.", t.warn, "Fix", .Cmd { command: .FixFirewall }, t) }
+        if net.peers.is_empty() && net.problem.is_none() {
+            v.col("looking", ui.Box { w: .Fixed(NET_W), pad: ui.Insets.xy(0.0, 24.0), align: .Center, gap: 6.0 }) { mut v =>
+                say(mut v, "text", "Looking for other computers…", T_BODY, ui.FACE_REGULAR, t.muted)
+                say(mut v, "hint", "Start Relay on another computer on this network and it shows up here.", T_LABEL, ui.FACE_REGULAR, t.faint)
             }
         }
+        for i in 0..net.peers.len() { v.col_ix(i, ui.Box { w: .Fixed(NET_W) }) { mut v => peer_row(s, net.peers[i], mut v) } }
+    }
+}
+
+/// A line about something wrong with the network, with what fixes it when `action` isn't empty.
+priv fn warning(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color, action: str, move msg: Msg, t: Theme) {
+    let st = v.style(ui.Style { radius: 9.0, bg: .Some(ui.Color.mix_srgb(t.card, color, 0.1)), border_w: 1.0, border: .Some(ui.Color.mix_srgb(t.card, color, 0.45)) })
+    v.row(key, ui.Box { w: .Fixed(NET_W), h: .Fixed(46.0), align: .Center, gap: 12.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 8.0, bottom: 0.0 }, style: st }) { mut v =>
+        dot(mut v, "dot", color, 9.0)
+        say_fit(mut v, "text", text, NET_W - 140.0, T_BODY, ui.FACE_REGULAR, t.text)
+        v.space()
+        if action.len() > 0 { primary_button(mut v, "fix", action, t, msg) }
     }
 }
 
 priv fn peer_row(s: State, p: proto.Peer, mut v: ui.View<Msg>) {
     let t = s.theme
     let expanded = s.expanded == p.id
-    let st = v.style(ui.Style { radius: 8.0, bg: .Some(t.card), border_w: 1.0, border: .Some(if p.state is .Incoming { t.accent } else { t.border }) })
-    v.col("peer", ui.Box { gap: 8.0, pad: ui.Insets.all(10.0), style: st }) { mut v =>
+    let st = v.style(ui.Style { radius: 10.0, bg: .Some(t.card), border_w: 1.0, border: .Some(if p.state is .Incoming { t.accent } else { t.border }) })
+    v.col("peer", ui.Box { gap: 10.0, pad: ui.Insets.all(16.0), style: st }) { mut v =>
         v.row("head", ui.Box { gap: 8.0, align: .Center, style: v.style(ui.Style { radius: 4.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(t.card_hover) }) }) { mut v =>
             v.on_click(.Expand { peer: p.id.clone() })
-            dot(mut v, "dot", link_color(t, p.state), 8.0)
+            dot(mut v, "dot", link_color(t, p.state), 9.0)
             let plat = platform_name(p.platform)
-            let room = INSIDE_W - 16.0 - v.measure_text(plat, font(11.0, ui.FACE_REGULAR)) - 8.0
-            v.col("names", ui.Box { gap: 1.0 }) { mut v =>
-                say_fit(mut v, "name", p.name, room, 13.0, ui.FACE_SEMIBOLD, t.text)
-                say_fit(mut v, "status", link_text(p), room, 11.0, ui.FACE_REGULAR, t.muted)
+            let room = INSIDE_W - 16.0 - v.measure_text(plat, font(T_LABEL, ui.FACE_REGULAR)) - 8.0
+            v.col("names", ui.Box { gap: 2.0 }) { mut v =>
+                say_fit(mut v, "name", p.name, room, T_TITLE, ui.FACE_SEMIBOLD, t.text)
+                say_fit(mut v, "status", link_text(p), room, T_LABEL, ui.FACE_REGULAR, t.muted)
             }
-            say(mut v, "platform", platform_name(p.platform), 11.0, ui.FACE_REGULAR, t.faint)
+            v.space()
+            say(mut v, "platform", platform_name(p.platform), T_LABEL, ui.FACE_REGULAR, t.faint)
         }
         actions(s, p, mut v)
         media(s, p, mut v)
         if expanded {
             v.col("details", ui.Box { gap: 2.0 }) { mut v =>
                 let lines = stats_lines(p)
-                for i in 0..lines.len() { v.row_ix(i, ui.Box {}) { mut v => say_fit(mut v, "line", lines[i], INSIDE_W, 11.0, ui.FACE_REGULAR, t.muted) } }
+                for i in 0..lines.len() { v.row_ix(i, ui.Box {}) { mut v => say_fit(mut v, "line", lines[i], INSIDE_W, T_SMALL, ui.FACE_REGULAR, t.muted) } }
                 if p.paired {
-                    let forget = v.style(ui.Style { font: font(11.0, ui.FACE_REGULAR), color: .Some(t.bad), hover_color: .Some(t.text), bg: .Some(ui.Color.clear()) })
+                    let forget = v.style(ui.Style { font: font(T_SMALL, ui.FACE_REGULAR), color: .Some(t.bad), hover_color: .Some(t.text), bg: .Some(ui.Color.clear()) })
                     v.row("forget", ui.Box { w: .Hug }) { mut v => v.button_styled("forget", "Forget this device", forget, .Cmd { command: .ForgetPeer { peer: p.id.clone() } }) }
                 }
             }
@@ -90,7 +104,15 @@ priv fn actions(s: State, p: proto.Peer, mut v: ui.View<Msg>) {
             list.push(Action { key: "deny", label: "Decline", msg: .Cmd { command: .RejectPeer { peer: id.clone() } } })
         }
         .Live | .Degraded { .. } => {
-            if !sending_audio(s, id) { list.push(Action { key: "send", label: "Send audio", msg: .Cmd { command: .AddBus { sink: .Network { peer: id.clone() } } } }) }
+            if !sending_audio(s, id) { list.push(Action { key: "send", label: "Send sound", msg: .Cmd { command: .AddBus { sink: .Network { peer: id.clone() } } } }) }
+            // Sound it sends that no input plays yet.
+            for st in p.incoming {
+                if st.kind != .Audio { continue }
+                let src = proto.Source.Network { peer: id.clone(), stream: st.id }
+                let heard = false
+                for x in s.engine.mixer.strips { if x.source == src { heard = true } }
+                if !heard { list.push(Action { key: "hear-${st.id}", label: "Hear its sound", msg: .Cmd { command: .AddStrip { source: src } } }) }
+            }
             let video = s.engine.video
             let sent: Option<u32> = .None
             for x in video.sending { if x.peer == id { sent = .Some(x.id) } }
@@ -149,10 +171,10 @@ priv fn actions(s: State, p: proto.Peer, mut v: ui.View<Msg>) {
 }
 
 priv fn more(mut v: ui.View<Msg>, peer: str, t: Theme) {
-    let f = ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center)
-    let st = v.style(ui.Style { radius: 6.0, bg: .Some(t.raised), hover_bg: .Some(t.card_hover) })
-    v.row("more", ui.Box { w: .Fixed(v.measure_text("More ▾", f) + 22.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: st }) { mut v =>
-        say(mut v, "text", "More ▾", 12.0, ui.FACE_REGULAR, t.text)
+    let f = ui.Font.aligned(T_LABEL, ui.FACE_REGULAR, .Center)
+    let st = v.style(ui.Style { radius: 7.0, bg: .Some(t.raised), hover_bg: .Some(t.card_hover) })
+    v.row("more", ui.Box { w: .Fixed(v.measure_text("More ▾", f) + 28.0), h: .Fixed(BUTTON_H), align: .Center, justify: .Center, style: st }) { mut v =>
+        say(mut v, "text", "More ▾", T_LABEL, ui.FACE_REGULAR, t.text)
     }
     v.on_input({ move e =>
         match e.kind {
@@ -177,7 +199,7 @@ priv fn media(s: State, p: proto.Peer, mut v: ui.View<Msg>) {
             if x.peer != p.id { continue }
             let what = "Video"
             for src in video.sources { if src.key == x.source { what = src.name.clone() } }
-            v.row_ix(i, ui.Box {}) { mut v => say_fit(mut v, "line", sending_text(x, what), INSIDE_W, 11.0, ui.FACE_REGULAR, if x.status is .Error { .. } { t.bad } else { t.muted }) }
+            v.row_ix(i, ui.Box {}) { mut v => say_fit(mut v, "line", sending_text(x, what), INSIDE_W, T_SMALL, ui.FACE_REGULAR, if x.status is .Error { .. } { t.bad } else { t.muted }) }
         }
         for i in 0..p.incoming.len() {
             let inc = p.incoming[i]
@@ -187,13 +209,13 @@ priv fn media(s: State, p: proto.Peer, mut v: ui.View<Msg>) {
             for r in video.receiving { if r.peer == p.id && r.stream == inc.id { shown = .Some(r.clone()) } }
             v.row_at("in", i, ui.Box { gap: 6.0, align: .Center }) { mut v =>
                 if shown is .Some(r) {
-                    say_fit(mut v, "line", receiving_text(r, label), INSIDE_W - (if video.camera_supported { 66.0 } else { 0.0 }), 11.0, ui.FACE_REGULAR, t.muted)
+                    say_fit(mut v, "line", receiving_text(r, label), INSIDE_W - (if video.camera_supported { 90.0 } else { 0.0 }), T_SMALL, ui.FACE_REGULAR, t.muted)
                     if video.camera_supported {
                         v.space()
-                        chip(mut v, "camera", "Camera", r.as_camera, 60.0, t, .Cmd { command: .SetVideoCamera { peer: p.id.clone(), stream: inc.id, on: !r.as_camera } })
+                        chip(mut v, "camera", "Camera", r.as_camera, 80.0, t, .Cmd { command: .SetVideoCamera { peer: p.id.clone(), stream: inc.id, on: !r.as_camera } })
                     }
                 } else {
-                    say_fit(mut v, "line", "${label} available", INSIDE_W - 64.0, 11.0, ui.FACE_REGULAR, t.muted)
+                    say_fit(mut v, "line", "${label} available", INSIDE_W - 90.0, T_SMALL, ui.FACE_REGULAR, t.muted)
                     v.space()
                     button(mut v, "watch", "Watch", t, .Cmd { command: .WatchVideo { peer: p.id.clone(), stream: inc.id } })
                 }
