@@ -1,0 +1,110 @@
+/// Demo views of the effects editor, the mic setup and the level check, for trying them and for
+/// screenshots without a microphone: `RELAY_DEMO_VIEW=sound:<what>`. `<what>` is `part:<eq|gate|
+/// compressor|limiter|denoise>`, `band:<n>`, `presets`, `kind:<n>`, `reset`, `typing:<text>`,
+/// `busy` (effects on and working), `mic:<step>` (`intro`, `room`, `normal`, `loud`, `heard`,
+/// `listening`, `applied`, `recording`, `playing`, `asking`, `finished`, `failed`) for input 3, and
+/// `levels:<off|fixed|tested>` for output 1.
+namespace app
+
+pub fn State.sound_demo(mut s: State, rest: str) {
+    let bits = rest.split(":")
+    let what = if bits.len() > 0 { bits[0].clone() } else { "" }
+    let arg = if bits.len() > 1 { bits[1].clone() } else { "" }
+    let n = (std.num.parse_u64(arg) ?? 0)
+    if what == "part" {
+        for p in [FxPart.Denoise, .Gate, .Eq, .Compressor, .Limiter] { if part_key(p) == arg { s.sound.part = p } }
+    }
+    else if what == "band" { s.sound.band = n }
+    else if what == "presets" { s.sound.popup = .Presets }
+    else if what == "kind" { s.sound.popup = .Kind { i: n } }
+    else if what == "reset" { s.sound.popup = .ConfirmReset }
+    else if what == "typing" { s.sound.typing = .Some(Typing { key: .Band { i: s.sound.band, what: .Freq }, text: arg }) }
+    else if what == "busy" { s.demo_busy() }
+    else if what == "mic" { s.engine.mic_setup = demo_mic(arg) }
+    else if what == "levels" { s.engine.levels = demo_levels_check(arg); s.sound.tested = arg == "tested" }
+}
+
+/// The microphone with the settings the setup would give it.
+priv fn State.demo_busy(mut s: State) {
+    for x in mut s.engine.mixer.strips {
+        if x.id != 3 { continue }
+        x.gain_db = 9.0
+        x.effects.denoise = true
+        x.effects.gate = dsp.GateParams { enabled: true, threshold_db: -48.0, range_db: 24.0, attack_ms: 2.0, hold_ms: 150.0, release_ms: 200.0 }
+        x.effects.compressor = dsp.CompressorParams { enabled: true, threshold_db: -25.0, ratio: 3.0, knee_db: 6.0, attack_ms: 8.0, release_ms: 150.0, makeup_db: 0.0 }
+        x.effects.limiter = dsp.LimiterParams { enabled: true, ceiling_db: -1.0, release_ms: 60.0 }
+        x.effects.eq = dsp.eq_preset("Voice clarity") ?? dsp.EqBand.default_layout()
+        x.effects.eq_enabled = true
+    }
+}
+
+priv fn take(floor: f32, active: f32, high: f32, peak: f32) -> dsp.Measure {
+    dsp.Measure { seconds: 4.0, peak_db: peak, rms_db: active - 2.0, floor_db: floor, active_db: active, high_db: high, clipped: 0, bands: [] }
+}
+
+priv fn demo_mic(step: str) -> proto.MicSetup {
+    let m = proto.MicSetup { strip: 3, step: .Ready, windows_level: 80.0 }
+    let room = take(-62.0, -61.0, -52.0, -51.0)
+    let normal = take(-61.0, -29.0, -12.0, -11.0)
+    let loud = take(-54.0, -21.0, -4.0, -3.0)
+    let changes: Vec<str> = [
+        "Gain +9.0 dB: your normal voice sits near -20 dB, with room above it for loud moments."
+        "Noise suppression on: the room (-53 dB after the gain) would be heard behind your voice."
+        "Gate: turns the room down while you're silent; it opens above -48 dB, between the room (-62) and your voice (-29)."
+        "Compressor 3:1 above -25 dB: loud moments come out only a little louder than normal ones."
+        "Limiter at -1 dB: nothing goes over, however loud you get."
+        "EQ: rumble below 100 Hz removed; your voice is balanced, so nothing else."
+    ]
+    if step == "room" || step == "normal" || step == "loud" || step == "heard" || step == "listening" { m.room = .Some(room.clone()) }
+    if step == "loud" || step == "heard" { m.normal = .Some(normal.clone()) }
+    if step == "heard" { m.loud = .Some(loud.clone()) }
+    if step == "intro" || step == "room" || step == "normal" || step == "loud" || step == "heard" { return m }
+    if step == "listening" {
+        m.step = .Listening { take: .Normal, done: 0.45 }
+        m.level_db = -27.0
+        return m
+    }
+    m.room = .Some(room)
+    m.normal = .Some(normal)
+    m.loud = .Some(loud)
+    m.changes = changes
+    m.can_undo = true
+    m.step = if step == "applied" { .Applied }
+        else if step == "recording" { .Recording { done: 0.6 } }
+        else if step == "playing" { .Playing { done: 0.3 } }
+        else if step == "asking" { .Asking }
+        else if step == "finished" { .Finished }
+        else { .Failed { why: "Couldn't listen to the microphone: it is in use by another program in exclusive mode." } }
+    if step == "recording" { m.level_db = -24.0 }
+    if step == "finished" { m.changes.push("Gain +6.0 dB: it was too loud.") }
+    if step == "failed" { m.can_undo = false }
+    m
+}
+
+priv fn demo_levels_check(how: str) -> proto.LevelCheck {
+    let c = proto.LevelCheck { bus: 1 }
+    let spk = "Speakers (Realtek)"
+    if how == "off" {
+        c.stages = [
+            proto.LevelStage { what: "Spotify's volume in Windows", value: "35 %", ok: false, advice: "Turned down in Windows' volume mixer. Fix sets it to 100 % and turns ${spk} down to match.", group: "Computer sound" }
+            proto.LevelStage { what: "Windows' volume for Relay's speakers", value: "100 %", ok: true, advice: "", group: "Computer sound" }
+            proto.LevelStage { what: "Relay's gain for Computer sound", value: "-14.0 dB", ok: false, advice: "Far from 0 dB. Fix sets it to 0 dB and moves the difference to ${spk}.", group: "Computer sound" }
+            proto.LevelStage { what: "Relay's gain for Speakers", value: "0.0 dB", ok: true, advice: "", group: "" }
+            proto.LevelStage { what: "Windows' volume for ${spk}", value: "100 %", ok: true, advice: "This is where to set how loud you hear it.", group: "" }
+        ]
+        c.summary = "2 things are off on the way to ${spk}. After Fix it will be about 9 dB louder than now: ${spk} can't go lower."
+        c.fixes = 2
+        return c
+    }
+    c.stages = [
+        proto.LevelStage { what: "Spotify's volume in Windows", value: "100 %", ok: true, advice: "", group: "Computer sound" }
+        proto.LevelStage { what: "Windows' volume for Relay's speakers", value: "100 %", ok: true, advice: "", group: "Computer sound" }
+        proto.LevelStage { what: "Relay's gain for Computer sound", value: "0.0 dB", ok: true, advice: "", group: "Computer sound" }
+        proto.LevelStage { what: "Relay's gain for Speakers", value: "0.0 dB", ok: true, advice: "", group: "" }
+        proto.LevelStage { what: "Windows' volume for ${spk}", value: "31 %", ok: true, advice: "This is where to set how loud you hear it.", group: "" }
+    ]
+    c.summary = "Everything on the way passes sound at full level. Set how loud it is with the volume of ${spk}."
+    c.done = "Fixed 2 things. Play the test sound to hear how loud it is now."
+    c.can_undo = true
+    c
+}

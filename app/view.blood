@@ -18,6 +18,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             }
         }
         if s.status_open { status_details(s, w, mut v) }
+        sound_layer(s, w, h, mut v)
         if s.menu is .Some(m) { menu(s, m, w, h, mut v) }
         if s.naming is .Some(n) { if n.what == .Device { rename(s, n, mut v) } }
         if s.notice.len() > 0 { notice(s, mut v) }

@@ -1,0 +1,321 @@
+/// "Set up my mic": the engine listens to the room, a normal voice and a loud one, sets the
+/// microphone up from what it heard, records a few seconds and plays them back, then asks how it
+/// sounds. This draws whatever step `EngineState.mic_setup` is at.
+namespace app
+
+priv const WIZARD_W: f32 = 640.0
+priv const LISTEN_ROOM_S: f32 = 4.0
+priv const LISTEN_VOICE_S: f32 = 5.0
+priv const RECORD_S: f32 = 5.0
+/// Something to read aloud, so a normal voice is normal.
+priv const READ_ALOUD: str = "\"I'm testing my microphone. One, two, three, four, five. The quick brown fox jumps over the lazy dog, and then it goes to sleep.\""
+
+pub fn mic_setup(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let th = s.theme
+    let m = s.engine.mic_setup
+    let pw = std.f32.min(w - 32.0, WIZARD_W)
+    let inner = pw - 56.0
+    dialog(s, "mic-setup", pw, h, mut v) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Cmd { command: .EndMicSetup })
+        v.row("head", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.col("titles", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                say(mut v, "title", "Set up my mic", E_TITLE, ui.FACE_SEMIBOLD, th.text)
+                let name = s.name_of(.Strip { id: m.strip })
+                if name.len() > 0 { say_fit(mut v, "for", "For ${name}", inner - 100.0, E_TEXT, ui.FACE_REGULAR, th.muted) }
+            }
+            big_button(mut v, "close", if m.can_undo || m.step is .Finished { "Close" } else { "Cancel" }, false, th, .Cmd { command: .EndMicSetup })
+        }
+        steps_line(s, m, inner, mut v)
+        match m.step {
+            .Ready => ready(s, m, inner, mut v)
+            .Listening { take, done } => listening(s, take, done, m.level_db, inner, mut v)
+            .Applied => applied(s, m, inner, mut v)
+            .Recording { done } => {
+                big_line(mut v, "what", "Talk normally while Relay records.", th)
+                para(mut v, "how", "Say anything, or read the line from before. Relay plays it back in a moment, with the new settings.", inner, th)
+                progress(mut v, "progress", done, inner, th)
+                live_level(mut v, m.level_db, inner, th)
+            }
+            .Playing { done } => {
+                big_line(mut v, "what", "Listen: this is how you sound now.", th)
+                para(mut v, "how", "It plays on ${listen_name(s)}, through every setting above.", inner, th)
+                progress(mut v, "progress", done, inner, th)
+            }
+            .Asking => asking(s, m, inner, mut v)
+            .Finished => finished(s, m, inner, mut v)
+            .Failed { why } => {
+                note_box(mut v, "why", why, th.bad, inner, th)
+                v.row("actions", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    v.space()
+                    big_button(mut v, "close2", "Close", false, th, .Cmd { command: .EndMicSetup })
+                    big_button(mut v, "again", "Start over", true, th, mic_setup_msg(m.strip))
+                }
+            }
+            .Off => {}
+        }
+    }
+}
+
+/// The dimmed window and a centred card `w` wide; `body` fills the card.
+pub fn dialog(s: State, key: str, w: f32, h: f32, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    let th = s.theme
+    v.stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(th.overlay) }) }) { mut v =>
+        v.rect("away", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(16.0) }) { mut v =>
+            let panel = v.style(ui.Style { radius: 14.0, bg: .Some(th.card), border_w: 1.0, border: .Some(th.border), shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: 0.55 })
+            v.col("card", ui.Box { w: .Fixed(w), max_h: h - 32.0, style: panel }) { mut v =>
+                v.scroll("scroll", ui.Box { max_h: h - 32.0, gap: 18.0, pad: ui.Insets { left: 28.0, top: 24.0, right: 28.0, bottom: 26.0 } }) { mut v => body(mut v) }
+            }
+        }
+    }
+}
+
+/// Where the setup is: the three takes, the settings, the test.
+priv fn steps_line(s: State, m: proto.MicSetup, w: f32, mut v: ui.View<Msg>) {
+    let th = s.theme
+    let at = step_at(m)
+    let names = ["Quiet room", "Normal voice", "Loud voice", "Settings", "Listen"]
+    let cell = (w - 4.0 * 6.0) / 5.0
+    v.row("steps", ui.Box { gap: 6.0 }) { mut v =>
+        for i in 0..names.len() {
+            let done = i < at
+            let now = i == at
+            let color = if done { th.good } else if now { th.accent } else { th.border }
+            v.col_ix(i, ui.Box { w: .Fixed(cell), gap: 6.0 }) { mut v =>
+                v.rect("bar", ui.Box { h: .Fixed(4.0), style: v.style(ui.Style { radius: 2.0, bg: .Some(color) }) })
+                say_fit(mut v, "name", names[i], cell, E_SMALL, if now { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if now { th.text } else if done { th.muted } else { th.faint })
+            }
+        }
+    }
+}
+
+/// Which of the five steps is under way.
+pub fn step_at(m: proto.MicSetup) -> u64 {
+    match m.step {
+        .Listening { take, .. } => match take { .Room => 0, .Normal => 1, .Loud => 2 }
+        .Ready => if m.room.is_none() { 0 } else if m.normal.is_none() { 1 } else if m.loud.is_none() { 2 } else { 3 }
+        .Applied => 4
+        .Recording { .. } | .Playing { .. } | .Asking => 4
+        .Finished => 5
+        _ => 0
+    }
+}
+
+priv fn ready(s: State, m: proto.MicSetup, w: f32, mut v: ui.View<Msg>) {
+    let th = s.theme
+    if m.room.is_none() {
+        para(mut v, "intro", "Relay will listen to your microphone three times, a few seconds each. From that it sets Windows' level for the mic, Relay's gain, the noise suppression and gate, the compressor and limiter, and a gentle EQ. Then you hear the result, and you can undo all of it.", w, th)
+        take_card(s, "room", "1", "Stay quiet", "Sit as you normally do and don't speak for ${fixed(LISTEN_ROOM_S, 0)} seconds, so Relay hears your room: fans, the computer, the street.", w, mut v)
+        bottom_actions(mut v, th) { mut v => big_button(mut v, "go", "Listen to the room", true, th, listen(.Room, LISTEN_ROOM_S)) }
+        return
+    }
+    heard_list(s, m, w, mut v)
+    if m.normal.is_none() {
+        take_card(s, "normal", "2", "Talk normally", "Sit where you usually sit and talk as you would in a call, for ${fixed(LISTEN_VOICE_S, 0)} seconds. You can read this aloud:", w, mut v)
+        quote(mut v, w, th)
+        bottom_actions(mut v, th) { mut v =>
+            big_button(mut v, "redo", "Redo the room", false, th, listen(.Room, LISTEN_ROOM_S))
+            big_button(mut v, "go", "Start talking", true, th, listen(.Normal, LISTEN_VOICE_S))
+        }
+        return
+    }
+    if m.loud.is_none() {
+        take_card(s, "loud", "3", "Now louder", "Talk as loudly as you get when you're excited or laughing, for ${fixed(LISTEN_VOICE_S, 0)} seconds. Don't shout into the mic; just be loud.", w, mut v)
+        bottom_actions(mut v, th) { mut v =>
+            big_button(mut v, "redo", "Redo normal voice", false, th, listen(.Normal, LISTEN_VOICE_S))
+            big_button(mut v, "go", "Start talking loudly", true, th, listen(.Loud, LISTEN_VOICE_S))
+        }
+        return
+    }
+    para(mut v, "ready", "That's everything Relay needs. Set it up, then record a test to hear the result.", w, th)
+    bottom_actions(mut v, th) { mut v =>
+        big_button(mut v, "redo", "Start over", false, th, mic_setup_msg(m.strip))
+        big_button(mut v, "apply", "Set up my mic", true, th, .Cmd { command: .MicApply })
+    }
+}
+
+priv fn listen(take: proto.Take, seconds: f32) -> Msg { .Cmd { command: .MicListen { take, seconds } } }
+
+priv fn listening(s: State, take: proto.Take, done: f32, level: f32, w: f32, mut v: ui.View<Msg>) {
+    let th = s.theme
+    let (what, how) = match take {
+        .Room => ("Stay quiet…", "Relay is listening to your room.")
+        .Normal => ("Talk normally…", "As you would in a call.")
+        .Loud => ("Now loudly…", "As loud as you get when you're excited.")
+    }
+    big_line(mut v, "what", what, th)
+    para(mut v, "how", how, w, th)
+    if take == .Normal { quote(mut v, w, th) }
+    progress(mut v, "progress", done, w, th)
+    live_level(mut v, level, w, th)
+}
+
+/// What the three takes heard, a line each.
+priv fn heard_list(s: State, m: proto.MicSetup, w: f32, mut v: ui.View<Msg>) {
+    let th = s.theme
+    let st = v.style(ui.Style { radius: 10.0, bg: .Some(th.panel), border_w: 1.0, border: .Some(th.border), pad: ui.Insets.xy(16.0, 12.0) })
+    v.col("heard", ui.Box { w: .Fixed(w), gap: 8.0, style: st }) { mut v =>
+        say(mut v, "title", "What Relay heard", E_TEXT, ui.FACE_SEMIBOLD, th.muted)
+        if m.room is .Some(x) { heard_row(mut v, "room", "Your room", room_words(x), x.floor_db, th) }
+        if m.normal is .Some(x) { heard_row(mut v, "normal", "Normal voice", voice_words(x), x.active_db, th) }
+        if m.loud is .Some(x) { heard_row(mut v, "loud", "Loud voice", voice_words(x), x.active_db, th) }
+    }
+}
+
+priv fn heard_row(mut v: ui.View<Msg>, key: str, what: str, words: str, db: f32, th: Theme) {
+    v.row(key, ui.Box { h: .Fixed(26.0), align: .Center, gap: 12.0 }) { mut v =>
+        dot(mut v, "ok", th.good, 8.0)
+        v.row("what", ui.Box { w: .Fixed(130.0) }) { mut v => say(mut v, "t", what, E_BODY, ui.FACE_MEDIUM, th.text) }
+        v.row("db", ui.Box { w: .Fixed(70.0) }) { mut v => say(mut v, "t", "${fixed(db, 0)} dB", E_BODY, ui.FACE_SEMIBOLD, th.text) }
+        say(mut v, "words", words, E_TEXT, ui.FACE_REGULAR, th.muted)
+    }
+}
+
+pub fn room_words(m: dsp.Measure) -> str {
+    if m.floor_db < -70.0 { "very quiet" } else if m.floor_db < -55.0 { "quiet" } else if m.floor_db < -45.0 { "some noise" } else { "noisy" }
+}
+
+pub fn voice_words(m: dsp.Measure) -> str {
+    if m.clips() { "cut off at the top: too loud for Windows' level" }
+    else if m.active_db < dsp.QUIET_SOURCE_DB { "very quiet" }
+    else { "loudest moments at ${fixed(m.high_db, 0)} dB" }
+}
+
+priv fn applied(s: State, m: proto.MicSetup, w: f32, mut v: ui.View<Msg>) {
+    let th = s.theme
+    big_line(mut v, "what", "Your mic is set up.", th)
+    changes(s, m, w, mut v)
+    para(mut v, "next", "Now hear it: record ${fixed(RECORD_S, 0)} seconds and Relay plays them back on ${listen_name(s)}.", w, th)
+    bottom_actions(mut v, th) { mut v =>
+        if m.can_undo { big_button(mut v, "undo", "Undo all", false, th, .Cmd { command: .MicUndo }) }
+        big_button(mut v, "record", "Record a test", true, th, .Cmd { command: .MicRecord { seconds: RECORD_S } })
+    }
+}
+
+/// What the setup changed, a line each.
+priv fn changes(s: State, m: proto.MicSetup, w: f32, mut v: ui.View<Msg>) {
+    let th = s.theme
+    if m.changes.is_empty() { return }
+    let st = v.style(ui.Style { radius: 10.0, bg: .Some(th.panel), border_w: 1.0, border: .Some(th.border), pad: ui.Insets.xy(16.0, 14.0) })
+    v.col("changes", ui.Box { w: .Fixed(w), gap: 9.0, style: st }) { mut v =>
+        say(mut v, "title", "What changed", E_TEXT, ui.FACE_SEMIBOLD, th.muted)
+        for i in 0..m.changes.len() {
+            v.row_ix(i, ui.Box { gap: 10.0 }) { mut v =>
+                v.col("mark", ui.Box { pad: ui.Insets { left: 0.0, top: 7.0, right: 0.0, bottom: 0.0 } }) { mut v => dot(mut v, "dot", th.accent, 6.0) }
+                v.col("text", ui.Box { w: .Fixed(w - 52.0) }) { mut v => v.text("t", m.changes[i], v.style(ink(E_TEXT, ui.FACE_REGULAR, th.text))) }
+            }
+        }
+    }
+}
+
+priv fn asking(s: State, m: proto.MicSetup, w: f32, mut v: ui.View<Msg>) {
+    let th = s.theme
+    big_line(mut v, "what", "How does it sound?", th)
+    para(mut v, "how", "Too quiet or too loud, and Relay changes it by 3 dB and plays it again.", w, th)
+    v.row("answers", ui.Box { gap: 10.0 }) { mut v =>
+        let cell = (w - 20.0) / 3.0
+        answer(mut v, "quiet", "Too quiet", cell, false, th, .Cmd { command: .MicAnswer { answer: .TooQuiet } })
+        answer(mut v, "good", "Good", cell, true, th, .Cmd { command: .MicAnswer { answer: .Good } })
+        answer(mut v, "loud", "Too loud", cell, false, th, .Cmd { command: .MicAnswer { answer: .TooLoud } })
+    }
+    changes(s, m, w, mut v)
+    bottom_actions(mut v, th) { mut v =>
+        if m.can_undo { big_button(mut v, "undo", "Undo all", false, th, .Cmd { command: .MicUndo }) }
+        big_button(mut v, "again", "Play it again", false, th, .Cmd { command: .MicReplay })
+        big_button(mut v, "rerecord", "Record again", false, th, .Cmd { command: .MicRecord { seconds: RECORD_S } })
+    }
+}
+
+priv fn finished(s: State, m: proto.MicSetup, w: f32, mut v: ui.View<Msg>) {
+    let th = s.theme
+    big_line(mut v, "what", if m.can_undo { "All set." } else { "Done." }, th)
+    changes(s, m, w, mut v)
+    if m.can_undo { para(mut v, "how", "You can change any of it in the effects editor. Undo all puts everything back as it was before the setup.", w, th) }
+    bottom_actions(mut v, th) { mut v =>
+        if m.can_undo { big_button(mut v, "undo", "Undo all", false, th, .Cmd { command: .MicUndo }) }
+        big_button(mut v, "done", "Done", true, th, .Cmd { command: .EndMicSetup })
+    }
+}
+
+/// Where the test plays: the first output with a device.
+priv fn listen_name(s: State) -> str {
+    for b in s.engine.mixer.buses { if b.sink is .Device { .. } { return b.name.clone() } }
+    "your speakers"
+}
+
+// ---- Pieces ------------------------------------------------------------------------------------
+
+priv fn take_card(s: State, key: str, n: str, title: str, text: str, w: f32, mut v: ui.View<Msg>) {
+    let th = s.theme
+    let st = v.style(ui.Style { radius: 12.0, bg: .Some(tint(th.accent, 0.08)), border_w: 1.0, border: .Some(tint(th.accent, 0.35)), pad: ui.Insets.all(18.0) })
+    v.row(key, ui.Box { w: .Fixed(w), gap: 16.0, style: st }) { mut v =>
+        let dot_st = v.style(ui.Style { corners: .Circle, bg: .Some(th.accent) })
+        v.row("n", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: dot_st }) { mut v =>
+            v.text("t", n, v.style(ui.Style { font: ui.Font.aligned(E_BODY, ui.FACE_BOLD, .Center), color: .Some(th.accent_text) }))
+        }
+        v.col("words", ui.Box { w: .Fixed(w - 36.0 - 32.0 - 16.0), gap: 6.0 }) { mut v =>
+            say(mut v, "title", title, E_HEAD, ui.FACE_SEMIBOLD, th.text)
+            v.text("text", text, v.style(ink(E_TEXT, ui.FACE_REGULAR, th.text)))
+        }
+    }
+}
+
+priv fn quote(mut v: ui.View<Msg>, w: f32, th: Theme) {
+    let st = v.style(ui.Style { radius: 8.0, bg: .Some(th.raised), pad: ui.Insets.xy(16.0, 12.0) })
+    v.col("quote", ui.Box { w: .Fixed(w), style: st }) { mut v =>
+        v.text("t", READ_ALOUD, v.style(ink(E_BODY, ui.FACE_MEDIUM, th.text)))
+    }
+}
+
+pub fn big_line(mut v: ui.View<Msg>, key: str, text: str, th: Theme) { say(mut v, key, text, E_HEAD + 3.0, ui.FACE_SEMIBOLD, th.text) }
+
+pub fn para(mut v: ui.View<Msg>, key: str, text: str, w: f32, th: Theme) {
+    v.col(key, ui.Box { w: .Fixed(w) }) { mut v => v.text("t", text, v.style(ink(E_BODY, ui.FACE_REGULAR, th.muted))) }
+}
+
+pub fn note_box(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color, w: f32, th: Theme) {
+    let st = v.style(ui.Style { radius: 10.0, bg: .Some(ui.Color.mix_srgb(th.card, color, 0.1)), border_w: 1.0, border: .Some(ui.Color.mix_srgb(th.card, color, 0.45)), pad: ui.Insets.xy(16.0, 12.0) })
+    v.row(key, ui.Box { w: .Fixed(w), gap: 12.0, style: st }) { mut v =>
+        v.col("mark", ui.Box { pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v => dot(mut v, "dot", color, 9.0) }
+        v.col("text", ui.Box { w: .Fixed(w - 60.0) }) { mut v => v.text("t", text, v.style(ink(E_BODY, ui.FACE_REGULAR, th.text))) }
+    }
+}
+
+/// Buttons at the bottom right.
+pub fn bottom_actions(mut v: ui.View<Msg>, th: Theme, body: |mut ui.View<Msg>| -> ()) {
+    let _ = th
+    v.row("actions", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.space()
+        body(mut v)
+    }
+}
+
+pub fn progress(mut v: ui.View<Msg>, key: str, done: f32, w: f32, th: Theme) {
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(10.0) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, 10.0), radius: 5.0, fill: th.track })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w * std.f32.clamp(done, 0.0, 1.0), 10.0), radius: 5.0, fill: th.accent })
+    }
+}
+
+/// How loud the microphone is right now, as a bar from -60 to 0 dB.
+priv fn live_level(mut v: ui.View<Msg>, db: f32, w: f32, th: Theme) {
+    let bar_w = w - 140.0
+    let k = std.f32.clamp((db + 60.0) / 60.0, 0.0, 1.0)
+    let color = if db > -3.0 { th.meter_hi } else if db > -12.0 { th.meter_mid } else { th.meter_lo }
+    v.row("level", ui.Box { h: .Fixed(24.0), align: .Center, gap: 12.0 }) { mut v =>
+        v.row("label", ui.Box { w: .Fixed(52.0) }) { mut v => say(mut v, "t", "Level", E_TEXT, ui.FACE_MEDIUM, th.muted) }
+        v.stack("bar", ui.Box { w: .Fixed(bar_w), h: .Fixed(12.0) }) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, bar_w, 12.0), radius: 6.0, fill: th.track })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, bar_w * k, 12.0), radius: 6.0, fill: color })
+        }
+        say(mut v, "db", if db <= -119.0 { "—" } else { "${fixed(db, 0)} dB" }, E_BODY, ui.FACE_SEMIBOLD, th.text)
+    }
+}
+
+/// One of the answers to "How does it sound?", `w` wide.
+pub fn answer(mut v: ui.View<Msg>, key: str, label: str, w: f32, primary: bool, th: Theme, move msg: Msg) {
+    let f = ui.Font.aligned(E_HEAD, ui.FACE_SEMIBOLD, .Center)
+    let (bg, fg) = if primary { (th.accent, th.accent_text) } else { (th.raised, th.text) }
+    let st = v.style(ui.Style { font: f, pad: ui.Insets.xy(0.0, 14.0), color: .Some(fg), radius: 10.0, bg: .Some(bg), hover_bg: .Some(ui.Color.mix_srgb(bg, if primary { th.bg } else { th.text }, 0.1)), pressed_bg: .Some(ui.Color.mix_srgb(bg, th.bg, 0.2)) })
+    v.button_box(key, label, .Fixed(w), .Fixed(54.0), st, msg)
+}

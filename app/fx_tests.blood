@@ -34,9 +34,51 @@ test "dragging a band moves its frequency and gain and switches the EQ on" {
     assert fx.eq_enabled && fx.eq[2].enabled && fx.eq[2].freq == 500.0 && fx.eq[2].gain_db == 9.0
     fx_drag(mut fx, d, 0.0, -1000.0)
     assert fx.eq[2].gain_db == G_RANGE
-    let ratio = Drag { target: .Strip { id: 1 }, param: .CompRatio, x0: 0.0, y0: 0.0, a: 3.0, b: 0.0, w: 190.0, h: 16.0 }
+    // A setting's slider: the whole width sweeps its range.
+    let ratio = Drag { target: .Strip { id: 1 }, param: .Field { f: .CompRatio }, x0: 0.0, y0: 0.0, a: 1.0, b: 0.0, w: 190.0, h: 16.0 }
     fx_drag(mut fx, ratio, 95.0, 0.0)
-    assert std.f32.abs(fx.compressor.ratio - 12.5) < 0.001
+    assert std.f32.abs(fx.compressor.ratio - 10.5) < 0.001
     fx_drag(mut fx, ratio, -500.0, 0.0)
     assert fx.compressor.ratio == 1.0
+    // Times move on a log scale: halfway from 5 ms to 2 s is about 100 ms.
+    let release = Drag { target: .Strip { id: 1 }, param: .Field { f: .CompRelease }, x0: 0.0, y0: 0.0, a: 5.0, b: 0.0, w: 200.0, h: 16.0 }
+    fx_drag(mut fx, release, 100.0, 0.0)
+    assert std.f32.abs(fx.compressor.release_ms - 100.0) < 1.0
+}
+
+test "typed numbers are read the way people write them" {
+    assert parse_number("-12") == .Some(-12.0)
+    assert parse_number("+3 dB") == .Some(3.0)
+    assert parse_number("1.5k") == .Some(1500.0)
+    assert parse_number("2,5") == .Some(2.5)
+    assert parse_number("4:1") == .Some(4.0)
+    assert parse_number(".5") == .Some(0.5)
+    assert parse_number("loud") == .None
+    assert parse_number("") == .None
+}
+
+test "typed settings are kept in range and rounded as shown" {
+    let fx = proto.Effects {}
+    field_set(mut fx, .CompThreshold, -100.0)
+    assert fx.compressor.threshold_db == -60.0
+    field_set(mut fx, .GateRange, 23.6)
+    assert fx.gate.range_db == 24.0
+    band_set(mut fx, 2, .Freq, 1234.4)
+    assert fx.eq[2].freq == 1234.0 && fx.eq[2].enabled && fx.eq_enabled
+    band_set(mut fx, 2, .Q, 0.0)
+    assert fx.eq[2].q == 0.1
+    band_set(mut fx, 9, .Gain, 3.0)
+    assert fx.eq.len() == 5
+}
+
+test "every setting is in its effect's list once, and sliders go end to end" {
+    let all: Vec<FxField> = []
+    for p in [FxPart.Gate, .Compressor, .Limiter] { for f in fields_of(p) { assert !all.contains(f); all.push(f) } }
+    assert all.len() == 13
+    for f in all {
+        let info = field_info(f)
+        assert info.lo < info.hi
+        assert std.f32.abs(field_pos(info, info.lo)) < 0.001 && std.f32.abs(field_pos(info, info.hi) - 1.0) < 0.001
+        assert std.f32.abs(field_at(info, 0.0) - std.f32.max(info.lo, if info.log { 0.01 } else { info.lo })) < 0.001
+    }
 }

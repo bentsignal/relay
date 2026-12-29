@@ -164,13 +164,13 @@ priv fn Engine.set_preset(mut e: Engine, part: proto.Part, preset: str) needs { 
         .Strip { id } => if e.strip_at(id) is .Some(i) {
             let fx = e.cfg.mixer.strips[i].effects.clone()
             fx.eq = bands
-            fx.eq_enabled = preset != "Flat"
+            fx.eq_enabled = preset != "Flat" || fx.eq_enabled
             e.handle(.SetStripEffects { id, effects: fx })
         }
         .Bus { id } => if e.bus_at(id) is .Some(i) {
             let fx = e.cfg.mixer.buses[i].effects.clone()
             fx.eq = bands
-            fx.eq_enabled = preset != "Flat"
+            fx.eq_enabled = preset != "Flat" || fx.eq_enabled
             e.handle(.SetBusEffects { id, effects: fx })
         }
     }

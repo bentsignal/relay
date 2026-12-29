@@ -3,8 +3,8 @@
 /// of the window, comma separated: `settings`, `network`, `status`, `lost`, `lost:fresh`,
 /// `tip:<text>`, `fx:strip:<id>`, `fx:bus:<id>`, `menu:add:<group>` (`mics`, `computer`, `from-net`,
 /// `you-hear`, `apps-hear`, `to-net`), `menu:strip:<id>`, `menu:bus:<id>`, `menu:share:<peer>`,
-/// `peer:<id>`, `rename:device`, `rename:strip:<id>`, `notice:<text>`, `error:<text>` and
-/// `scroll:<cards>`.
+/// `peer:<id>`, `rename:device`, `rename:strip:<id>`, `notice:<text>`, `error:<text>`, `sound:<what>`
+/// (see `sounddemo.blood`) and `scroll:<cards>`.
 /// `RELAY_DEMO_LOG=<file>` collects the commands the window sends, one JSON line each.
 namespace app
 
@@ -42,6 +42,7 @@ priv fn State.open_demo(mut s: State, part: str) {
     else if what == "peer" { s.expanded = rest }
     else if what == "notice" { s.tell(rest, false) }
     else if what == "error" { s.tell(rest, true) }
+    else if what == "sound" { s.sound_demo(rest) }
     else if what == "scroll" { s.first = std.num.parse_u64(arg) ?? 0 }
     else if what == "rename" { s.begin_rename(if arg == "strip" { Naming.Strip { id } } else if arg == "bus" { Naming.Bus { id } } else { Naming.Device }) }
     else if what == "menu" {
@@ -66,7 +67,10 @@ pub fn State.demo_levels(mut s: State) {
         let k = i.to_f32()
         let peak = if strips[i].mute { 0.0 } else { 0.35 + 0.3 * std.f32.sin(at * (1.3 + k * 0.4) + k) }
         let red = if strips[i].effects.compressor.enabled { 4.0 + 3.0 * std.f32.sin(at * 2.0) } else { 0.0 }
-        m.strips.push(proto.Metered { id: strips[i].id, level: proto.Level { peak_l: peak, peak_r: peak * 0.85, rms_l: peak * 0.45, rms_r: peak * 0.4, reduction_db: red } })
+        let fx = strips[i].effects
+        let gate = if fx.gate.enabled && peak < 0.2 { fx.gate.range_db } else { 0.0 }
+        let lim = if fx.limiter.enabled { std.f32.max(1.2 * std.f32.sin(at * 2.5), 0.0) } else { 0.0 }
+        m.strips.push(proto.Metered { id: strips[i].id, level: proto.Level { peak_l: peak, peak_r: peak * 0.85, rms_l: peak * 0.45, rms_r: peak * 0.4, reduction_db: red, input_peak: peak * 0.4, gate_db: gate, comp_db: red, limit_db: lim } })
     }
     let buses = s.engine.mixer.buses
     for i in 0..buses.len() {

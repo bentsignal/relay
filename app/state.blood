@@ -9,7 +9,7 @@ namespace app
 pub fn Target.id(t: Target) -> u32 { match t { .Strip { id } | .Bus { id } => id } }
 
 /// What a drag changes.
-@derive(Copy, Eq) pub enum Param { Gain, Band { i: u64 }, GateThreshold, CompThreshold, CompRatio, CompMakeup, LimiterCeiling }
+@derive(Copy, Eq) pub enum Param { Gain, Band { i: u64 }, Field { f: FxField } }
 
 /// The pages under the header. `Network` is "Other computers".
 @derive(Copy, Eq) pub enum Page { Mixer, Network, Settings }
@@ -50,6 +50,11 @@ pub struct Disp {
     pub rms_l: f32 = 0.0
     pub rms_r: f32 = 0.0
     pub red: f32 = 0.0
+    /// What the gate, compressor and limiter each take away, in dB, and the peak coming in.
+    pub gate: f32 = 0.0
+    pub comp: f32 = 0.0
+    pub limit: f32 = 0.0
+    pub input: f32 = 0.0
 }
 
 @derive(Copy) pub struct Meter { pub target: Target, pub d: Disp }
@@ -70,6 +75,8 @@ pub enum Msg {
     /// Opens the effects of a strip or bus, or closes them.
     Fx { target: Target }
     CloseFx
+    /// The effects editor, the mic setup and the level check.
+    Sound { m: SoundMsg }
     Switch { target: Target, what: FxSwitch }
     Mute { target: Target }
     Route { strip: u32, bus: u32 }
@@ -118,6 +125,7 @@ pub struct State {
     pub now: i64 = 0
     pub page: Page = .Mixer
     pub fx: Option<Target> = .None
+    pub sound: Sound = Sound {}
     pub menu: Option<Menu> = .None
     pub drag: Option<Drag> = .None
     /// The peer whose details show, or "".
@@ -251,7 +259,8 @@ pub fn State.on(mut s: State, p: Post, move m: Msg) needs { win.Os } {
         }
         .OpenMenu { kind, x, y } => { s.menu = .Some(Menu { kind, x, y }); s.tip = .None }
         .CloseMenu => s.menu = .None
-        .Fx { target } => s.fx = if s.fx == .Some(target) { .None } else { .Some(target) }
+        .Fx { target } => { s.fx = if s.fx == .Some(target) { .None } else { .Some(target) }; s.sound.leave() }
+        .Sound { m } => s.on_sound(p, m)
         .CloseFx => s.fx = .None
         .Switch { target, what } => if s.effects_of(target) is .Some(fx) {
             let f = fx.clone()
@@ -438,11 +447,12 @@ priv fn State.take_level(mut s: State, t: Target, l: proto.Level) {
             m.d = Disp {
                 l: std.f32.max(m.d.l, l.peak_l), r: std.f32.max(m.d.r, l.peak_r)
                 rms_l: std.f32.max(m.d.rms_l, l.rms_l), rms_r: std.f32.max(m.d.rms_r, l.rms_r), red: l.reduction_db
+                gate: l.gate_db, comp: l.comp_db, limit: l.limit_db, input: std.f32.max(m.d.input, l.input_peak)
             }
             return
         }
     }
-    s.meters.push(Meter { target: t, d: Disp { l: l.peak_l, r: l.peak_r, rms_l: l.rms_l, rms_r: l.rms_r, red: l.reduction_db } })
+    s.meters.push(Meter { target: t, d: Disp { l: l.peak_l, r: l.peak_r, rms_l: l.rms_l, rms_r: l.rms_r, red: l.reduction_db, gate: l.gate_db, comp: l.comp_db, limit: l.limit_db, input: l.input_peak } })
 }
 
 /// Lets the meters fall at 24 dB a second and the notice go after five. True when something moved.
@@ -457,6 +467,7 @@ pub fn State.tick(mut s: State, now: i64) -> bool {
         m.d.r *= fall
         m.d.rms_l *= fall
         m.d.rms_r *= fall
+        m.d.input *= fall
     }
     if s.notice.len() > 0 && now - s.notice_at > 5 * SECOND {
         s.notice = ""
