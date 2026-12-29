@@ -1,0 +1,113 @@
+/// Names and texts the engine shows, and the layout a first start makes. Pure.
+namespace engine
+
+/// "Speakers (Realtek(R) Audio)" → "Speakers": keeps names short in the mixer.
+pub fn short_device_name(name: str) -> str {
+    let cut = name.len()
+    for i in 0..name.len() {
+        if name.byte(i) == 32 && i + 1 < name.len() && name.byte(i + 1) == 40 { cut = i; break }
+    }
+    let base = name[0..cut].trim().clone()
+    if base.is_empty() { name.clone() } else { base }
+}
+
+/// `Spotify.exe` → `Spotify`.
+pub fn without_exe(process: str) -> str {
+    if process.len() > 4 && std.text.eq_ignore_ascii_case(process[process.len() - 4..].clone(), ".exe") { process[0..process.len() - 4].clone() } else { process.clone() }
+}
+
+pub fn source_name(src: proto.Source) -> str {
+    match src {
+        .Device { name, .. } => short_device_name(name)
+        .Loopback { name, .. } => "${short_device_name(name)} (loopback)"
+        .Virtual { index } => if index == 0 { "Desktop" } else { "Relay ${index.to_u32() + 1}" }
+        .App { process } => without_exe(process)
+        .Network { .. } => "Network"
+        .None => "Input"
+    }
+}
+
+pub fn sink_name(sink: proto.Sink) -> str {
+    match sink {
+        .Device { name, .. } => short_device_name(name)
+        .VirtualMic { index } => if index == 0 { "Relay Mic" } else { "Relay Mic ${index.to_u32() + 1}" }
+        .Network { .. } => "Network"
+        .None => "Output"
+    }
+}
+
+pub fn source_missing_text(src: proto.Source) -> str {
+    match src {
+        .Device { name, .. } | .Loopback { name, .. } => "${name} isn't connected"
+        .Virtual { .. } => "Relay's devices aren't ready"
+        .Network { .. } => "Not receiving"
+        .App { process } => "${without_exe(process)} isn't running"
+        .None => ""
+    }
+}
+
+pub fn sink_missing_text(sink: proto.Sink) -> str {
+    match sink {
+        .Device { name, .. } => "${name} isn't connected"
+        .VirtualMic { .. } => "Relay's devices aren't ready"
+        .Network { .. } => "Not connected"
+        .None => ""
+    }
+}
+
+/// The first start: the default speakers and microphone, the Desktop strip from Relay's speaker, and the
+/// Relay Mic bus that apps hear as a microphone.
+pub fn first_run_layout(mut cfg: Config, devices: proto.Devices) {
+    let out = pick_device(devices.outputs)
+    let inp = pick_device(devices.inputs)
+    let speakers_sink: proto.Sink = match out {
+        .Some(d) => .Device { key: d.key.clone(), name: d.name.clone() }
+        .None => .None
+    }
+    let speakers = cfg.new_bus(sink_name(speakers_sink), speakers_sink)
+    let mic_bus = cfg.new_bus("Relay Mic", .VirtualMic { index: 0 })
+    let desktop = cfg.new_strip("Desktop", .Virtual { index: 0 }, [speakers.id])
+    let mic_source: proto.Source = match inp {
+        .Some(d) => .Device { key: d.key.clone(), name: d.name.clone() }
+        .None => .None
+    }
+    let mic = cfg.new_strip("Mic", mic_source, [mic_bus.id])
+    mic.effects.eq_enabled = false
+    cfg.mixer.buses = [speakers, mic_bus]
+    cfg.mixer.strips = [mic, desktop]
+    cfg.initialized = true
+}
+
+/// The default device unless it is one of Relay's, else the first that isn't.
+priv fn pick_device(list: [proto.DeviceInfo]) -> Option<proto.DeviceInfo> {
+    for d in list { if d.is_default && !d.is_relay { return .Some(d.clone()) } }
+    for d in list { if !d.is_relay { return .Some(d.clone()) } }
+    .None
+}
+
+test "device names lose what is in brackets" {
+    assert short_device_name("Speakers (Realtek(R) Audio)") == "Speakers"
+    assert short_device_name("(odd)") == "(odd)"
+    assert short_device_name("Headset") == "Headset"
+    assert source_name(.Loopback { key: "k", name: "Speakers (Realtek)" }) == "Speakers (loopback)"
+    assert source_name(.App { process: "Spotify.exe" }) == "Spotify"
+    assert sink_name(.VirtualMic { index: 1 }) == "Relay Mic 2"
+    assert source_missing_text(.App { process: "Discord.exe" }) == "Discord isn't running"
+}
+
+test "the first start routes the mic to Relay Mic and the desktop to the speakers" {
+    let devices = proto.Devices {
+        inputs: [proto.DeviceInfo { key: "mic", name: "Microphone (USB)", is_default: true }]
+        outputs: [
+            proto.DeviceInfo { key: "relay", name: "Speakers (Relay)", is_default: true, is_relay: true }
+            proto.DeviceInfo { key: "hdmi", name: "Speakers (HDMI)" }
+        ]
+    }
+    let cfg = Config {}
+    first_run_layout(mut cfg, devices)
+    assert cfg.initialized && cfg.mixer.buses.len() == 2 && cfg.mixer.strips.len() == 2
+    assert cfg.mixer.buses[0].sink == .Device { key: "hdmi", name: "Speakers (HDMI)" } && cfg.mixer.buses[0].name == "Speakers"
+    assert cfg.mixer.strips[0].source == .Device { key: "mic", name: "Microphone (USB)" }
+    assert cfg.mixer.strips[0].routes == [cfg.mixer.buses[1].id]
+    assert cfg.mixer.strips[1].routes == [cfg.mixer.buses[0].id]
+}

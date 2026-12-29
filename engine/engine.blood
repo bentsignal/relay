@@ -1,0 +1,712 @@
+/// The engine's control side: owns the settings, opens devices, drives the mixer graph and answers the
+/// window's commands. It runs on the engine's own task; streams, the mixer, the virtual devices and slow
+/// chores run on tasks of their own and are reached through channels.
+namespace engine
+
+/// How a strip or bus is fed right now.
+pub linear enum Live {
+    /// Nothing open: no device, or it couldn't be opened.
+    Nothing
+    Device(DevicePort)
+    /// A pipe handed to the virtual devices' task.
+    Virtual
+}
+
+pub fn Live.close(move l: Live) needs { win.Os, std.Unsafe } {
+    match move l {
+        .Nothing => {}
+        .Device(d) => d.close()
+        .Virtual => {}
+    }
+}
+
+pub fn Live.failed(l: Live) -> bool {
+    match l {
+        .Device(d) => d.failed()
+        _ => false
+    }
+}
+
+pub fn Live.is_nothing(l: Live) -> bool { l is .Nothing }
+
+priv linear struct PortRt {
+    priv id: u32
+    priv slot: u64
+    priv live: Live
+}
+
+pub linear struct Engine {
+    pub cfg: Config
+    priv data: str
+    priv graph: mixer.GraphHandle<mixer.NoProcessor>
+    priv strips: Vec<PortRt>
+    priv buses: Vec<PortRt>
+    pub devices: proto.Devices
+    pub apps: Vec<proto.AppInfo> = []
+    priv watcher: Option<win.Watcher>
+    priv heard: u32 = 0
+    priv jobs: std.sync.Sink<Job>
+    priv virt_jobs: std.sync.Sink<VirtJob>
+    priv virt: std.sync.Shared<std.sync.Mutex<VirtShared>>
+    priv virt_seen: proto.VirtualAudioState = .Unknown
+    priv chores: std.sync.Sink<Chore>
+    priv installing: bool = false
+    priv defaults_applied: bool = false
+    pub network: proto.Network = proto.Network {}
+    pub video: proto.Video = proto.Video {}
+    pub update: proto.Update = proto.Update {}
+    priv update_package: str = ""
+    priv installed: bool
+    priv next_update_check: u64
+    priv next_firewall_check: u64 = 0
+    priv started: u64
+    priv ticks: u64 = 0
+    priv cpu_cycles: u64 = 0
+    priv cpu_busy: u64 = 0
+    priv cpu_at: u64 = 0
+    priv cpu_pct: f32 = 0.0
+    /// The state changed: windows need a new snapshot.
+    pub dirty: bool = true
+    /// The settings changed: save them soon.
+    pub save_due: bool = false
+    pub notices: Vec<(str, bool)> = []
+    /// Relay should stop (an update is being applied).
+    pub quit: bool = false
+    /// Windows connected; some scans only matter while one is open.
+    pub windows: u64 = 0
+}
+
+/// Nanoseconds on the performance counter.
+priv fn now_ns() -> u64 needs { win.Os } { win.now().to_u64() * 100 }
+
+pub fn Engine.new(move cfg: Config, data: str, move graph: mixer.GraphHandle<mixer.NoProcessor>, move jobs: std.sync.Sink<Job>, move virt_jobs: std.sync.Sink<VirtJob>, move virt: std.sync.Shared<std.sync.Mutex<VirtShared>>, move chores: std.sync.Sink<Chore>) -> Engine needs { win.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
+    let devices = list_devices()
+    if !cfg.initialized { first_run_layout(mut cfg, devices) }
+    let watcher: Option<win.Watcher> = try { .Some(win.Watcher.open()?) } catch { win.Error { .. } => .None }
+    let installed = installed_version()
+    let now = now_ns()
+    let e = Engine {
+        cfg, data: data.clone(), graph, strips: Vec.new_linear(), buses: Vec.new_linear(), devices, watcher, jobs, virt_jobs, virt, chores
+        installed: !installed.is_empty()
+        next_update_check: now + 20_000_000_000
+        started: now
+        cpu_at: now
+    }
+    e.update.channel = e.cfg.channel
+    e.update.current = if installed.is_empty() { VERSION } else { installed }
+    e.save_due = true
+    e.rebuild_all()
+    e
+}
+
+/// Stops every stream and lets go of the graph. The mixer task closes the graph itself.
+pub fn Engine.close(move e: Engine) needs { win.Os, std.Unsafe } {
+    let Engine { graph, strips, buses, watcher, jobs, virt_jobs, virt, chores, .. } = e
+    strips.drain_with { move p => { let PortRt { live, .. } = p; live.close() } }
+    buses.drain_with { move p => { let PortRt { live, .. } = p; live.close() } }
+    graph.close()
+    match watcher {
+        .Some(w) => w.close()
+        .None => {}
+    }
+    jobs.release()
+    virt_jobs.release()
+    chores.release()
+    std.sync.Shared.release_mutex(move virt)
+}
+
+pub fn list_devices() -> proto.Devices needs { win.Os, std.Unsafe } {
+    let d = proto.Devices {}
+    for x in win.endpoints(.Capture) { d.inputs.push(device_info(x)) }
+    for x in win.endpoints(.Render) { d.outputs.push(device_info(x)) }
+    d
+}
+
+priv fn device_info(x: win.Endpoint) -> proto.DeviceInfo {
+    proto.DeviceInfo { key: x.key.clone(), name: x.name.clone(), is_default: x.is_default, is_relay: x.is_relay, sample_rate: x.rate, channels: x.channels }
+}
+
+// ------------------------------------------------------------------ Ports
+
+priv fn find_port(ports: Vec<PortRt>, id: u32) -> Option<u64> {
+    let all = ports.view_linear()
+    for i in 0..all.len() { if all[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn slot_in_use(ports: Vec<PortRt>, slot: u64) -> bool {
+    for p in ports.view_linear() { if p.slot == slot { return true } }
+    false
+}
+
+priv fn free_slot(ports: Vec<PortRt>, most: u64) -> Option<u64> {
+    for s in 0..most { if !slot_in_use(ports, s) { return .Some(s) } }
+    .None
+}
+
+/// Takes the port of `id` out, if there is one.
+priv fn take_port(mut ports: Vec<PortRt>, id: u32) -> Option<PortRt> {
+    match find_port(ports, id) {
+        .Some(i) => ports.try_remove(i)
+        .None => .None
+    }
+}
+
+priv fn Engine.route_mask(e: Engine, routes: [u32]) -> u64 {
+    let mask: u64 = 0
+    for b in routes {
+        for p in e.buses.view_linear() { if p.id == b { mask = mask | 1u64 << p.slot } }
+    }
+    mask
+}
+
+priv fn Engine.virt_ready(e: Engine) -> bool { virt_state(e.virt) is .Ready }
+
+priv fn Engine.open_source(mut e: Engine, src: proto.Source, denoise: bool) -> (mixer.Source, Live, str) needs { win.Os, win.Opened, std.Unsafe, std.Log } {
+    match src {
+        .Device { key, .. } => from_record(open_record(e.jobs, .Capture, key, 0, denoise))
+        .Loopback { key, .. } => from_record(open_record(e.jobs, .Loopback, key, 0, denoise))
+        .App { process } => {
+            let pid = win.app_process(process)
+            if pid == 0 { return (mixer.Source.silence(), .Nothing, "") }
+            from_record(open_record(e.jobs, .App, "", pid, denoise))
+        }
+        .Virtual { index } => {
+            if index != 0 || !e.virt_ready() { return (mixer.Source.silence(), .Nothing, "") }
+            let (writer, reader) = mixer.pipe(48000, 24000)
+            virt_set_denoise(e.virt, denoise)
+            match move e.virt_jobs.send(.Playback { writer }) {
+                .Ok(()) => (mixer.Source.bridged(mixer.InputBridge.new(move reader, mixer.BridgeTuning.device())), .Virtual, "")
+                .Err(err) => { close_virt_job(unsent(move err)); reader.close(); (mixer.Source.silence(), .Nothing, "") }
+            }
+        }
+        .Network { .. } => (mixer.Source.silence(), .Nothing, "")
+        .None => (mixer.Source.silence(), .Nothing, "")
+    }
+}
+
+priv fn from_record(move o: Opened<mixer.Source>) -> (mixer.Source, Live, str) needs { std.Log } {
+    match move o {
+        .Running { port, end } => (end, .Device(move port), "")
+        .Failed { why } => {
+            std.Log.log(.Info, "ports", why)
+            (mixer.Source.silence(), .Nothing, why)
+        }
+    }
+}
+
+priv fn Engine.open_sink(mut e: Engine, sink: proto.Sink) -> (mixer.Sink, Live, str) needs { win.Os, std.Unsafe, std.Log } {
+    match sink {
+        .Device { key, .. } => match move open_play(e.jobs, key) {
+            .Running { port, end } => (end, .Device(move port), "")
+            .Failed { why } => {
+                std.Log.log(.Info, "ports", why)
+                (mixer.Sink.discard(), .Nothing, why)
+            }
+        }
+        .VirtualMic { index } => {
+            if index != 0 || !e.virt_ready() { return (mixer.Sink.discard(), .Nothing, "") }
+            let (writer, reader) = mixer.pipe(48000, 24000)
+            match move e.virt_jobs.send(.Mic { reader }) {
+                .Ok(()) => (mixer.Sink.bridged(mixer.OutputBridge.new(move writer, mixer.BridgeTuning.device())), .Virtual, "")
+                .Err(err) => { close_virt_job(unsent(move err)); writer.close(); (mixer.Sink.discard(), .Nothing, "") }
+            }
+        }
+        .Network { .. } => (mixer.Sink.discard(), .Nothing, "")
+        .None => (mixer.Sink.discard(), .Nothing, "")
+    }
+}
+
+priv fn close_virt_job(move j: VirtJob) {
+    match move j {
+        .Playback { writer } => writer.close()
+        .Mic { reader } => reader.close()
+    }
+}
+
+priv fn Engine.send(mut e: Engine, move cmd: mixer.MixerCmd<mixer.NoProcessor>) needs { std.Log } {
+    if !e.graph.send_or_drop(move cmd) { std.Log.log(.Error, "mixer", "the mixer's command queue is full") }
+}
+
+priv fn port_status(live: Live, missing: str, why: str) -> proto.PortStatus {
+    match live {
+        .Nothing => if why.is_empty() { .Missing { why: missing.clone() } } else { .Error { why: why.clone() } }
+        .Device(d) => if d.failed() { .Error { why: "The device stopped responding" } } else { .Running }
+        .Virtual => .Running
+    }
+}
+
+priv fn Engine.build_bus(mut e: Engine, id: u32) needs { win.Os, std.Unsafe, std.Log } {
+    let .Some(bi) = e.bus_index(id) else { return }
+    let bus = e.cfg.mixer.buses[bi].clone()
+    let old = take_port(mut e.buses, id)
+    let rebuilding = old.is_some()
+    let slot = match move old {
+        .Some(p) => { let PortRt { slot, live, .. } = p; live.close(); slot }
+        .None => match free_slot(e.buses, mixer.MAX_BUSES) {
+            .Some(s) => s
+            .None => return
+        }
+    }
+    let (sink, live, why) = e.open_sink(bus.sink)
+    let status: proto.PortStatus = if bus.sink is .None { .Idle } else { port_status(live, sink_missing_text(bus.sink), why) }
+    if rebuilding {
+        e.send(mixer.MixerCmd<mixer.NoProcessor>.set_bus_sink(slot, sink))
+    } else {
+        e.send(mixer.MixerCmd<mixer.NoProcessor>.add_bus(mixer.BusRt.new(slot, sink, bus.gain_db, bus.mute, mixer.EffectsRt.new(bus.effects))))
+    }
+    e.buses.push_linear(PortRt { id, slot, live })
+    e.cfg.mixer.buses[bi].status = status
+}
+
+priv fn Engine.build_strip(mut e: Engine, id: u32) needs { win.Os, win.Opened, std.Unsafe, std.Log } {
+    let .Some(si) = e.strip_index(id) else { return }
+    let strip = e.cfg.mixer.strips[si].clone()
+    let old = take_port(mut e.strips, id)
+    let rebuilding = old.is_some()
+    let slot = match move old {
+        .Some(p) => { let PortRt { slot, live, .. } = p; live.close(); slot }
+        .None => match free_slot(e.strips, mixer.MAX_STRIPS) {
+            .Some(s) => s
+            .None => return
+        }
+    }
+    let (source, live, why) = e.open_source(strip.source, strip.effects.denoise)
+    let status: proto.PortStatus = if strip.source is .None { .Idle } else { port_status(live, source_missing_text(strip.source), why) }
+    if rebuilding {
+        e.send(mixer.MixerCmd<mixer.NoProcessor>.set_strip_source(slot, source))
+    } else {
+        let mask = e.route_mask(strip.routes.view_of())
+        e.send(mixer.MixerCmd<mixer.NoProcessor>.add_strip(mixer.StripRt.new(slot, source, strip.gain_db, strip.mute, mask, mixer.EffectsRt.new(strip.effects), .None)))
+    }
+    e.strips.push_linear(PortRt { id, slot, live })
+    e.cfg.mixer.strips[si].status = status
+}
+
+priv fn Engine.strip_index(e: Engine, id: u32) -> Option<u64> {
+    for i in 0..e.cfg.mixer.strips.len() { if e.cfg.mixer.strips[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Engine.bus_index(e: Engine, id: u32) -> Option<u64> {
+    for i in 0..e.cfg.mixer.buses.len() { if e.cfg.mixer.buses[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Engine.slot_of_strip(e: Engine, id: u32) -> Option<u64> {
+    for p in e.strips.view_linear() { if p.id == id { return .Some(p.slot) } }
+    .None
+}
+
+priv fn Engine.slot_of_bus(e: Engine, id: u32) -> Option<u64> {
+    for p in e.buses.view_linear() { if p.id == id { return .Some(p.slot) } }
+    .None
+}
+
+priv fn Engine.rebuild_all(mut e: Engine) needs { win.Os, win.Opened, std.Unsafe, std.Log } {
+    let bus_ids: Vec<u32> = []
+    for b in e.cfg.mixer.buses { bus_ids.push(b.id) }
+    for id in bus_ids { e.build_bus(id) }
+    let strip_ids: Vec<u32> = []
+    for s in e.cfg.mixer.strips { strip_ids.push(s.id) }
+    for id in strip_ids { e.build_strip(id) }
+    e.dirty = true
+}
+
+priv fn Engine.update_routes(mut e: Engine) needs { std.Log } {
+    let sets: Vec<(u64, u64)> = []
+    for s in e.cfg.mixer.strips {
+        match e.slot_of_strip(s.id) {
+            .Some(slot) => sets.push((slot, e.route_mask(s.routes.view_of())))
+            .None => {}
+        }
+    }
+    for (slot, routes) in sets { e.send(mixer.MixerCmd<mixer.NoProcessor>.set_strip_routes(slot, routes)) }
+}
+
+priv fn Engine.changed(mut e: Engine) {
+    e.dirty = true
+    e.save_due = true
+}
+
+pub fn Engine.notice(mut e: Engine, text: str, error: bool) { e.notices.push((text.clone(), error)) }
+
+// ------------------------------------------------------------------ Commands
+
+pub fn Engine.handle(mut e: Engine, cmd: proto.Command) needs { win.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
+    match cmd {
+        .AddStrip { source } => {
+            // To the first bus, unless that would play an output's own sound back into it.
+            let routes: Vec<u32> = []
+            if !e.cfg.mixer.buses.is_empty() && !feeds_itself(source, e.cfg.mixer.buses[0].sink) { routes.push(e.cfg.mixer.buses[0].id) }
+            let strip = e.cfg.new_strip(source_name(source), source.clone(), routes)
+            let id = strip.id
+            e.cfg.mixer.strips.push(strip)
+            e.build_strip(id)
+            e.changed()
+        }
+        .RemoveStrip { id } => {
+            match take_port(mut e.strips, id) {
+                .Some(p) => {
+                    let PortRt { slot, live, .. } = p
+                    live.close()
+                    e.send(mixer.MixerCmd<mixer.NoProcessor>.remove_strip(slot))
+                }
+                .None => {}
+            }
+            e.cfg.mixer.strips.retain { s => s.id != id }
+            e.changed()
+        }
+        .SetStripSource { id, source } => {
+            match e.strip_index(id) {
+                .Some(i) => {
+                    let s = e.cfg.mixer.strips[i]
+                    if s.name.is_empty() || s.name == source_name(s.source) { e.cfg.mixer.strips[i].name = source_name(source) }
+                    e.cfg.mixer.strips[i].source = source.clone()
+                }
+                .None => return
+            }
+            e.build_strip(id)
+            e.changed()
+        }
+        .SetStripName { id, name } => {
+            match e.strip_index(id) { .Some(i) => e.cfg.mixer.strips[i].name = name.trim().clone(), .None => {} }
+            e.changed()
+        }
+        .SetStripGain { id, gain_db } => {
+            let g = std.f32.min(std.f32.max(gain_db, -60.0), 12.0)
+            match e.strip_index(id) { .Some(i) => e.cfg.mixer.strips[i].gain_db = g, .None => {} }
+            match e.slot_of_strip(id) { .Some(slot) => e.send(mixer.MixerCmd<mixer.NoProcessor>.set_strip_gain(slot, dsp.db_to_gain(g))), .None => {} }
+            e.changed()
+        }
+        .SetStripMute { id, mute } => {
+            match e.strip_index(id) { .Some(i) => e.cfg.mixer.strips[i].mute = mute, .None => {} }
+            match e.slot_of_strip(id) { .Some(slot) => e.send(mixer.MixerCmd<mixer.NoProcessor>.set_strip_mute(slot, mute)), .None => {} }
+            e.changed()
+        }
+        .SetRoute { strip, bus, on } => {
+            match e.strip_index(strip) {
+                .Some(i) => {
+                    e.cfg.mixer.strips[i].routes.retain { b => b != bus }
+                    if on { e.cfg.mixer.strips[i].routes.push(bus) }
+                }
+                .None => {}
+            }
+            e.update_routes()
+            e.changed()
+        }
+        .SetStripEffects { id, effects } => {
+            match e.strip_index(id) { .Some(i) => e.cfg.mixer.strips[i].effects = effects.clone(), .None => {} }
+            e.set_denoise(id, effects.denoise)
+            match e.slot_of_strip(id) { .Some(slot) => e.send(mixer.MixerCmd<mixer.NoProcessor>.set_strip_effects(slot, effects)), .None => {} }
+            e.changed()
+        }
+        .AddBus { sink } => {
+            let bus = e.cfg.new_bus(sink_name(sink), sink.clone())
+            let id = bus.id
+            e.cfg.mixer.buses.push(bus)
+            e.build_bus(id)
+            e.changed()
+        }
+        .RemoveBus { id } => {
+            match take_port(mut e.buses, id) {
+                .Some(p) => {
+                    let PortRt { slot, live, .. } = p
+                    live.close()
+                    e.send(mixer.MixerCmd<mixer.NoProcessor>.remove_bus(slot))
+                }
+                .None => {}
+            }
+            e.cfg.mixer.buses.retain { b => b.id != id }
+            for s in mut e.cfg.mixer.strips { s.routes.retain { b => b != id } }
+            e.update_routes()
+            e.changed()
+        }
+        .SetBusSink { id, sink } => {
+            match e.bus_index(id) {
+                .Some(i) => {
+                    let b = e.cfg.mixer.buses[i]
+                    if b.name.is_empty() || b.name == sink_name(b.sink) { e.cfg.mixer.buses[i].name = sink_name(sink) }
+                    e.cfg.mixer.buses[i].sink = sink.clone()
+                }
+                .None => return
+            }
+            e.build_bus(id)
+            e.changed()
+        }
+        .SetBusName { id, name } => {
+            match e.bus_index(id) { .Some(i) => e.cfg.mixer.buses[i].name = name.trim().clone(), .None => {} }
+            e.changed()
+        }
+        .SetBusGain { id, gain_db } => {
+            let g = std.f32.min(std.f32.max(gain_db, -60.0), 12.0)
+            match e.bus_index(id) { .Some(i) => e.cfg.mixer.buses[i].gain_db = g, .None => {} }
+            match e.slot_of_bus(id) { .Some(slot) => e.send(mixer.MixerCmd<mixer.NoProcessor>.set_bus_gain(slot, dsp.db_to_gain(g))), .None => {} }
+            e.changed()
+        }
+        .SetBusMute { id, mute } => {
+            match e.bus_index(id) { .Some(i) => e.cfg.mixer.buses[i].mute = mute, .None => {} }
+            match e.slot_of_bus(id) { .Some(slot) => e.send(mixer.MixerCmd<mixer.NoProcessor>.set_bus_mute(slot, mute)), .None => {} }
+            e.changed()
+        }
+        .SetBusEffects { id, effects } => {
+            match e.bus_index(id) { .Some(i) => e.cfg.mixer.buses[i].effects = effects.clone(), .None => {} }
+            match e.slot_of_bus(id) { .Some(slot) => e.send(mixer.MixerCmd<mixer.NoProcessor>.set_bus_effects(slot, effects)), .None => {} }
+            e.changed()
+        }
+        .InstallVirtualAudio | .FixFirewall => {
+            if !e.installing {
+                e.installing = true
+                let _ = e.chores.send(.Setup)
+            }
+            e.dirty = true
+        }
+        .MakeRelayDefault { on } => {
+            e.cfg.relay_default = on
+            e.defaults_applied = false
+            if !on { e.restore_hardware_defaults() }
+            e.changed()
+        }
+        .SetChannel { channel } => {
+            e.cfg.channel = channel
+            e.update.channel = channel
+            e.update_package = ""
+            if e.installed { let _ = e.chores.send(.Update { channel, changed_channel: true }) }
+            e.changed()
+        }
+        .CheckForUpdates => {
+            if e.installed {
+                let _ = e.chores.send(.Update { channel: e.cfg.channel, changed_channel: false })
+            } else {
+                e.notice("This copy of Relay isn't installed, so it can't update itself.", false)
+            }
+        }
+        .ApplyUpdate => {
+            if !e.update_package.is_empty() {
+                install(e.update_package)
+                e.quit = true
+            }
+        }
+        .SetDeviceName { name } => {
+            let n = name.trim().clone()
+            if !n.is_empty() {
+                e.cfg.device_name = n
+                e.changed()
+            }
+        }
+        .SetNetworkEnabled { on } => {
+            e.cfg.network_enabled = on
+            e.changed()
+        }
+        // The network and video come next; their commands land here until then.
+        _ => {}
+    }
+}
+
+priv fn Engine.set_denoise(mut e: Engine, id: u32, on: bool) {
+    let .Some(i) = e.strip_index(id) else { return }
+    if e.cfg.mixer.strips[i].source is .Virtual { .. } { virt_set_denoise(e.virt, on) }
+    for p in e.strips.view_linear() {
+        if p.id == id {
+            match p.live {
+                .Device(d) => d.set_denoise(on)
+                _ => {}
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Default devices
+
+priv fn Engine.restore_hardware_defaults(mut e: Engine) needs { win.Os, std.Unsafe } {
+    for b in e.cfg.mixer.buses {
+        if b.sink is .Device { key, .. } { let _ = try { win.set_default(key)?; true } catch { win.Error { .. } => false }; break }
+    }
+    for s in e.cfg.mixer.strips {
+        if s.source is .Device { key, .. } { let _ = try { win.set_default(key)?; true } catch { win.Error { .. } => false }; break }
+    }
+}
+
+/// Makes Relay's devices Windows' defaults, once they are there. They pass sound through untouched: full
+/// volume and no Windows effects; Relay's faders set the level.
+priv fn Engine.apply_relay_defaults(mut e: Engine) needs { win.Os, std.Unsafe, std.Log } {
+    if e.defaults_applied || !e.cfg.relay_default || !e.virt_ready() { return }
+    let out = ""
+    let inp = ""
+    for d in e.devices.outputs { if d.is_relay && out.is_empty() { out = d.key.clone() } }
+    for d in e.devices.inputs { if d.is_relay && inp.is_empty() { inp = d.key.clone() } }
+    if out.is_empty() || inp.is_empty() { return }
+    for key in [out.clone(), inp.clone()] {
+        let _ = try { win.disable_effects(key)?; true } catch { win.Error { .. } => false }
+    }
+    let _ = try { win.set_full_volume(inp)?; true } catch { win.Error { .. } => false }
+    for key in [out, inp] {
+        let _ = try { win.set_default(key)?; true } catch { win.Error { what, .. } => { std.Log.log(.Warn, "devices", "couldn't ${what}"); false } }
+    }
+    e.defaults_applied = true
+    e.dirty = true
+}
+
+// ------------------------------------------------------------------ Housekeeping
+
+/// About every half second: devices, failed ports, virtual devices, programs, load, updates.
+pub fn Engine.tick(mut e: Engine) needs { win.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
+    e.ticks += 1
+    let now = now_ns()
+    let virt = virt_state(e.virt)
+    let virt_changed = virt != e.virt_seen
+    if virt_changed {
+        e.virt_seen = virt.clone()
+        e.defaults_applied = false
+        e.dirty = true
+    }
+    // Devices are listed again only when Windows says something changed.
+    let devices_changed = false
+    let heard = match e.watcher {
+        .Some(w) => w.changes()
+        .None => e.heard + (if e.ticks % 4 == 0 { 1 } else { 0 })
+    }
+    if heard != e.heard || virt_changed {
+        e.heard = heard
+        let d = list_devices()
+        if d != e.devices {
+            e.devices = d
+            devices_changed = true
+            e.dirty = true
+        }
+    }
+    // Reopen ports that failed, or whose device may have come back.
+    let retry_strips: Vec<u32> = []
+    for s in e.cfg.mixer.strips {
+        for p in e.strips.view_linear() {
+            if p.id == s.id {
+                let maybe = devices_changed || virt_changed || s.source is .App { .. }
+                if p.live.failed() || p.live.is_nothing() && !(s.source is .None) && maybe { retry_strips.push(s.id) }
+            }
+        }
+    }
+    for id in retry_strips { e.build_strip(id); e.dirty = true }
+    let retry_buses: Vec<u32> = []
+    for b in e.cfg.mixer.buses {
+        for p in e.buses.view_linear() {
+            if p.id == b.id {
+                if p.live.failed() || p.live.is_nothing() && !(b.sink is .None) && (devices_changed || virt_changed) { retry_buses.push(b.id) }
+            }
+        }
+    }
+    for id in retry_buses { e.build_bus(id); e.dirty = true }
+    e.apply_relay_defaults()
+    // Programs playing sound, while someone may pick one.
+    let wants_apps = e.windows > 0
+    for s in e.cfg.mixer.strips { if s.source is .App { .. } { wants_apps = true } }
+    if e.ticks % 2 == 0 && wants_apps {
+        let apps: Vec<proto.AppInfo> = []
+        for a in win.apps() { apps.push(proto.AppInfo { pid: a.pid, process: a.process.clone(), name: a.name.clone() }) }
+        if apps != e.apps {
+            e.apps = apps
+            e.dirty = true
+        }
+    }
+    // The mixer's load.
+    let m = e.graph.meters()
+    let (cycles, busy) = std.sync.Shared.with(m) { b => (b.cycles.load(.Relaxed), b.busy_ns.load(.Relaxed)) }
+    std.sync.Shared.release(move m)
+    if now - e.cpu_at > 500_000_000 && cycles > e.cpu_cycles {
+        e.cpu_pct = (busy - e.cpu_busy).to_f32() / (now - e.cpu_at).to_f32() * 100.0
+        e.cpu_cycles = cycles
+        e.cpu_busy = busy
+        e.cpu_at = now
+    }
+    e.graph.collect_garbage()
+    if e.installed && now >= e.next_update_check {
+        e.next_update_check = now + CHECK_EVERY_MS * 1_000_000
+        let _ = e.chores.send(.Update { channel: e.cfg.channel, changed_channel: false })
+    }
+    if e.cfg.network_enabled && now >= e.next_firewall_check {
+        e.next_firewall_check = now + 60_000_000_000
+        let _ = e.chores.send(.CheckFirewall)
+    }
+}
+
+/// What a chore came back with.
+pub fn Engine.on_chore(mut e: Engine, done: ChoreDone) {
+    match done {
+        .Setup { ok, why } => {
+            e.installing = false
+            if ok {
+                virt_recheck(e.virt)
+                e.next_firewall_check = 0
+            } else {
+                e.notice(why, true)
+            }
+        }
+        .Firewall { blocked } => e.network.firewall_blocked = blocked
+        .Update { state } => e.update.state = state.clone()
+        .Ready { version, package } => {
+            e.update_package = package.clone()
+            e.update.state = .Ready { version: version.clone() }
+        }
+    }
+    e.dirty = true
+}
+
+pub fn Engine.meters(e: Engine) -> proto.Meters {
+    let m = proto.Meters {}
+    for s in e.cfg.mixer.strips {
+        match e.slot_of_strip(s.id) { .Some(slot) => m.strips.push(proto.Metered { id: s.id, level: e.graph.strip_level(slot) }), .None => {} }
+    }
+    for b in e.cfg.mixer.buses {
+        match e.slot_of_bus(b.id) { .Some(slot) => m.buses.push(proto.Metered { id: b.id, level: e.graph.bus_level(slot) }), .None => {} }
+    }
+    m
+}
+
+pub fn Engine.state(e: Engine) -> proto.EngineState needs { win.Os } {
+    let network = e.network.clone()
+    network.this_name = e.cfg.device_name.clone()
+    network.enabled = e.cfg.network_enabled
+    let virt = if e.installing { proto.VirtualAudioState.Installing } else { virt_state(e.virt) }
+    let m = e.graph.meters()
+    let late = std.sync.Shared.with(m) { b => b.late_cycles.load(.Relaxed) }
+    std.sync.Shared.release(move m)
+    proto.EngineState {
+        version: VERSION
+        mixer: e.cfg.mixer.clone()
+        devices: e.devices.clone()
+        apps: e.apps.clone()
+        virtual_audio: proto.VirtualAudio { state: virt, is_default: e.cfg.relay_default && e.defaults_applied }
+        network
+        video: e.video.clone()
+        update: e.update.clone()
+        engine: proto.EngineHealth {
+            cpu_pct: e.cpu_pct
+            block_ms: mixer.BLOCK.to_f32() / 48.0
+            overruns: late
+            uptime_s: (now_ns() - e.started) / 1_000_000_000
+        }
+    }
+}
+
+/// Saves the settings when they changed.
+pub fn Engine.save(mut e: Engine) needs { std.sys.Fs, std.Log } {
+    if !e.save_due { return }
+    e.save_due = false
+    try { e.cfg.save(e.data)? } catch { std.sys.IoError { .. } => std.Log.log(.Error, "config", "couldn't save the settings") }
+}
+
+/// Whether `source` records what `sink` plays.
+pub fn feeds_itself(source: proto.Source, sink: proto.Sink) -> bool {
+    match source {
+        .Loopback { key, .. } => match sink {
+            .Device { key: out, .. } => key == out
+            _ => false
+        }
+        _ => false
+    }
+}
+
+test "a loopback strip isn't routed into the output it records" {
+    assert feeds_itself(.Loopback { key: "a", name: "A" }, .Device { key: "a", name: "A" })
+    assert !feeds_itself(.Loopback { key: "a", name: "A" }, .Device { key: "b", name: "B" })
+    assert !feeds_itself(.Device { key: "a", name: "A" }, .Device { key: "a", name: "A" })
+}

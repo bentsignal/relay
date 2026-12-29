@@ -1,0 +1,116 @@
+/// Noise suppression, with RNNoise. It runs where a strip's sound arrives (a device stream's thread, the
+/// virtual devices' copier, the network receiver), before the mixer: the mixer thread can't reach C. It
+/// works on 10 ms of mono at a time, so it holds back one frame: 10 ms of delay, as the Rust engine had.
+namespace engine
+
+priv const FRAME: u64 = 480
+priv const OUT_CAP: u64 = 480 * 4
+
+pub linear struct Cleaner {
+    priv state: Option<codec.Denoiser>
+    priv input: Vec<f32>
+    priv in_len: u64 = 0
+    priv processed: Vec<f32>
+    priv out: Vec<f32>
+    priv out_read: u64 = 0
+    priv out_len: u64
+}
+
+/// A denoiser; without RNNoise it passes sound untouched.
+pub fn Cleaner.new() -> Cleaner needs { codec.Native } {
+    let state: Option<codec.Denoiser> = try { .Some(codec.Denoiser.new()?) } catch { _ => .None }
+    // Starts one frame behind, so output never waits on input.
+    Cleaner { state, input: Vec.filled(FRAME, 0.0f32), processed: Vec.filled(FRAME, 0.0f32), out: Vec.filled(OUT_CAP, 0.0f32), out_len: FRAME }
+}
+
+/// Denoises interleaved stereo in place; both channels come out the same.
+pub fn Cleaner.process(mut c: Cleaner, mut data: [f32]) needs { codec.Native } {
+    let frames = data.len() / 2
+    for i in 0..frames {
+        c.input[c.in_len] = (data[i * 2] + data[i * 2 + 1]) * 0.5 * codec.DENOISE_SCALE
+        c.in_len += 1
+        if c.in_len == FRAME {
+            c.in_len = 0
+            let st = std.mem.replace(mut c.state, .None)
+            let ok = match move st {
+                .Some(s) => {
+                    let r = try { let _ = s.process(c.input.view_of(), mut c.processed.view_of_mut())?; true } catch { _ => false }
+                    close_denoiser(std.mem.replace(mut c.state, .Some(move s)))
+                    r
+                }
+                .None => false
+            }
+            for k in 0..FRAME {
+                let w = (c.out_read + c.out_len) % OUT_CAP
+                c.out[w] = if ok { c.processed[k] } else { c.input[k] } / codec.DENOISE_SCALE
+                c.out_len += 1
+            }
+        }
+        let v: f32 = if c.out_len > 0 {
+            let v = c.out[c.out_read]
+            c.out_read = (c.out_read + 1) % OUT_CAP
+            c.out_len -= 1
+            v
+        } else { 0.0 }
+        data[i * 2] = v
+        data[i * 2 + 1] = v
+    }
+}
+
+pub fn Cleaner.close(move c: Cleaner) needs { codec.Native } {
+    let Cleaner { state, .. } = c
+    match move state {
+        .Some(s) => s.close()
+        .None => {}
+    }
+}
+
+/// Denoising for a stream whose strip may turn it on or off at any time.
+pub linear struct MaybeClean {
+    priv cleaner: Option<Cleaner> = .None
+    priv scratch: Vec<f32> = []
+}
+
+/// Hands `then` the sound in `data`, denoised when `on`.
+pub fn MaybeClean.pass(mut m: MaybeClean, data: [f32], on: bool, then: [f32] -> ()) needs { codec.Native } {
+    if !on {
+        let old = std.mem.replace(mut m.cleaner, .None)
+        match move old {
+            .Some(c) => c.close()
+            .None => {}
+        }
+        then(data)
+        return
+    }
+    if m.cleaner.is_none() { close_cleaner(std.mem.replace(mut m.cleaner, .Some(Cleaner.new()))) }
+    m.scratch.clear()
+    for x in data { m.scratch.push(x) }
+    let cur = std.mem.replace(mut m.cleaner, .None)
+    match move cur {
+        .Some(c) => { c.process(mut m.scratch.view_of_mut()); close_cleaner(std.mem.replace(mut m.cleaner, .Some(move c))) }
+        .None => {}
+    }
+    then(m.scratch.view_of())
+}
+
+pub fn MaybeClean.close(move m: MaybeClean) needs { codec.Native } {
+    let MaybeClean { cleaner, .. } = m
+    match move cleaner {
+        .Some(c) => c.close()
+        .None => {}
+    }
+}
+
+priv fn close_denoiser(move d: Option<codec.Denoiser>) needs { codec.Native } {
+    match move d {
+        .Some(x) => x.close()
+        .None => {}
+    }
+}
+
+priv fn close_cleaner(move c: Option<Cleaner>) needs { codec.Native } {
+    match move c {
+        .Some(x) => x.close()
+        .None => {}
+    }
+}

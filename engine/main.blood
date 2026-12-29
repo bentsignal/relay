@@ -11,7 +11,7 @@ pub const VERSION: str = "0.2.0"
 priv const TASK_SLOTS: u32 = 96
 
 pub fn main() -> u8 {
-    provide { std.Unsafe } { provide { win.Api, win.Call, win.Spawn, Proc, std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { win.Api, win.Call, win.Spawn, win.Opened, Proc, codec.Native, std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         let first = if args.len() > 0 { args[0].clone() } else { "" }
         // The installer runs the program around installs and expects it to finish at once.
@@ -38,7 +38,7 @@ pub fn main() -> u8 {
         }
         // Velopack doesn't always run the install hook, so an installed engine sees to it itself.
         if install_root().len() > 0 { set_autostart(true) }
-        run(first != "--background")
+        provide { FileLog(log_file(ipc.data_dir())), WinPacer, WinSockets } { run(first != "--background") }
     } }
 }
 
@@ -57,22 +57,67 @@ pub struct Control {
 
 pub struct Shared { pub control: std.sync.Mutex<Control>, pub hwnd: u64 }
 
-priv fn run(open_window: bool) -> u8 needs { win.Os, Proc, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
+priv fn run(open_window: bool) -> u8 needs { win.Os, win.Opened, win.Spawn, Proc, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock, std.tasks.Tasks, codec.Native, std.Log, mixer.Pacer, net.SocketOptions } {
     let _ = win.Api.co_initialize(0, 2)
     let hwnd = create_window()
     let token = try { ipc.new_token()? } catch { std.os.Errno { .. } => return 1 }
+    // What needs the environment is read here: tasks can't.
+    let data = ipc.data_dir()
+    let file = ipc.address_file()
+    let cfg = Config.load(data, host_name())
+    let client = usbip.find_client()
+    let ids = virt_identities(usbip.mic_terminal_type())
     let s = Shared { control: std.sync.Mutex.new(Control {}), hwnd }
-    scope(max_concurrency = 4) {
-        let file = ipc.address_file()
-        let work = fork { serve(s, token, file) }
-        if open_window { open_app() }
-        messages(s, hwnd)
-        s.control.with { mut c => c.quit = true }
-        work.join_ok()
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new(64)
+    let virt_jobs: std.sync.Channel<VirtJob> = std.sync.Channel.new(16)
+    let chores: std.sync.Channel<Chore> = std.sync.Channel.new(16)
+    let done: std.sync.Channel<ChoreDone> = std.sync.Channel.new(256)
+    let graphs: std.sync.Channel<mixer.Graph<mixer.NoProcessor>> = std.sync.Channel.new(1)
+    let virt = std.sync.Shared.new_mutex(VirtShared {})
+    let mixer_stop = std.sync.Atomic.new(false)
+    {
+        std.Log.log(.Info, "engine", "Relay ${VERSION} starting")
+        scope(max_concurrency = 48) {
+            let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0..STREAM_WORKERS { workers.push_linear(fork { stream_worker(jobs) }) }
+            let mix = fork { mixer_task(graphs, mixer_stop) }
+            let devices = fork { virt_task(virt, virt_jobs, client, ids) }
+            let chore = fork { chore_worker(chores, done) }
+            let work = fork { serve(s, token, file, data, cfg, jobs, virt_jobs, virt, chores, done, graphs) }
+            if open_window { open_app() }
+            messages(s, hwnd)
+            s.control.with { mut c => c.quit = true }
+            work.join_ok()
+            graphs.close()
+            mixer_stop.store(true, .Relaxed)
+            mix.join_ok()
+            virt_quit(virt)
+            devices.join_ok()
+            jobs.close()
+            workers.drain_with { move t => t.join_ok() }
+            chores.close()
+            chore.join_ok()
+        }
+        std.Log.log(.Info, "engine", "Relay stopped")
     }
+    std.sync.Channel.close_drain(move jobs) { move j => drop_job(move j) }
+    std.sync.Channel.close_drain(move virt_jobs) { move j => drop_virt_job(move j) }
+    std.sync.Channel.close_drain(move graphs) { move g => g.close() }
+    std.sync.Channel.release(move chores)
+    std.sync.Channel.release(move done)
+    std.sync.Shared.release_mutex(move virt)
     let Shared { control, .. } = move s
     let _ = control.into_inner()
     0
+}
+
+/// Runs the mixer graph the engine sends until told to stop.
+priv fn mixer_task(graphs: std.sync.Channel<mixer.Graph<mixer.NoProcessor>>, stop: std.sync.Atomic<bool>) needs { mixer.Pacer } {
+    let got: Option<mixer.Graph<mixer.NoProcessor>> = try { .Some(graphs.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+    match move got {
+        .Some(g) => mixer.run(move g, stop).close()
+        .None => {}
+    }
 }
 
 /// `Relay.exe`, the window, which sits beside the engine.
@@ -131,32 +176,66 @@ priv fn messages(s: Shared, hwnd: u64) needs { win.Os, std.Unsafe } {
     if window != 0 { let _ = win.Api.post_message(window, 0x10, 0, 0) }
 }
 
-/// The engine's work: the connected windows, and in time the audio, network and video.
-priv fn serve(s: Shared, token: str, file: str) needs { win.Os, std.Unsafe, std.sys.Net, std.sys.Fs } {
+/// The engine's work: the connected windows, the mixer's settings, devices and chores.
+priv fn serve(s: Shared, token: str, file: str, data: str, cfg: Config, jobs: std.sync.Channel<Job>, virt_jobs: std.sync.Channel<VirtJob>, virt: std.sync.Shared<std.sync.Mutex<VirtShared>>, chores: std.sync.Channel<Chore>, done: std.sync.Channel<ChoreDone>, graphs: std.sync.Channel<mixer.Graph<mixer.NoProcessor>>) needs { win.Os, win.Opened, std.Unsafe, std.sys.Net, std.sys.Fs, std.Log } {
     let opened: Option<Clients> = try { .Some(Clients.open(VERSION, token, file)?) } catch { std.sys.IoError { .. } => .None }
     let .Some(clients) = move opened else {
+        std.Log.log(.Error, "engine", "couldn't listen for windows")
         s.control.with { mut c => c.stop = true }
         return
     }
-    let state = proto.EngineState { version: VERSION }
+    let _ = win.Api.co_initialize(0, 0)
+    let (handle, graph) = mixer.graph<mixer.NoProcessor>()
+    match move graphs.send(move graph) {
+        .Ok(()) => {}
+        .Err(err) => match move err {
+            .Full { item } => item.close()
+            .Closed { item } => item.close()
+        }
+    }
+    let e = Engine.new(cfg.clone(), data, move handle, jobs.sink(), virt_jobs.sink(), virt.share(), chores.sink())
     let last_meters = win.now()
     let last_ping = last_meters
+    let last_tick = last_meters
+    let last_state: i64 = 0
     let asked: Vec<Asked> = []
     let hello: Vec<u64> = []
     while !s.control.with({ mut c => c.quit }) {
         let now = win.now()
         clients.poll(now, mut asked, mut hello)
-        for id in hello {
-            clients.send(id, proto.encode_server(.Hello { ipc_version: proto.IPC_VERSION, engine_version: VERSION }), false)
-            clients.send(id, proto.encode_server(.State { state: state.clone() }), false)
-        }
-        hello.clear()
         for a in asked {
             if a.msg is .Command { command } {
-                if command is .Quit { s.control.with { mut c => c.stop = true } }
+                if command is .Quit { s.control.with { mut c => c.stop = true } } else { e.handle(command) }
             }
         }
         asked.clear()
+        loop {
+            let got: Result<ChoreDone, std.sync.TryRecvError> = done.try_recv()
+            match got {
+                .Ok(d) => e.on_chore(d)
+                .Err(_) => break
+            }
+        }
+        e.windows = clients.count()
+        if now - last_tick >= 5_000_000 {
+            last_tick = now
+            e.tick()
+            e.save()
+        }
+        for id in hello {
+            clients.send(id, proto.encode_server(.Hello { ipc_version: proto.IPC_VERSION, engine_version: VERSION }), false)
+            clients.send(id, proto.encode_server(.State { state: e.state() }), false)
+        }
+        hello.clear()
+        // A burst of changes (a fader dragged) goes out as one state, at most 20 times a second.
+        if e.dirty && now - last_state >= 500_000 {
+            last_state = now
+            e.dirty = false
+            clients.send(0, proto.encode_server(.State { state: e.state() }), false)
+        }
+        for (text, error) in e.notices { clients.send(0, proto.encode_server(.Notice { text: text.clone(), error }), false) }
+        e.notices.clear()
+        if e.quit { s.control.with { mut c => c.stop = true } }
         if now - last_ping >= 10_000_000 {
             last_ping = now
             clients.send(0, proto.encode_server(.Ping), false)
@@ -164,9 +243,26 @@ priv fn serve(s: Shared, token: str, file: str) needs { win.Os, std.Unsafe, std.
         // About 30 times a second, while a window shows levels.
         if now - last_meters >= 33 * 10000 && clients.any_metering() {
             last_meters = now
-            clients.send(0, proto.encode_server(.Meters { meters: proto.Meters {} }), true)
+            clients.send(0, proto.encode_server(.Meters { meters: e.meters() }), true)
         }
         win.Api.sleep(5)
     }
+    e.save_due = true
+    e.save()
+    e.close()
     clients.close()
+}
+
+priv fn drop_job(move j: Job) needs { win.Os, std.Unsafe } {
+    match move j {
+        .Record { port, writer } => { writer.close(); release_port(move port) }
+        .Play { port, reader } => { reader.close(); release_port(move port) }
+    }
+}
+
+priv fn drop_virt_job(move j: VirtJob) {
+    match move j {
+        .Playback { writer } => writer.close()
+        .Mic { reader } => reader.close()
+    }
 }

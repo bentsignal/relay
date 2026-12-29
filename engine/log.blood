@@ -1,0 +1,32 @@
+/// The engine's log: `engine.log` in the data folder, one timestamped line per event. Past about a megabyte
+/// it becomes `engine.old.log` and a new one starts.
+namespace engine
+
+priv const LOG_LIMIT: u64 = 1_000_000
+
+pub fn log_file(data: str) -> str { std.path.join(data, "engine.log") }
+
+pub layer FileLog(move path: str): std.Log needs { std.sys.Fs, win.Os } {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level != .Trace }
+    fn emit(level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        let where_ = if target.is_empty() { "" } else { " ${target}:" }
+        append_line(path, "${win.time_stamp()} ${level.as_str()}${where_} ${msg}\n")
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+priv fn append_line(path: str, line: str) needs { std.sys.Fs } {
+    let _ = try {
+        let fd = std.sys.Fs.open(path, .Append)?
+        let big = std.sys.Fs.size(fd) ?? 0
+        let wrote = try { std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.close(move fd)?
+        if big > LOG_LIMIT {
+            let old = "${path[0..path.len() - 4]}.old.log"
+            let _ = try { std.sys.Fs.remove(old)?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Fs.rename(path, old)?
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}

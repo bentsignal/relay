@@ -534,3 +534,18 @@ pub fn Graph.process<D: ?Discard + std.Storable + Processor>(mut g: Graph<D>) {
         if g.buses[i].live { run_bus(mut g.buses[i], g.meters) }
     }
 }
+
+// Commands, for packages outside the mixer.
+pub fn MixerCmd.add_strip<D: ?Discard>(move s: StripRt<D>) -> MixerCmd<D> { .AddStrip(move s) }
+pub fn MixerCmd.remove_strip<D: ?Discard>(slot: u64) -> MixerCmd<D> { .RemoveStrip(slot) }
+pub fn MixerCmd.set_strip_source<D: ?Discard>(slot: u64, move source: Source) -> MixerCmd<D> { .SetStripSource { slot, source } }
+pub fn MixerCmd.set_strip_gain<D: ?Discard>(slot: u64, gain: f32) -> MixerCmd<D> { .SetStripGain { slot, gain } }
+pub fn MixerCmd.set_strip_mute<D: ?Discard>(slot: u64, mute: bool) -> MixerCmd<D> { .SetStripMute { slot, mute } }
+pub fn MixerCmd.set_strip_routes<D: ?Discard>(slot: u64, routes: u64) -> MixerCmd<D> { .SetStripRoutes { slot, routes } }
+pub fn MixerCmd.set_strip_effects<D: ?Discard>(slot: u64, effects: proto.Effects) -> MixerCmd<D> { .SetStripEffects { slot, effects: effects.clone() } }
+pub fn MixerCmd.add_bus<D: ?Discard>(move b: BusRt) -> MixerCmd<D> { .AddBus(move b) }
+pub fn MixerCmd.remove_bus<D: ?Discard>(slot: u64) -> MixerCmd<D> { .RemoveBus(slot) }
+pub fn MixerCmd.set_bus_sink<D: ?Discard>(slot: u64, move sink: Sink) -> MixerCmd<D> { .SetBusSink { slot, sink } }
+pub fn MixerCmd.set_bus_gain<D: ?Discard>(slot: u64, gain: f32) -> MixerCmd<D> { .SetBusGain { slot, gain } }
+pub fn MixerCmd.set_bus_mute<D: ?Discard>(slot: u64, mute: bool) -> MixerCmd<D> { .SetBusMute { slot, mute } }
+pub fn MixerCmd.set_bus_effects<D: ?Discard>(slot: u64, effects: proto.Effects) -> MixerCmd<D> { .SetBusEffects { slot, effects: effects.clone() } }

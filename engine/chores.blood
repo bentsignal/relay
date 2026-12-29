@@ -1,0 +1,76 @@
+/// Slow work the engine hands off so its loop never waits: the elevated setup script, the firewall
+/// check, and updates. One task does them in turn.
+namespace engine
+
+pub enum Chore {
+    /// Installs the drivers and the firewall rule (asks for elevation).
+    Setup
+    CheckFirewall
+    /// Looks for an update and downloads it.
+    Update { channel: proto.Channel, changed_channel: bool }
+}
+
+pub enum ChoreDone {
+    Setup { ok: bool, why: str }
+    Firewall { blocked: bool }
+    Update { state: proto.UpdateState }
+    /// An update is downloaded and checked; `install(package)` applies it.
+    Ready { version: str, package: str }
+}
+
+pub fn chore_worker(chores: std.sync.Channel<Chore>, done: std.sync.Channel<ChoreDone>) needs { win.Os, win.Spawn, std.Unsafe, std.sys.Fs, std.Log } {
+    loop {
+        let chore: Chore = try { chores.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let _ = match chore {
+            .Setup => done.send(setup())
+            .CheckFirewall => done.send(.Firewall { blocked: firewall_blocked() })
+            .Update { channel, changed_channel } => update(channel, changed_channel, done)
+        }
+    }
+}
+
+priv fn setup() -> ChoreDone needs { win.Os, win.Spawn, std.Unsafe, std.sys.Fs, std.Log } {
+    let .Some(script) = setup_script() else { return .Setup { ok: false, why: "The setup script is missing. Reinstall Relay." } }
+    match run_setup(script) {
+        .Exited { code } => if code == 0 { .Setup { ok: true, why: "" } } else {
+            std.Log.log(.Warn, "setup", "setup ended with ${code}")
+            .Setup { ok: false, why: "Setup didn't finish (it was cancelled, or failed with ${code})." }
+        }
+        .Failed { why } => .Setup { ok: false, why: "Couldn't start setup: ${why}" }
+        .TimedOut => .Setup { ok: false, why: "Setup is taking too long." }
+    }
+}
+
+priv fn update(channel: proto.Channel, changed_channel: bool, done: std.sync.Channel<ChoreDone>) -> Result<(), std.sync.SendError<ChoreDone>> needs { win.Os, std.Unsafe, std.sys.Fs, std.Log } {
+    done.send(.Update { state: .Checking })?
+    let found: Result<Option<Release>, str> = try { .Ok(check(channel, changed_channel)?) } catch { win.Error { what, .. } => .Err(what) }
+    let r = match found {
+        .Err(what) => {
+            std.Log.log(.Warn, "update", "couldn't ${what}")
+            return done.send(.Update { state: .Error { why: "Couldn't check for updates" } })
+        }
+        .Ok(.None) => return done.send(.Update { state: .UpToDate })
+        .Ok(.Some(r)) => r
+    }
+    done.send(.Update { state: .Downloading { done: 0.0 } })?
+    let last: u64 = 0
+    let fetched: Result<str, str> = try {
+        .Ok(fetch(r, { n =>
+            if n - last > r.bytes / 50 {
+                last = n
+                let _ = done.send(.Update { state: .Downloading { done: n.to_f32() / std.num.max(r.bytes, 1).to_f32() } })
+            }
+            true
+        })?)
+    } catch {
+        win.Error { what, .. } => .Err(what)
+        std.sys.IoError { .. } => .Err("save the update")
+    }
+    match fetched {
+        .Ok(package) => done.send(.Ready { version: r.version.clone(), package })
+        .Err(what) => {
+            std.Log.log(.Warn, "update", "couldn't ${what}")
+            done.send(.Update { state: .Error { why: "Couldn't download the update" } })
+        }
+    }
+}

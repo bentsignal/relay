@@ -10,6 +10,9 @@ Package {
         Dep { name: "dsp" }
         Dep { name: "mixer" }
         Dep { name: "net" }
+        Dep { name: "codec", allow_ffi: true }
+        Dep { name: "usbip", caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio] }
+        Dep { name: "video", allow_ffi: true }
     ]
     ffi: Ffi { symbols: ["*", "@indirect"] }
 }

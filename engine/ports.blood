@@ -1,0 +1,157 @@
+/// Device streams. The engine opens a stream, makes a pipe at the device's rate, and hands the stream
+/// and one end of the pipe to a stream worker, which pumps it until it stops. The mixer gets the other
+/// end inside a clock bridge.
+namespace engine
+
+/// How many streams can run at once; each holds a worker for as long as it runs.
+pub const STREAM_WORKERS: u64 = 24
+
+/// What a stream's worker and the engine share.
+pub struct PortCtl {
+    pub stream: win.Stream
+    /// Noise suppression, which the strip may turn on and off while the stream runs.
+    pub denoise: std.sync.Atomic<bool>
+    /// Set by the worker once the stream has ended.
+    pub done: std.sync.Atomic<bool>
+}
+
+/// A stream for a worker to run.
+pub linear enum Job {
+    Record { port: std.sync.Shared<PortCtl>, writer: mixer.PipeWriter }
+    Play { port: std.sync.Shared<PortCtl>, reader: mixer.PipeReader }
+}
+
+/// Runs streams as they come, until `jobs` closes.
+pub fn stream_worker(jobs: std.sync.Channel<Job>) needs { win.Os, std.Unsafe, codec.Native } {
+    loop {
+        let job: Job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
+        match move job {
+            .Record { port, writer } => {
+                let clean = MaybeClean {}
+                std.sync.Shared.with(port) { p =>
+                    p.stream.record_with { x =>
+                        clean.pass(x, p.denoise.load(.Relaxed)) { y => { let _ = writer.write_interleaved(y) } }
+                    }
+                }
+                clean.close()
+                writer.close()
+                finish(move port)
+            }
+            .Play { port, reader } => {
+                std.sync.Shared.with(port) { p =>
+                    p.stream.play_with { out, least =>
+                        // Only what the device needs now: the rest waits in the pipe, where the bridge
+                        // sees it and keeps the delay steady.
+                        let n = std.num.min(least, out.len() / 2)
+                        let _ = reader.read_interleaved(mut out[0..n * 2])
+                        n
+                    }
+                }
+                reader.close()
+                finish(move port)
+            }
+        }
+    }
+}
+
+/// Marks the port's stream ended and lets go of it.
+priv fn finish(move port: std.sync.Shared<PortCtl>) needs { win.Os, std.Unsafe } {
+    std.sync.Shared.with(port) { p => p.done.store(true, .Release) }
+    release_port(move port)
+}
+
+/// Lets go of a port; the last one out frees the stream.
+pub fn release_port(move port: std.sync.Shared<PortCtl>) needs { win.Os, std.Unsafe } {
+    std.sync.Shared.release_with(move port) { move p => win.Stream.close(move p.stream) }
+}
+
+/// The engine's hold on a running device stream.
+pub linear struct DevicePort {
+    pub port: std.sync.Shared<PortCtl>
+}
+
+/// Whether the stream stopped without being asked: the device went away or failed.
+pub fn DevicePort.failed(d: DevicePort) -> bool {
+    std.sync.Shared.with(d.port) { p => p.done.load(.Acquire) || p.stream.failure() != 0 }
+}
+
+pub fn DevicePort.set_denoise(d: DevicePort, on: bool) {
+    std.sync.Shared.with(d.port) { p => p.denoise.store(on, .Relaxed) }
+}
+
+/// Stops the stream; its worker frees it.
+pub fn DevicePort.close(move d: DevicePort) needs { win.Os, std.Unsafe } {
+    let DevicePort { port } = d
+    std.sync.Shared.with(port) { p => p.stream.stop() }
+    release_port(move port)
+}
+
+/// What opening a device gave: the engine's hold on the stream, and the mixer's end.
+pub linear enum Opened<T> {
+    Running { port: DevicePort, end: T }
+    Failed { why: str }
+}
+
+/// Opens a capture, loopback or program stream and starts it on a worker. `pid` is used for `.App`.
+pub fn open_record(jobs: std.sync.Sink<Job>, kind: win.Kind, key: str, pid: u32, denoise: bool) -> Opened<mixer.Source> needs { win.Os, win.Opened, std.Unsafe } {
+    let opened: Result<win.Stream, str> = try {
+        .Ok(if kind == .App { win.Stream.open_app(pid)? } else { win.Stream.open(kind, key, true)? })
+    } catch { win.Error { what, hr } => .Err("couldn't ${what} (0x${std.text.fmt_hex_u64(hr.to_u64(), 8)})") }
+    let stream = match opened {
+        .Ok(s) => s
+        .Err(why) => return .Failed { why }
+    }
+    let rate = stream.rate
+    let (writer, reader) = mixer.pipe(rate, rate.to_u64() / 2)
+    let port = std.sync.Shared.new(PortCtl { stream, denoise: std.sync.Atomic.new(denoise), done: std.sync.Atomic.new(false) })
+    let job: Job = .Record { port: port.share(), writer }
+    match move jobs.send(move job) {
+        .Ok(()) => {}
+        .Err(e) => {
+            reader.close()
+            discard_job(unsent(move e))
+            release_port(move port)
+            return .Failed { why: "the engine is stopping" }
+        }
+    }
+    .Running { port: DevicePort { port }, end: mixer.Source.bridged(mixer.InputBridge.new(move reader, mixer.BridgeTuning.device())) }
+}
+
+/// Opens a render stream and starts it on a worker.
+pub fn open_play(jobs: std.sync.Sink<Job>, key: str) -> Opened<mixer.Sink> needs { win.Os, std.Unsafe } {
+    let opened: Result<win.Stream, str> = try { .Ok(win.Stream.open(.Render, key, true)?) } catch {
+        win.Error { what, hr } => .Err("couldn't ${what} (0x${std.text.fmt_hex_u64(hr.to_u64(), 8)})")
+    }
+    let stream = match opened {
+        .Ok(s) => s
+        .Err(why) => return .Failed { why }
+    }
+    let rate = stream.rate
+    let (writer, reader) = mixer.pipe(rate, rate.to_u64() / 2)
+    let port = std.sync.Shared.new(PortCtl { stream, denoise: std.sync.Atomic.new(false), done: std.sync.Atomic.new(false) })
+    let job: Job = .Play { port: port.share(), reader }
+    match move jobs.send(move job) {
+        .Ok(()) => {}
+        .Err(e) => {
+            writer.close()
+            discard_job(unsent(move e))
+            release_port(move port)
+            return .Failed { why: "the engine is stopping" }
+        }
+    }
+    .Running { port: DevicePort { port }, end: mixer.Sink.bridged(mixer.OutputBridge.new(move writer, mixer.BridgeTuning.device())) }
+}
+
+priv fn discard_job(move j: Job) needs { win.Os, std.Unsafe } {
+    match move j {
+        .Record { port, writer } => { writer.close(); release_port(move port) }
+        .Play { port, reader } => { reader.close(); release_port(move port) }
+    }
+}
+
+priv fn unsent<T: ?Discard + std.Portable>(move e: std.sync.SendError<T>) -> T {
+    match move e {
+        .Full { item } => item
+        .Closed { item } => item
+    }
+}

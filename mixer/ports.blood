@@ -134,3 +134,18 @@ pub fn EffectsRt.process(mut e: EffectsRt, mut l: [f32], mut r: [f32]) {
 pub fn EffectsRt.reduction_db(e: EffectsRt) -> f32 {
     std.f32.max(std.f32.max(e.gate.reduction_db(), e.comp.reduction_db()), e.limiter.reduction_db())
 }
+
+/// A source reading a pipe on a foreign clock.
+pub fn Source.bridged(move b: InputBridge) -> Source { .Bridge(move b) }
+
+/// A sink feeding a pipe consumed on a foreign clock.
+pub fn Sink.bridged(move b: OutputBridge) -> Sink { .Bridge(move b) }
+
+/// A sink feeding a pipe read on the mixer's own clock.
+pub fn Sink.direct(move w: PipeWriter) -> Sink { .Direct(move w) }
+
+/// A source that delivers nothing.
+pub fn Source.silence() -> Source { .Silence }
+
+/// A sink that drops everything.
+pub fn Sink.discard() -> Sink { .Discard }
