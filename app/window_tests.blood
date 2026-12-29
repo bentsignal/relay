@@ -47,7 +47,7 @@ test "pressing an output on an input sends it there, and again stops it" {
         let (s, w) = default_window()
         step(mut w, s)
         // Microphone (3) goes to Relay Mic (2); Speakers is bus 1.
-        let speakers = part(.Strip { id: 3 }, .Mics).child("routes").child("b1")
+        let speakers = part(.Strip { id: 3 }, .Mics).child("routes").index(0).child("b1")
         assert !s.engine.mixer.strips[0].routes.contains(1)
         click(mut w, mut s, p, speakers)
         assert s.engine.mixer.strips[0].routes.contains(1)
@@ -64,7 +64,7 @@ test "pressing a name renames it in place: Enter keeps the new one, Escape the o
         let (s, w) = default_window()
         step(mut w, s)
         let t = Target.Strip { id: 3 }
-        click(mut w, mut s, p, part(t, .Mics).child("title").child("name"))
+        click(mut w, mut s, p, part(t, .Mics).child("who").child("title").child("name"))
         assert s.naming is .Some(_)
         step(mut w, s)
         assert w.focused() == card_name_field(s, t)
@@ -74,7 +74,7 @@ test "pressing a name renames it in place: Enter keeps the new one, Escape the o
         settle(mut s, p)
         assert s.naming.is_none() && s.name_of(t) == "Microphone left"
         step(mut w, s)
-        click(mut w, mut s, p, part(t, .Mics).child("title").child("name"))
+        click(mut w, mut s, p, part(t, .Mics).child("who").child("title").child("name"))
         step(mut w, s)
         w.input_with(mut s, .Commit { text: "zzz" }, draw, test_on)
         settle(mut s, p)
@@ -118,7 +118,7 @@ test "resting on an output says who will hear it" {
         let p = Post { mail: std.sync.Mutex.new(Mail {}) }
         let (s, w) = default_window()
         step(mut w, s)
-        let .Some(r) = w.rect_of(part(.Strip { id: 3 }, .Mics).child("routes").child("b1")) else { assert false; return }
+        let .Some(r) = w.rect_of(part(.Strip { id: 3 }, .Mics).child("routes").index(0).child("b1")) else { assert false; return }
         w.input_with(mut s, .Move { x: r.x + 10.0, y: r.y + 10.0 }, draw, test_on)
         settle(mut s, p)
         let .Some(tip) = s.tip else { assert false; return }
@@ -160,8 +160,8 @@ test "after an output is removed, its card and every Send to button show the sam
         step(mut w, s)
         assert bus_tag(s.engine.mixer.buses, 1) == "A1"
         // The card's tag and the input's button for that output are both drawn, from one call.
-        assert w.rect_of(part(.Bus { id: 1 }, .YouHear).child("title").child("tag")).is_some()
-        assert w.rect_of(part(.Strip { id: 3 }, .Mics).child("routes").child("b1").child("tag")).is_some()
-        assert w.rect_of(part(.Strip { id: 3 }, .Mics).child("routes").child("b9")).is_none()
+        assert w.rect_of(part(.Bus { id: 1 }, .YouHear).child("who").child("title").child("tag")).is_some()
+        assert w.rect_of(part(.Strip { id: 3 }, .Mics).child("routes").index(0).child("b1").child("tag")).is_some()
+        assert w.rect_of(part(.Strip { id: 3 }, .Mics).child("routes").index(0).child("b9")).is_none()
     }
 }

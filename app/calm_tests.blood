@@ -29,20 +29,20 @@ priv fn rest_on(mut w: ui.Scene<Msg>, mut s: State, p: Post, id: ui.Id) -> str n
     if s.tip is .Some(t) { t.text.clone() } else { "" }
 }
 
-test "each app's slider and mute change its volume, from the panel under Computer sound" {
+test "each app's slider and mute change its volume, in lines that open under Computer sound" {
     provide { std.Unsafe } { provide { win.Api, win.Call, mac.Api, std.sys.Host } {
         let p = Post { mail: std.sync.Mutex.new(Mail {}) }
         let (s, w) = calm_window()
         calm_step(mut w, s)
-        let card = ui.key("window").child("root").child("mixer").child("cards").child("computer").child("list").child("s4").child("card")
-        let .Some(link) = w.rect_of(card.child("status").child("apps")) else { assert false; return }
+        let strip = ui.key("window").child("root").child("mixer").child("cards").child("computer").child("list").child("s4")
+        let .Some(link) = w.rect_of(strip.child("card").child("who").child("apps")) else { assert false; return }
         w.input_with(mut s, .Down { x: link.x + 8.0, y: link.y + 8.0 }, draw, calm_on)
         w.input_with(mut s, .Up { x: link.x + 8.0, y: link.y + 8.0 }, draw, calm_on)
         calm_settle(mut s, p)
-        assert s.menu is .Some(Menu { kind: .Apps { strip: 4 }, .. })
+        assert s.apps_ui.open.contains(4)
         calm_step(mut w, s)
         // Those playing come first, by name: Firefox, then Spotify. A press at a quarter of its slider sets 25.
-        let row = ui.key("window").child("apps").child("place").child("panel").child("list").index(0)
+        let row = strip.child("apps").index(0)
         let .Some(r) = w.rect_of(row.child("slider")) else { assert false; return }
         w.input_with(mut s, .Down { x: r.x + r.w * 0.25, y: r.y + r.h / 2.0 }, draw, calm_on)
         calm_settle(mut s, p)
@@ -80,6 +80,27 @@ test "a menu line explains itself beside the menu, and a setting while the point
         calm_step(mut w, s)
         let quit = ui.key("window").child("root").child("settings").child("quit")
         assert rest_on(mut w, mut s, p, quit).starts_with("Stops the mixer")
+        let Post { mail } = move p
+        let _ = mail.into_inner()
+    } }
+}
+
+test "a fader lying across moves with the pointer sideways, and twice resets it" {
+    provide { std.Unsafe } { provide { win.Api, win.Call, mac.Api, std.sys.Host } {
+        let p = Post { mail: std.sync.Mutex.new(Mail {}) }
+        let (s, w) = calm_window()
+        calm_step(mut w, s)
+        let fader = ui.key("window").child("root").child("mixer").child("cards").child("mics").child("list").child("s3").child("card").child("fader")
+        let .Some(r) = w.rect_of(fader) else { assert false; return }
+        let y = r.y + r.h / 2.0
+        w.input_with(mut s, .Down { x: r.x + 20.0, y }, draw, calm_on)
+        calm_settle(mut s, p)
+        w.input_with(mut s, .Move { x: r.x + 20.0 - r.w * 0.1, y: y + 30.0 }, draw, calm_on)
+        w.input_with(mut s, .Up { x: r.x + 20.0 - r.w * 0.1, y: y + 30.0 }, draw, calm_on)
+        calm_settle(mut s, p)
+        // A tenth of the way left, whatever the pointer did up and down.
+        assert std.f32.abs(s.gain_of(.Strip { id: 3 }) - pos_to_db(db_to_pos(0.0) - 0.1)) < 0.11
+        assert s.drag.is_none()
         let Post { mail } = move p
         let _ = mail.into_inner()
     } }

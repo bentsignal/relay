@@ -35,6 +35,8 @@ pub struct Drag {
     pub b: f32
     pub w: f32
     pub h: f32
+    /// A fader lying across, moved sideways.
+    pub across: bool = false
 }
 
 @derive(Copy, Eq) pub enum Naming { Strip { id: u32 }, Bus { id: u32 }, Device, Virtual { kind: proto.VirtualKind, index: u8 } }
@@ -82,6 +84,8 @@ pub enum Msg {
     Route { strip: u32, bus: u32 }
     /// A fader, slider or EQ band was pressed at `x`, `y` in a control `w` by `h`.
     Grab { target: Target, param: Param, x: f32, y: f32, w: f32, h: f32 }
+    /// A fader lying across was pressed at `x`; it is `w` wide.
+    GrabAcross { target: Target, x: f32, w: f32 }
     DragTo { x: f32, y: f32, fine: bool }
     Release
     /// The wheel over a fader, in lines up.
@@ -293,6 +297,7 @@ pub fn State.on(mut s: State, p: Post, move m: Msg) needs { win.Os } {
             s.send(p, .SetRoute { strip, bus, on })
         }
         .Grab { target, param, x, y, w, h } => s.grab(target, param, x, y, w, h)
+        .GrabAcross { target, x, w } => s.drag = .Some(Drag { target, param: .Gain, x0: x, y0: 0.0, a: db_to_pos(s.gain_of(target)), b: 0.0, w: std.f32.max(w, 1.0), h: 1.0, across: true })
         .DragTo { x, y, fine } => s.drag_to(p, x, y, fine)
         .Release => s.drag = .None
         .Wheel { target, lines } => { let g = s.gain_of(target); s.set_gain(p, target, g + lines * 0.5) }
@@ -358,7 +363,7 @@ priv fn State.drag_to(mut s: State, p: Post, x: f32, y: f32, fine: bool) {
     let dx = (x - d.x0) * k
     let dy = (y - d.y0) * k
     if d.param == .Gain {
-        s.set_gain(p, d.target, pos_to_db(d.a - dy / d.h))
+        s.set_gain(p, d.target, pos_to_db(if d.across { d.a + dx / d.w } else { d.a - dy / d.h }))
         return
     }
     let .Some(fx) = s.effects_of(d.target) else { return }

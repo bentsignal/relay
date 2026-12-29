@@ -7,7 +7,11 @@ namespace app
 /// A program's slider being dragged.
 @derive(Eq) pub struct AppDrag { pub key: str, pub process: str }
 
-pub struct AppsUi { pub drag: Option<AppDrag> = .None }
+pub struct AppsUi {
+    pub drag: Option<AppDrag> = .None
+    /// The strips whose apps show under them.
+    pub open: Vec<u32> = []
+}
 
 pub enum AppMsg {
     /// The slider was pressed at `at`, from 0 at its left end to 1 at its right.
@@ -17,6 +21,8 @@ pub enum AppMsg {
     /// The wheel, in percent.
     Step { key: str, process: str, by: f32 }
     Mute { key: str, process: str }
+    /// Shows a strip's apps under it, or hides them.
+    Toggle { strip: u32 }
 }
 
 /// The output a Computer sound input records, or "" when it records none.
@@ -55,6 +61,7 @@ pub fn State.on_apps(mut s: State, p: Post, m: AppMsg) {
         .Mute { key, process } => if app_entry(s, key, process) is .Some(a) {
             s.send(p, .SetAppMute { key: key.clone(), process: process.clone(), mute: !a.muted })
         }
+        .Toggle { strip } => if s.apps_ui.open.contains(strip) { s.apps_ui.open.retain { x => x != strip } } else { s.apps_ui.open.push(strip) }
     }
 }
 
@@ -153,25 +160,19 @@ pub fn apps_panel(s: State, strip: u32, x: f32, y: f32, w: f32, h: f32, mut v: u
     }
 }
 
-/// One program: its initial, its name, its slider, how loud, and its mute.
-priv fn app_row(s: State, a: proto.AppVolume, mut v: ui.View<Msg>) {
-    let t = s.theme
+/// A program's initial in a circle of its own colour.
+pub fn app_face(s: State, a: proto.AppVolume, mut v: ui.View<Msg>) {
     let initial = if a.name.is_empty() { "?" } else { std.text.ascii_upper_str(a.name[0..a.name.floor_char_boundary(1)].clone()) }
-    let c = app_color(t, a.process)
-    v.row("face", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(tint(c, 0.2)) }) }) { mut v =>
+    let c = app_color(s.theme, a.process)
+    v.row("face", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(tint(c, 0.2)) }) }) { mut v =>
         v.decorative()
         v.text("letter", initial, v.style(ui.Style { font: ui.Font.aligned(T_SMALL, ui.FACE_BOLD, .Center), color: .Some(c) }))
     }
-    // The panel's padding, the initial, the slider, the value, the mute and the gaps between them.
-    let name_w = APPS_W - 24.0 - 24.0 - SLIDER_W - 36.0 - 26.0 - 5.0 * 10.0
-    v.row("name", ui.Box { w: .Fixed(name_w), h: .Fixed(APP_ROW), align: .Center }) { mut v =>
-        say_fit(mut v, "text", a.name, name_w, T_LABEL, ui.FACE_MEDIUM, if a.playing { t.text } else { t.muted })
-    }
-    hover_tip(mut v, if a.playing { a.process.clone() } else { "${a.process}, not playing now" })
-    app_slider(s, a, mut v)
-    v.row("value", ui.Box { w: .Fixed(36.0), justify: .End }) { mut v =>
-        say(mut v, "text", "${std.f32.round(a.percent).to_u64()}", T_SMALL, ui.FACE_REGULAR, if a.muted { t.faint } else { t.muted })
-    }
+}
+
+/// A program's mute, as a speaker that is crossed out while muted.
+pub fn app_mute(s: State, a: proto.AppVolume, mut v: ui.View<Msg>) {
+    let t = s.theme
     let mst = v.style(ui.Style { radius: 6.0, bg: .Some(if a.muted { t.bad } else { t.raised }), hover_bg: .Some(if a.muted { ui.Color.mix_srgb(t.bad, t.bg, 0.12) } else { t.card_hover }) })
     v.row("mute", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: mst }) { mut v =>
         v.on_click(.Apps { m: .Mute { key: a.key.clone(), process: a.process.clone() } })
@@ -180,16 +181,34 @@ priv fn app_row(s: State, a: proto.AppVolume, mut v: ui.View<Msg>) {
     hover_tip(mut v, if a.muted { "Unmute ${a.name}" } else { "Mute ${a.name}" })
 }
 
-/// A program's volume as a slider: the fill to where it is, and a knob.
-priv fn app_slider(s: State, a: proto.AppVolume, mut v: ui.View<Msg>) {
+/// One program: its initial, its name, its slider, how loud, and its mute.
+priv fn app_row(s: State, a: proto.AppVolume, mut v: ui.View<Msg>) {
+    let t = s.theme
+    app_face(s, a, mut v)
+    // The panel's padding, the initial, the slider, the value, the mute and the gaps between them.
+    let name_w = APPS_W - 24.0 - 24.0 - SLIDER_W - 36.0 - 26.0 - 5.0 * 10.0
+    v.row("name", ui.Box { w: .Fixed(name_w), h: .Fixed(APP_ROW), align: .Center }) { mut v =>
+        say_fit(mut v, "text", a.name, name_w, T_LABEL, ui.FACE_MEDIUM, if a.playing { t.text } else { t.muted })
+    }
+    hover_tip(mut v, if a.playing { a.process.clone() } else { "${a.process}, not playing now" })
+    app_slider(s, a, SLIDER_W, mut v)
+    v.row("value", ui.Box { w: .Fixed(36.0), justify: .End }) { mut v =>
+        say(mut v, "text", "${std.f32.round(a.percent).to_u64()}", T_SMALL, ui.FACE_REGULAR, if a.muted { t.faint } else { t.muted })
+    }
+    app_mute(s, a, mut v)
+}
+
+/// A program's volume as a slider `w` wide: the fill to where it is, and a knob. The wheel moves
+/// it only when it moves sideways, so a list under it still scrolls.
+pub fn app_slider(s: State, a: proto.AppVolume, w: f32, mut v: ui.View<Msg>) {
     let t = s.theme
     let pos = std.f32.clamp(a.percent / 100.0, 0.0, 1.0)
     let fill = if a.muted { t.faint } else { tint(t.accent, 0.75) }
     let dragging = s.apps_ui.drag.is_some()
-    v.stack("slider", ui.Box { w: .Fixed(SLIDER_W), h: .Fixed(24.0) }) { mut v =>
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 10.0, SLIDER_W, 4.0), radius: 2.0, fill: t.track })
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 10.0, SLIDER_W * pos, 4.0), radius: 2.0, fill })
-        v.col("knob", ui.Box { h: .Fill, pad: ui.Insets { left: std.f32.clamp(SLIDER_W * pos - 7.0, 0.0, SLIDER_W - 14.0), top: 5.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+    v.stack("slider", ui.Box { w: .Fixed(w), h: .Fixed(24.0) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 10.0, w, 4.0), radius: 2.0, fill: t.track })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 10.0, w * pos, 4.0), radius: 2.0, fill })
+        v.col("knob", ui.Box { h: .Fill, pad: ui.Insets { left: std.f32.clamp(w * pos - 7.0, 0.0, w - 14.0), top: 5.0, right: 0.0, bottom: 0.0 } }) { mut v =>
             v.decorative()
             v.rect("face", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(if a.muted { t.muted } else { t.text }), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.35 }) })
         }
@@ -202,7 +221,7 @@ priv fn app_slider(s: State, a: proto.AppVolume, mut v: ui.View<Msg>) {
             .Down { .. } => .Send(.Apps { m: .Grab { key: key.clone(), process: process.clone(), at } })
             .Move => if dragging { .Send(.Apps { m: .Drag { at } }) } else { .Pass }
             .Up { .. } | .Cancel => .Send(.Apps { m: .Release })
-            .Wheel { dy, .. } => .Send(.Apps { m: .Step { key: key.clone(), process: process.clone(), by: 0.0 - dy / WHEEL_LINE * 2.0 } })
+            .Wheel { dx, dy, .. } => if std.f32.abs(dx) > std.f32.abs(dy) { .Send(.Apps { m: .Step { key: key.clone(), process: process.clone(), by: dx / WHEEL_LINE * 2.0 } }) } else { .Pass }
             _ => .Pass
         }
     })
