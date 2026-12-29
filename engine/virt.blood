@@ -1,4 +1,4 @@
-/// Relay's virtual devices: "Speakers (Relay)", whose sound becomes the Desktop strip, and "Line (Relay)",
+/// Relay's virtual devices: "Speakers (Relay)", whose sound becomes the Computer sound strip, and "Line (Relay)",
 /// which the Relay Mic bus feeds. They are USB audio devices served over USB/IP (`usbip`). One task runs
 /// them: it waits for the driver, plugs the devices in, and every millisecond moves sound between their
 /// rings and the mixer's pipes.
@@ -16,14 +16,14 @@ pub struct VirtShared {
     pub quit: bool = false
     /// Look at the driver again: it was just installed.
     pub recheck: bool = false
-    /// Noise suppression on the Desktop strip.
+    /// Noise suppression on the Computer sound strip.
     pub denoise: bool = false
 }
 
 
 /// A pipe end for the task to feed or drain.
 pub linear enum VirtJob {
-    /// Apps' sound to the mixer (a Desktop strip).
+    /// Apps' sound to the mixer (a Computer sound strip).
     Playback { writer: mixer.PipeWriter }
     /// The mixer's sound to the line input (the Relay Mic bus).
     Mic { reader: mixer.PipeReader }
