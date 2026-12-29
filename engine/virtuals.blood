@@ -82,6 +82,8 @@ pub fn free_virtual_index(list: [proto.VirtualDevice], kind: proto.VirtualKind, 
 pub fn virtual_endpoint(devices: proto.Devices, d: proto.VirtualDevice) -> str {
     let list = match d.kind { .Speaker => devices.outputs.view_of(), .Mic => devices.inputs.view_of() }
     for x in list { if x.is_relay && x.name.ends_with(" (${d.name})") { return x.key.clone() } }
+    // macOS shows the name as it is.
+    for x in list { if x.is_relay && x.name == d.name { return x.key.clone() } }
     for x in list { if x.is_relay && numbered_name(x.name, d.name) { return x.key.clone() } }
     ""
 }

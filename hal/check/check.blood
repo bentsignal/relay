@@ -31,6 +31,7 @@ pub shareable extern service Table {
     @indirect fn has(fp: u64, d: u64, obj: u32, pid: i32, addr: u64) -> u8;
     @indirect fn size(fp: u64, d: u64, obj: u32, pid: i32, addr: u64, qsize: u32, q: u64, out: u64) -> i32;
     @indirect fn data(fp: u64, d: u64, obj: u32, pid: i32, addr: u64, qsize: u32, q: u64, room: u32, size_out: u64, out: u64) -> i32;
+    @indirect fn set(fp: u64, d: u64, obj: u32, pid: i32, addr: u64, qsize: u32, q: u64, size: u32, data: u64) -> i32;
     @indirect fn io(fp: u64, d: u64, dev: u32, client: u32) -> i32;
     @indirect fn zero(fp: u64, d: u64, dev: u32, client: u32, sample: u64, host: u64, seed: u64) -> i32;
     @indirect fn do_io(fp: u64, d: u64, dev: u32, stream: u32, client: u32, op: u32, frames: u32, info: u64, buf: u64, other: u64) -> i32;
@@ -116,6 +117,20 @@ priv fn device_for(dr: Driver, uid: str) -> u32 needs { Cf, Table, std.Unsafe } 
     r32(dr.scratch + 64)
 }
 
+/// Names the devices as the engine does, through Relay Engine's custom property.
+priv fn name_all(dr: Driver, engine: u32, lines: str) needs { Cf, Table, std.Unsafe } fails { Bad } {
+    let b = std.bytes.of_str(lines)
+    let s = Cf.string(0, b.view_of(), b.len().to_i64(), 0x0800_0100, 0)
+    let addr = dr.scratch
+    w32(addr, code("rnam"))
+    w32(addr + 4, code("glob"))
+    w32(addr + 8, 0)
+    w64(dr.scratch + 32, s)
+    let e = Table.set(fp(dr, 15), dr.d, engine, 0, addr, 0, 0, 8, dr.scratch + 32)
+    Cf.release(s)
+    if e != 0 { fail bad("setting the names: ${e}") }
+}
+
 priv fn say(s: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.write_out("${s}\n")?; true } catch { std.sys.IoError { .. } => false } }
 
 priv fn check(ok: bool, what: str) fails { Bad } { if !ok { fail bad(what) } }
@@ -158,24 +173,32 @@ priv fn run(path: str) needs { Cf, Table, Stand, std.Unsafe, std.sys.Stdio } fai
     }
     let engine = device_for(dr, "relay.device.engine")?
     check(devices == [engine], "only Relay Engine should be listed")?
-    check(device_for(dr, "relay.device.main")? == 0, "Relay must be hidden while the engine is idle")?
+    check(device_for(dr, "relay.device.speaker.0")? == 0, "the speakers must be hidden while the engine is idle")?
     let input = ids(dr, engine, "stm#", "inpt")?[0]
     let _ = read(dr, input, "sfmt", "glob", 0)?
     let f = scratch + 64
-    say("  stream format: ${std.ffi.Ptr<f64>.from_raw(f).read()} Hz, ${r32(f + 28)} channels, ${r32(f + 32)} bits")
+    say("  Relay Engine's format: ${std.ffi.Ptr<f64>.from_raw(f).read()} Hz, ${r32(f + 28)} channels, ${r32(f + 32)} bits")
+    check(r32(f + 28) == 8, "Relay Engine should have 8 channels")?
 
-    say("the engine starts IO")
+    say("the engine starts IO and names two speakers and a microphone")
     check(Table.io(fp(dr, 16), d, engine, 7) == 0, "StartIO")?
     let _ = Cf.usleep(300_000)
+    check(ids(dr, 1, "dev#", "glob")? == [engine], "nothing named, nothing listed")?
+    name_all(dr, engine, "Relay Speakers\nGame\n\n\nRelay Mic")?
     let devices = ids(dr, 1, "dev#", "glob")?
-    let main = device_for(dr, "relay.device.main")?
     say("devices while the engine runs: ${devices.len()}")
-    check(main != 0 && devices.contains(main), "Relay should be listed")?
-    check(text(dr, main, "lnam")? == "Relay", "Relay's name")?
-    let controls = ids(dr, main, "ctrl", "glob")?
-    check(controls.len() == 2 && number(dr, controls[0], "clas")? == code("vlme") && number(dr, controls[1], "clas")? == code("mute"), "Relay's volume and mute")?
+    for dev in devices {
+        say("  device ${dev}: ${text(dr, dev, "lnam")?}, uid ${text(dr, dev, "uid ")?}, hidden ${number(dr, dev, "hidn")?}, streams in ${ids(dr, dev, "stm#", "inpt")?.len()} out ${ids(dr, dev, "stm#", "outp")?.len()}")
+    }
+    let speaker = device_for(dr, "relay.device.speaker.1")?
+    let mic = device_for(dr, "relay.device.mic.0")?
+    check(devices.len() == 4 && speaker != 0 && mic != 0 && devices.contains(speaker) && devices.contains(mic), "two speakers and a microphone should be listed")?
+    check(text(dr, speaker, "lnam")? == "Game", "the second speaker's name")?
+    let controls = ids(dr, speaker, "ctrl", "glob")?
+    check(controls.len() == 2 && number(dr, controls[0], "clas")? == code("vlme") && number(dr, controls[1], "clas")? == code("mute"), "a speaker's volume and mute")?
+    check(ids(dr, mic, "stm#", "outp")?.is_empty() && ids(dr, speaker, "stm#", "inpt")?.is_empty(), "a speaker only plays and a microphone only records")?
 
-    // An app plays to Relay and the engine records it; the engine plays the microphone and an app records Relay.
+    // An app plays to Game and the engine records it; the engine plays to the microphone and an app records it.
     let times = Cf.calloc(3, 8)
     check(Table.zero(fp(dr, 18), d, engine, 7, times, times + 8, times + 16) == 0, "GetZeroTimeStamp")?
     let t = std.ffi.Ptr<f64>.from_raw(times).read() + 20_000.0
@@ -183,28 +206,41 @@ priv fn run(path: str) needs { Cf, Table, Stand, std.Unsafe, std.sys.Stdio } fai
     let n = frames.to_u64() * 2
     let tone = Cf.calloc(n, 4)
     for i in 0..n { wf32(tone + i * 4, std.f32.sin((i / 2).to_f32() * 0.05) * 0.5) }
+    let wide = Cf.calloc(n * 4, 4)
+    check(cycle(dr, speaker, "rite", frames, t, tone) == 0, "Game's output")?
+    check(cycle(dr, engine, "read", frames, t, wide) == 0, "Relay Engine's input")?
+    for i in 0..frames.to_u64() {
+        check(rf32(wide + i * 32 + 8) == rf32(tone + i * 8) && rf32(wide + i * 32 + 12) == rf32(tone + i * 8 + 4), "Relay Engine should record Game on channels 3 and 4")?
+        check(rf32(wide + i * 32) == 0.0, "nothing was played to the first speaker")?
+    }
+    say("Game -> Relay Engine's channels 3 and 4: ${frames} frames the same")
+    for i in 0..n * 4 { wf32(wide + i * 4, 0.0) }
+    for i in 0..frames.to_u64() {
+        wf32(wide + i * 32, -rf32(tone + i * 8))
+        wf32(wide + i * 32 + 4, -rf32(tone + i * 8 + 4))
+    }
     let got = Cf.calloc(n, 4)
-    check(cycle(dr, main, "rite", frames, t, tone) == 0, "Relay's output")?
-    check(cycle(dr, engine, "read", frames, t, got) == 0, "Relay Engine's input")?
-    for i in 0..n { check(rf32(got + i * 4) == rf32(tone + i * 4), "Relay Engine should record what was played to Relay")? }
-    say("Relay's output -> Relay Engine's input: ${frames} frames the same")
-    for i in 0..n { wf32(tone + i * 4, -rf32(tone + i * 4)) }
-    check(cycle(dr, engine, "rite", frames, t + 4096.0, tone) == 0, "Relay Engine's output")?
-    check(cycle(dr, main, "read", frames, t + 4096.0, got) == 0, "Relay's input")?
-    for i in 0..n { check(rf32(got + i * 4) == rf32(tone + i * 4), "Relay should record what the engine played")? }
-    say("Relay Engine's output -> Relay's input: ${frames} frames the same")
+    check(cycle(dr, engine, "rite", frames, t + 4096.0, wide) == 0, "Relay Engine's output")?
+    check(cycle(dr, mic, "read", frames, t + 4096.0, got) == 0, "Relay Mic's input")?
+    for i in 0..n { check(rf32(got + i * 4) == -rf32(tone + i * 4), "Relay Mic should record what the engine played on channels 1 and 2")? }
+    say("Relay Engine's channels 1 and 2 -> Relay Mic: ${frames} frames the same")
+
+    say("renaming and removing")
+    name_all(dr, engine, "Music\n\n\n\nRelay Mic")?
+    check(ids(dr, 1, "dev#", "glob")?.len() == 3 && device_for(dr, "relay.device.speaker.1")? == 0, "Game should go")?
+    check(text(dr, device_for(dr, "relay.device.speaker.0")?, "lnam")? == "Music", "the first speaker's new name")?
 
     say("the engine stops IO")
     check(Table.io(fp(dr, 17), d, engine, 7) == 0, "StopIO")?
     let _ = Cf.usleep(300_000)
-    check(ids(dr, 1, "dev#", "glob")? == [engine], "Relay should go after the engine stops")?
+    check(ids(dr, 1, "dev#", "glob")? == [engine], "the devices should go after the engine stops")?
 
     say("the engine starts IO, then its cycles stop")
     let _ = Table.io(fp(dr, 16), d, engine, 7)
     let _ = Cf.usleep(300_000)
-    check(ids(dr, 1, "dev#", "glob")?.len() == 2, "Relay should be back")?
+    check(ids(dr, 1, "dev#", "glob")?.len() == 3, "the devices should be back")?
     let _ = Cf.usleep(1_200_000)
-    check(ids(dr, 1, "dev#", "glob")? == [engine], "Relay should go 1 s after the cycles stop")?
+    check(ids(dr, 1, "dev#", "glob")? == [engine], "the devices should go 1 s after the cycles stop")?
     let _ = Table.io(fp(dr, 17), d, engine, 7)
 
     w32(scratch, code("clas"))
@@ -212,7 +248,7 @@ priv fn run(path: str) needs { Cf, Table, Stand, std.Unsafe, std.sys.Stdio } fai
     check(Table.has(fp(dr, 11), d, 99, 0, scratch) == 0, "object 99 shouldn't exist")?
     let changes = r32(host + 40)
     say("device list changes told to the host: ${changes}")
-    check(changes == 4, "expected four")?
+    check(changes == 5, "expected five")?
     say("OK")
 }
 

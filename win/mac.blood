@@ -15,6 +15,9 @@ pub fn mac_uid(key: str) -> (str, bool) {
     (key.clone(), false)
 }
 
+/// Relay's driver's devices: their UIDs begin so, whatever the user named them.
+pub const MAC_RELAY_UIDS: str = "relay.device."
+
 pub fn mac_endpoints(flow: Flow) -> Vec<Endpoint> needs { Os } {
     let input = flow == .Capture
     let default = mac.default_uid(input)
@@ -23,7 +26,7 @@ pub fn mac_endpoints(flow: Flow) -> Vec<Endpoint> needs { Os } {
         let channels = if input { d.inputs } else { d.outputs }
         if d.hidden || channels == 0 || d.uid.is_empty() { continue }
         let name = if d.name.is_empty() { d.uid.clone() } else { d.name.clone() }
-        found.push(Endpoint { key: mac_key(input, d.uid), is_relay: is_relay_name(name), name, flow, is_default: d.uid == default, rate: d.rate, channels: channels.to_u16() })
+        found.push(Endpoint { key: mac_key(input, d.uid), is_relay: d.uid.starts_with(MAC_RELAY_UIDS), name, flow, is_default: d.uid == default, rate: d.rate, channels: channels.to_u16() })
     }
     found
 }

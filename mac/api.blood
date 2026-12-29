@@ -21,6 +21,7 @@ pub shareable extern service Api {
     fn property_ptr(id: u32, addr: Address, qsize: u32, @ptr q: [u64], mut size: u32, @ptr mut data: [u64]) -> i32 = "AudioObjectGetPropertyData";
     fn property_uid_device(id: u32, addr: Address, qsize: u32, @ptr q: [u64], mut size: u32, @ptr mut data: [u32]) -> i32 = "AudioObjectGetPropertyData";
     fn set_property_u32s(id: u32, addr: Address, qsize: u32, q: u64, size: u32, @ptr data: [u32]) -> i32 = "AudioObjectSetPropertyData";
+    fn set_property_u64s(id: u32, addr: Address, qsize: u32, q: u64, size: u32, @ptr data: [u64]) -> i32 = "AudioObjectSetPropertyData";
     fn set_property_f32(id: u32, addr: Address, qsize: u32, q: u64, size: u32, @ptr data: [f32]) -> i32 = "AudioObjectSetPropertyData";
     fn settable(id: u32, addr: Address, mut yes: u8) -> i32 = "AudioObjectIsPropertySettable";
 
@@ -39,7 +40,7 @@ pub shareable extern service Api {
     fn kill(pid: i32, sig: i32) -> i32 = "kill";
 
     // native/audio.c
-    fn io_open(device: u32, input: i32, room: u64, mut status: i32) -> u64 = "relay_io_open";
+    fn io_open(device: u32, input: i32, room: u64, width: u32, mut status: i32) -> u64 = "relay_io_open";
     fn io_start(io: u64) -> i32 = "relay_io_start";
     fn io_stop(io: u64) = "relay_io_stop";
     fn io_wake(io: u64) = "relay_io_wake";

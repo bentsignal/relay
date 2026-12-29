@@ -18,8 +18,8 @@ Things that aren't obvious from the code.
   starts (`launchctl kickstart -k system/com.apple.audio.coreaudiod`), which needs an administrator.
   The window's Install button does both behind one password prompt (`osascript ... with administrator
   privileges`).
-- Both devices run at 48 kHz stereo float on a shared timeline; the zero timestamp period is 16384
-  frames. The engine keeps 768 frames queued toward Relay's microphone.
+- Every device runs at 48 kHz float on a shared timeline; the zero timestamp period is 16384 frames. The engine keeps 768 frames queued toward Relay's microphones, and moves the same number to each, as many as the emptiest bus has, so none is padded with silence.
+- macOS shows a virtual device by the name the engine gives it, with no "Speakers (...)" around it, and remembers defaults by UID, which follows the slot: renaming keeps it the default, and a new device in a removed one's slot inherits that.
 
 ## macOS permissions
 

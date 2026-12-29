@@ -142,11 +142,14 @@ packages. The Rust version, the reference for the port, is on `main` (`git show 
   loop, `NSWorkspace` and the microphone permission; `mac/native/video.m` the ScreenCaptureKit and camera
   delegates that keep the newest picture, and the viewer window (`AVSampleBufferDisplayLayer`, which also
   decodes). VideoToolbox encoding and everything around it is Blood.
-- **The driver** has two devices on one host-clock timeline, *Relay* (visible) and *Relay Engine* (hidden),
-  looped by sample-time rings with a seqlock per frame. Relay is listed only while the engine does IO on Relay
-  Engine, so when the engine stops, macOS falls back to the hardware. Blood has no globals, so the driver
-  allocates its state once and finds it from the pointer the server hands back on every call. The engine runs a
-  duplex stream on Relay Engine (`mac_virt_task`).
+- **The driver** has a hidden *Relay Engine* device with 8 channels each way and up to four speakers and four
+  microphones, one stereo device each, all on one host-clock timeline and looped by sample-time rings with a
+  seqlock per frame: speaker k reaches Relay Engine's input channels 2k and 2k+1, and the same output channels
+  feed microphone k. The engine names them through Relay Engine's custom property `rnam` (a line per slot, as
+  `VirtShared.wanted` has them); a device is listed only while it has a name and the engine does IO, so when
+  the engine stops, macOS falls back to the hardware. Their UIDs (`relay.device.speaker.N`, `relay.device.mic.N`)
+  follow the slot, so a renamed device stays the default. Blood has no globals, so the driver allocates its state
+  once and finds it from the pointer the server hands back on every call (`mac_virt_task` is the engine's side).
 - **One engine per user** is a `flock` on `<ipc name>.lock` in the data folder; a second window brings the first
   forward through another lock that holds the window's process ID.
 - The menu bar item replaces the tray; the window's process is the Dock app. Updates aren't offered on macOS yet.

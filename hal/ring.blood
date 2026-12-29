@@ -25,13 +25,14 @@ priv fn slot(r: u64, t: i64) -> u64 { r + std.i64.rem_floor(t, RING_FRAMES.to_i6
 
 priv fn time_bits(t: i64) -> u64 { t.cast_unsigned() }
 
-/// Stores `frames` interleaved stereo frames from `data` for sample times `start..`, times `gain`.
-pub fn ring_write(r: u64, start: i64, data: u64, frames: u64, gain: f32) needs { std.Unsafe } {
+/// Stores `frames` stereo frames from `data`, `stride` bytes apart (8 when the buffer is stereo), for
+/// sample times `start..`, times `gain`.
+pub fn ring_write(r: u64, start: i64, data: u64, frames: u64, stride: u64, gain: f32) needs { std.Unsafe } {
     for i in 0..frames {
         let t = start + i.to_i64()
         let s = slot(r, t)
-        let left = rdf32(data + i * 8) * gain
-        let right = rdf32(data + i * 8 + 4) * gain
+        let left = rdf32(data + i * stride) * gain
+        let right = rdf32(data + i * stride + 4) * gain
         wr64(s, INVALID)
         std.sync.fence(.Release)
         wr64(s + 8, std.f32.to_bits(left).to_u64() | std.f32.to_bits(right).to_u64() << 32)
@@ -40,9 +41,9 @@ pub fn ring_write(r: u64, start: i64, data: u64, frames: u64, gain: f32) needs {
     }
 }
 
-/// Fills `frames` interleaved stereo frames at `out` with the sound for sample times `start..`; frames
-/// not written for exactly that time are silent. Returns how many were found.
-pub fn ring_read(r: u64, start: i64, out: u64, frames: u64) -> u64 needs { std.Unsafe } {
+/// Fills `frames` stereo frames at `out`, `stride` bytes apart, with the sound for sample times
+/// `start..`; frames not written for exactly that time are silent. Returns how many were found.
+pub fn ring_read(r: u64, start: i64, out: u64, frames: u64, stride: u64) -> u64 needs { std.Unsafe } {
     let found: u64 = 0
     for i in 0..frames {
         let t = start + i.to_i64()
@@ -57,10 +58,10 @@ pub fn ring_read(r: u64, start: i64, out: u64, frames: u64) -> u64 needs { std.U
             ok = rd64(s) == want
         }
         if ok {
-            wr64(out + i * 8, both)
+            wr64(out + i * stride, both)
             found += 1
         } else {
-            wr64(out + i * 8, 0)
+            wr64(out + i * stride, 0)
         }
     }
     found

@@ -106,3 +106,22 @@ test "a device's volume reads and sets in place" {
         let _ = dbg("${seen} with a control")
     }
 }
+
+/// A ring wider than the device, as the engine opens Relay Engine: it plays silence and drains.
+test "a wide stream gives frames of its width to a stereo output" {
+    provide { Api, std.sys.Clock.Live } {
+        let uid = ""
+        for d in devices() { if d.outputs > 0 && d.inputs == 0 && !d.hidden && uid.is_empty() { uid = d.uid.clone() } }
+        if uid.is_empty() { return }
+        let s = try { Stream.open_wide(uid, false, true, 8)? } catch { Error { what, status } => { let _ = dbg("${what} ${status}"); return } }
+        assert s.width == 8
+        let silence = Vec.filled(1024 * 8, 0.0f32)
+        assert s.give(silence.view_of()) == 1024
+        assert s.queued() == 1024
+        assert s.start() == 0
+        std.sys.Clock.sleep(std.time.millis(100))
+        assert s.queued() < 1024
+        s.halt()
+        Stream.close(move s)
+    }
+}

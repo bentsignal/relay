@@ -3,7 +3,8 @@
 /// Relay's virtual devices come from its Core Audio driver (`mac/driver`) instead of USB/IP.
 namespace engine
 
-/// The UID of the hidden device of Relay's driver that the engine runs; apps see "Relay".
+/// The UID of the hidden device of Relay's driver that the engine runs; apps see its speakers and
+/// microphones.
 pub const MAC_ENGINE_UID: str = "relay.device.engine"
 pub const MAC_DRIVER: str = "RelayAudio.driver"
 pub const MAC_HAL_DIR: str = "/Library/Audio/Plug-Ins/HAL"
@@ -120,10 +121,11 @@ pub layer MacSockets: net.SocketOptions needs { std.os.Libc } {
     fn bind_shared(_fd: std.os.Fd, _port: u16) -> bool { false }
 }
 
-/// Relay's virtual devices on a Mac. The driver's hidden "Relay Engine" device loops into "Relay":
-/// what apps play to Relay arrives on its input, and what the engine plays to its output is Relay's
-/// microphone. The task runs both sides and every millisecond moves sound between them and the
-/// mixer's pipes, as `virt_task` does with the USB/IP device.
+/// Relay's virtual devices on a Mac. The driver shows a device for every speaker and microphone the
+/// engine names, while the engine runs its hidden "Relay Engine" device: what apps play to speaker k
+/// arrives on that device's input channels 2k and 2k+1, and what the engine plays to the same output
+/// channels is microphone k. The task runs both sides and every millisecond moves sound between them
+/// and the mixer's pipes, as `virt_task` does with the USB/IP devices.
 pub fn mac_virt_task(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.sync.Channel<VirtJob>) needs { mac.Os, std.sys.Clock, std.Log, mixer.Pacer, codec.Native } {
     let ends = Ends.new()
     loop {
@@ -141,6 +143,7 @@ pub fn mac_virt_task(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std
         }
         mac_run_devices(ctl, jobs, mut ends)
     }
+    let _ = mac.set_relay_names(MAC_ENGINE_UID, [])
     let Ends { plays, mics, cleans, .. } = ends
     plays.drain_with { move w => close_writer(move w) }
     mics.drain_with { move r => close_reader(move r) }
@@ -149,10 +152,13 @@ pub fn mac_virt_task(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std
 
 pub fn mac_driver_installed() -> bool needs { mac.Os } { mac.file_exists("${MAC_HAL_DIR}/${MAC_DRIVER}/Contents/Info.plist") }
 
+/// Channels a frame on Relay Engine: a pair for each speaker, and for each microphone.
+priv const MAC_WIDTH: u64 = 8
+
 priv fn mac_run_devices(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.sync.Channel<VirtJob>, mut ends: Ends) needs { mac.Os, std.sys.Clock, std.Log, mixer.Pacer, codec.Native } {
     let opened: Result<(mac.Stream, mac.Stream), str> = try {
-        let from_apps = mac.Stream.open(MAC_ENGINE_UID, true, true)?
-        let to_mic = try { mac.Stream.open(MAC_ENGINE_UID, false, true)? } catch { mac.Error { what, status } => { mac.Stream.close(move from_apps); fail mac.Error { what, status } } }
+        let from_apps = mac.Stream.open_wide(MAC_ENGINE_UID, true, true, MAC_WIDTH.to_u16())?
+        let to_mic = try { mac.Stream.open_wide(MAC_ENGINE_UID, false, true, MAC_WIDTH.to_u16())? } catch { mac.Error { what, status } => { mac.Stream.close(move from_apps); fail mac.Error { what, status } } }
         .Ok((from_apps, to_mic))
     } catch { mac.Error { what, status } => .Err(mac.Error { what, status }.text()) }
     let (from_apps, to_mic) = match move opened {
@@ -170,12 +176,23 @@ priv fn mac_run_devices(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: 
     } else {
         std.Log.log(.Info, "virtual", "Relay's devices are running")
         set_state(ctl, .Ready)
+        let wide = Vec.filled(2400 * MAC_WIDTH, 0.0f32)
+        let named: Vec<str> = []
+        let told = false
         let next = mixer.Pacer.now_ns()
         loop {
             take_jobs(jobs, mut ends)
-            let (stop, denoise) = std.sync.Shared.with_mutex(ctl) { mut v => (v.quit || v.recheck, v.denoise & 1 == 1) }
+            let (stop, denoise, wanted) = std.sync.Shared.with_mutex(ctl) { mut v => (v.quit || v.recheck, v.denoise, v.wanted.clone()) }
             if stop || from_apps.changed() || to_mic.changed() { break }
-            mac_move_sound(from_apps, to_mic, mut ends, denoise)
+            // The driver shows what it is told once the engine runs; tell it again when that changes.
+            if !told || wanted != named {
+                told = mac.set_relay_names(MAC_ENGINE_UID, wanted.clone())
+                if !told { std.Log.log(.Warn, "virtual", "couldn't name Relay's devices") }
+                named = wanted.clone()
+            }
+            let present: u64 = 0
+            for s in 0..wanted.len() { if !wanted[s].is_empty() { present = present | 1u64 << s } }
+            mac_move_sound(from_apps, to_mic, mut ends, mut wide, denoise, present)
             next += 1_000_000
             let now = mixer.Pacer.now_ns()
             if next < now { next = now } else { mixer.Pacer.sleep_until(next) }
@@ -187,37 +204,64 @@ priv fn mac_run_devices(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: 
     mac.Stream.close(move to_mic)
 }
 
-/// How much Relay's microphone may hold ahead of the device reading it: two cycles and a little.
+/// How much Relay's microphones may hold ahead of the devices reading them: two cycles and a little.
 priv const MAC_MIC_AHEAD: u64 = 3 * 256
 
-priv fn mac_move_sound(from_apps: mac.Stream, to_mic: mac.Stream, mut ends: Ends, denoise: bool) needs { mac.Os, codec.Native } {
-    let room = ends.buf.len()
-    let play = std.mem.replace(mut ends.plays[0], .None)
-    match move play {
-        .Some(w) => {
-            let got = from_apps.take(mut ends.buf.slice_mut(0, room))
-            if got > 0 { ends.cleans[0].pass(ends.buf[0..got * 2], denoise) { y => { let _ = w.write_interleaved(y) } } }
-            close_writer(std.mem.replace(mut ends.plays[0], .Some(move w)))
-        }
-        // Nobody listens: keep the ring empty so it starts fresh.
-        .None => { let _ = from_apps.take(mut ends.buf.slice_mut(0, room)) }
-    }
-    let mic = std.mem.replace(mut ends.mics[0], .None)
-    match move mic {
-        .Some(r) => {
-            let have = to_mic.queued()
-            let ahead = std.num.max(MAC_MIC_AHEAD, to_mic.period().to_u64() * 2 + 96)
-            if have < ahead {
-                let n = std.num.min(std.num.min(ahead - have, r.fill_frames()), room / 2)
-                if n > 0 {
-                    let got = r.read_interleaved(mut ends.buf.slice_mut(0, n * 2))
-                    if got > 0 { let _ = to_mic.give(ends.buf[0..got * 2]) }
+priv fn mac_move_sound(from_apps: mac.Stream, to_mic: mac.Stream, mut ends: Ends, mut wide: Vec<f32>, denoise: u64, present: u64) needs { mac.Os, codec.Native } {
+    let most = std.num.min(wide.len() / MAC_WIDTH, ends.buf.len() / 2)
+    // What apps played to every speaker comes in one piece; each speaker's pair goes to its strip.
+    // When nobody listens the ring is still emptied, so it starts fresh.
+    let got = from_apps.take(mut wide.slice_mut(0, most * MAC_WIDTH))
+    for i in 0..MOST_VIRTUAL {
+        let play = std.mem.replace(mut ends.plays[i], .None)
+        match move play {
+            .Some(w) => {
+                // A removed speaker lets go of its strip's pipe.
+                if present >> i & 1 == 0 { w.close() } else {
+                    if got > 0 {
+                        for f in 0..got {
+                            ends.buf[f * 2] = wide[f * MAC_WIDTH + i * 2]
+                            ends.buf[f * 2 + 1] = wide[f * MAC_WIDTH + i * 2 + 1]
+                        }
+                        ends.cleans[i].pass(ends.buf[0..got * 2], denoise >> i & 1 == 1) { y => { let _ = w.write_interleaved(y) } }
+                    }
+                    close_writer(std.mem.replace(mut ends.plays[i], .Some(move w)))
                 }
             }
-            close_reader(std.mem.replace(mut ends.mics[0], .Some(move r)))
+            .None => {}
         }
-        .None => {}
     }
+    // Every microphone moves the same number of frames: as many as the emptiest pipe has, so none
+    // is padded with silence; silence only when no microphone has a bus.
+    let have = to_mic.queued()
+    let ahead = std.num.max(MAC_MIC_AHEAD, to_mic.period().to_u64() * 2 + 96)
+    if have >= ahead { return }
+    let n = std.num.min(ahead - have, most)
+    let fed = false
+    for i in 0..MOST_VIRTUAL {
+        if present >> (MOST_VIRTUAL + i) & 1 == 1 {
+            if ends.mics[i] is .Some(r) { n = std.num.min(n, r.fill_frames()); fed = true }
+        }
+    }
+    if fed && n == 0 { return }
+    for x in 0..n * MAC_WIDTH { wide[x] = 0.0 }
+    for i in 0..MOST_VIRTUAL {
+        let mic = std.mem.replace(mut ends.mics[i], .None)
+        match move mic {
+            .Some(r) => {
+                if present >> (MOST_VIRTUAL + i) & 1 == 0 { r.close() } else {
+                    let k = r.read_interleaved(mut ends.buf[0..n * 2])
+                    for f in 0..k {
+                        wide[f * MAC_WIDTH + i * 2] = ends.buf[f * 2]
+                        wide[f * MAC_WIDTH + i * 2 + 1] = ends.buf[f * 2 + 1]
+                    }
+                    close_reader(std.mem.replace(mut ends.mics[i], .Some(move r)))
+                }
+            }
+            .None => {}
+        }
+    }
+    let _ = to_mic.give(wide[0..n * MAC_WIDTH])
 }
 
 /// Relay's driver as this build carries it: beside the engine, or in the app bundle's Resources.

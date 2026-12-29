@@ -309,7 +309,7 @@ priv fn rename(s: State, n: Rename, mut v: ui.View<Msg>) {
     let title = match n.what { .Strip { .. } => "Rename input", .Bus { .. } => "Rename output", .Device => "Name this computer", .Virtual { kind, .. } => if kind == .Speaker { "Rename virtual speaker" } else { "Rename virtual mic" } }
     let note = match n.what {
         .Device => "Other computers on the network see this name."
-        .Virtual { kind, .. } => if kind == .Speaker { "Windows and apps show it as “Speakers (this name)”." } else { "Windows and apps show it as “Microphone (this name)”." }
+        .Virtual { kind, .. } => if std.os.target() is .MacOs { "macOS and apps show it by this name." } else if kind == .Speaker { "Windows and apps show it as “Speakers (this name)”." } else { "Windows and apps show it as “Microphone (this name)”." }
         _ => ""
     }
     v.stack("rename", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.overlay) }) }) { mut v =>
