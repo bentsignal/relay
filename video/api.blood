@@ -40,10 +40,12 @@ pub shareable extern service Late {
     @indirect fn create_camera(fp: u64, kind: u64, lifetime: u64, access: u64, name: u64, clsid: u64, categories: u64, count: u64, mut out: u64) -> i32;
 }
 
-/// The viewer window's procedure, by address.
+/// The viewer window's procedure, and on a Mac the encoder's callback (`mac_codec.blood`), by address.
 pub shareable extern service Procs {
     @c_symbol("relay_video_viewer_proc")
     fn viewer_proc() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>;
+    @c_symbol("relay_vt_encoded")
+    fn vt_encoded() -> std.ffi.CFn<fn(u64, u64, i32, u32, u64) -> ()>;
 }
 
 /// Everything outside the program that `video` calls.

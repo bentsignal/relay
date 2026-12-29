@@ -1,13 +1,14 @@
 /// `mac`: macOS from Blood. Core Audio devices and streams, the menu bar, processes. C only where Blood
-/// can't go: `native/audio.c` runs on Core Audio's realtime thread, `native/shell.m` is the menu bar item.
+/// can't go: `native/audio.c` runs on Core Audio's realtime thread, `native/shell.m` is the menu bar item,
+/// `native/video.m` the screen and camera capture and the viewer's window.
 Package {
     name: "mac"
     ffi: Ffi {
         symbols: ["*", "@indirect"]
         macos: Link {
-            c_sources: ["native/audio.c", "native/shell.m"]
+            c_sources: ["native/audio.c", "native/shell.m", "native/video.m"]
             c_flags: ["-O2", "-fobjc-arc"]
-            frameworks: ["CoreAudio", "CoreFoundation", "AudioToolbox", "AppKit", "AVFoundation"]
+            frameworks: ["CoreAudio", "CoreFoundation", "AudioToolbox", "AppKit", "AVFoundation", "ScreenCaptureKit", "CoreMedia", "CoreVideo", "VideoToolbox", "QuartzCore"]
         }
     }
 }

@@ -1,13 +1,276 @@
-/// Video on a Mac: what `capture`, `show` and `sources` hand over to there. Not ported yet: a Mac
-/// offers no sources to send and can't open a viewer.
+/// Video on a Mac: what `capture`, `show` and `sources` hand over to there.
+///
+/// Screens come from ScreenCaptureKit and cameras from AVFoundation (`mac/native/video.m`), which
+/// keep their newest picture; the capture task takes it, encodes it with VideoToolbox
+/// (`mac_codec.blood`) and sends it on. The viewer is a window with an AVSampleBufferDisplayLayer
+/// that decodes the frames it is given. Its window belongs to AppKit's main thread, which the engine
+/// runs (`engine/mac.blood`).
 namespace video
 
-pub fn mac_sources() -> Vec<proto.VideoSource> { [] }
+/// What the window says when macOS hasn't let Relay record the screen, or use the camera.
+pub const MAC_SCREEN_PERMISSION: str = "Allow Relay to record the screen in System Settings > Privacy & Security > Screen & System Audio Recording, then try again"
+pub const MAC_CAMERA_PERMISSION: str = "Allow Relay to use the camera in System Settings > Privacy & Security > Camera, then try again"
+/// SCStreamErrorUserDeclined.
+priv const MAC_DECLINED: i32 = -3801
+/// A picture that hasn't changed is sent again this often, so a viewer that joins late or lost a
+/// frame catches up.
+priv const MAC_REPEAT_US: u64 = 500_000
 
-pub fn mac_capture(_source: str, _settings: Settings, _c: Capture, _out: std.sync.Channel<EncodedVideo>) fails { win.Error } {
-    fail win.Error { what: "capture the screen on a Mac yet", hr: 0x8000_4001u32 }
+/// The screens and cameras. Screens are listed without asking for permission; capturing asks.
+pub fn mac_sources() -> Vec<proto.VideoSource> needs { Os } {
+    let out: Vec<proto.VideoSource> = []
+    let screens = mac_screens()
+    for i in 0..screens.len() {
+        let (id, w, h) = screens[i]
+        let name = if screens.len() > 1 { "Screen ${i + 1} (${w}×${h})" } else { "Screen (${w}×${h})" }
+        out.push(proto.VideoSource { key: "screen:${id}", name, kind: .Screen })
+    }
+    for cam in mac_cameras() { out.push(proto.VideoSource { key: "camera:${cam.0}", name: cam.1.clone(), kind: .Camera }) }
+    out
 }
 
-pub fn mac_show(_title: str, _v: Viewer) fails { win.Error } {
-    fail win.Error { what: "show video on a Mac yet", hr: 0x8000_4001u32 }
+/// Each display: its ID and size in pixels. Online ones, which include those asleep; not mirrors.
+priv fn mac_screens() -> Vec<(u32, u64, u64)> needs { Os } {
+    let ids: [u32; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let count: u32 = 0
+    let out: Vec<(u32, u64, u64)> = []
+    if mac.Api.online_displays(16, mut ids, mut count) != 0 { return out }
+    for i in 0..count.to_u64() {
+        if mac.Api.display_mirrors(ids[i]) != 0 { continue }
+        let (w, h) = mac_display_size(ids[i])
+        if w > 0 { out.push((ids[i], w, h)) }
+    }
+    out
+}
+
+priv fn mac_display_size(id: u32) -> (u64, u64) needs { Os } {
+    let mode = mac.Api.display_mode(id)
+    if mode == 0 { return (0, 0) }
+    let size = (mac.Api.mode_pixel_width(mode), mac.Api.mode_pixel_height(mode))
+    mac.Api.mode_release(mode)
+    size
+}
+
+/// Each camera's unique ID and name.
+priv fn mac_cameras() -> Vec<(str, str)> needs { Os } {
+    let buf = Vec.filled(16384, 0u8)
+    let n = mac.Api.cameras(mut buf.view_of_mut(), 16384)
+    let out: Vec<(str, str)> = []
+    if n <= 0 { return out }
+    let text = std.text.from_utf8_slice(buf.view_of()[0..std.num.min(n.to_u64(), 16383)]) ?? ""
+    for line in text.split("\n") {
+        let parts = line.split("\t")
+        if parts.len() == 2 && parts[0].len() > 0 { out.push((parts[0].clone(), parts[1].clone())) }
+    }
+    out
+}
+
+/// What a source key names on a Mac.
+priv enum MacSource { Screen(u32), Camera(str), Test, Unknown }
+
+priv fn mac_parse(key: str) -> MacSource {
+    if key == "test:pattern" { return .Test }
+    if key.starts_with("camera:") { return .Camera(key[7..key.len()].clone()) }
+    if key.starts_with("screen:") {
+        return try { .Screen(std.num.parse_u64(key[7..key.len()])?.to_u32()) } catch { _ => .Unknown }
+    }
+    .Unknown
+}
+
+/// Starts capturing a screen or camera; the capture's handle.
+priv fn mac_grab(source: MacSource, settings: Settings) -> u64 needs { Os } fails { win.Error } {
+    let status: i32 = 0
+    match source {
+        .Screen(id) => {
+            if mac.Api.screen_access() == 0 {
+                let _ = mac.Api.screen_request()
+                fail win.Error { what: MAC_SCREEN_PERMISSION, hr: 0 }
+            }
+            let (pw, ph) = mac_display_size(id)
+            if pw == 0 { fail win.Error { what: "find that screen, which is no longer connected", hr: 0x8007_048fu32 } }
+            let (w, h) = fit(pw.to_u32(), ph.to_u32(), settings.max_width, settings.max_height)
+            let g = mac.Api.grab_screen(id, w, h, settings.fps, mut status)
+            if g == 0 {
+                if status == MAC_DECLINED { fail win.Error { what: MAC_SCREEN_PERMISSION, hr: 0 } }
+                fail win.Error { what: "start capturing the screen", hr: status.to_u32() }
+            }
+            g
+        }
+        .Camera(uid) => {
+            let access = mac.Api.camera_access()
+            if access == 0 { mac.Api.camera_request() }
+            if access != 3 { fail win.Error { what: MAC_CAMERA_PERMISSION, hr: 0 } }
+            let g = mac.Api.grab_camera(mac.cstr(uid).view_of(), mut status)
+            if g == 0 { fail win.Error { what: "start the camera", hr: status.to_u32() } }
+            g
+        }
+        _ => 0
+    }
+}
+
+/// Captures until `c.stop()`, as `capture` does.
+pub fn mac_capture(source: str, settings: Settings, c: Capture, out: std.sync.Channel<EncodedVideo>) needs { Os, std.Unsafe } fails { win.Error } {
+    let key = mac_parse(source)
+    if key is .Unknown { fail mac_failed(c, win.Error { what: "find video source ${source}", hr: 0x8007_0002u32 }) }
+    let opened = try { Result<u64, win.Error>.Ok(mac_grab(key, settings)?) } catch { win.Error { what, hr } => .Err(win.Error { what, hr }) }
+    let g = match move opened { .Ok(g) => g, .Err(e) => fail mac_failed(c, e) }
+    let pattern = key is .Test
+    let r = try { mac_run(g, pattern, settings, c, out)?; Option<win.Error>.None } catch { win.Error { what, hr } => .Some(win.Error { what, hr }) }
+    if g != 0 { mac.Api.grab_stop(g) }
+    if move r is .Some(e) { fail mac_failed(c, e) }
+    c.state.store(STOPPED, .Release)
+}
+
+priv fn mac_failed(c: Capture, move e: win.Error) -> win.Error {
+    c.text.with { mut t => t.error = e.text() }
+    c.state.store(FAILED, .Release)
+    e
+}
+
+/// The capture's loop: the newest picture, or the last one again when nothing changed for a while
+/// or a keyframe is wanted, into the encoder.
+priv fn mac_run(g: u64, pattern: bool, settings: Settings, c: Capture, out: std.sync.Channel<EncodedVideo>) needs { Os, std.Unsafe } fails { win.Error } {
+    let fps = std.num.max(settings.fps, 1)
+    let wait_ms = std.num.max(1000 / fps, 1).to_i32()
+    let seen: u64 = 0
+    let last: u64 = 0
+    let last_at: u64 = 0
+    let last_pts: u64 = 0
+    let n: u64 = 0
+    let enc: Option<MacEncoder> = .None
+    let seq: u32 = 0
+    let window_at = now_us()
+    let window_frames: u64 = 0
+    let window_bytes: u64 = 0
+    let result = try {
+        while !c.stopping() && !out.is_closed() {
+            let fresh = if pattern {
+                mac.sleep_ms(wait_ms.to_u32())
+                n += 1
+                mac_test_picture(640, 360, n)
+            } else {
+                mac.Api.grab_take(g, wait_ms, mut seen)
+            }
+            if !pattern && mac.Api.grab_failed(g) != 0 { fail win.Error { what: "keep capturing", hr: mac.Api.grab_failed(g).to_u32() } }
+            let now = now_us()
+            if fresh != 0 {
+                if last != 0 { mac.Api.cf_release(last) }
+                last = fresh
+                last_at = now
+            } else if last == 0 || now - last_at < MAC_REPEAT_US && !c.key.load(.Relaxed) {
+                continue
+            } else {
+                last_at = now
+            }
+            let w = mac.Api.pixels_width(last).to_u32()
+            let h = mac.Api.pixels_height(last).to_u32()
+            let same = if enc is .Some(e) { e.width == w && e.height == h } else { false }
+            if !same {
+                if std.mem.take(mut enc) is .Some(e) { e.close() }
+                let e = MacEncoder.open(w, h, fps, settings.bitrate_kbps)?
+                c.text.with { mut t => t.encoder = if e.hw { "VideoToolbox H.264 (hardware)" } else { "VideoToolbox H.264" } }
+                c.hw.store(e.hw, .Relaxed)
+                c.width.store(w, .Relaxed)
+                c.height.store(h, .Relaxed)
+                c.key.store(true, .Relaxed)
+                enc = .Some(move e)
+                c.state.store(RUNNING, .Release)
+            }
+            // Strictly increasing times, also for a picture sent again.
+            let pts = std.num.max(now, last_pts + 1)
+            last_pts = pts
+            let made = if enc is .Some(e) { e.encode(last, pts, c.take_key())? } else { Option<(Vec<u8>, bool)>.None }
+            if move made is .Some(frame) {
+                let (data, key) = move frame
+                window_frames += 1
+                window_bytes += data.len()
+                let f = EncodedVideo { seq, pts_us: pts, key, width: w.to_u16(), height: h.to_u16(), data }
+                seq = seq.wrapping_add(1)
+                if out.try_send(move f).is_ok() { let _ = c.frames.fetch_add(1, .Relaxed) } else { let _ = c.dropped.fetch_add(1, .Relaxed) }
+            }
+            let dt = now - window_at
+            if dt >= 1_000_000 {
+                let secs = dt.to_f64() / 1_000_000.0
+                c.fps_x100.store((window_frames.to_f64() / secs * 100.0).to_u32(), .Relaxed)
+                c.kbps_x100.store((window_bytes.to_f64() * 8.0 / 1000.0 / secs * 100.0).to_u32(), .Relaxed)
+                window_at = now
+                window_frames = 0
+                window_bytes = 0
+            }
+        }
+        Option<win.Error>.None
+    } catch { win.Error { what, hr } => .Some(win.Error { what, hr }) }
+    if last != 0 { mac.Api.cf_release(last) }
+    if std.mem.take(mut enc) is .Some(e) { e.close() }
+    if move result is .Some(e) { fail e }
+}
+
+/// Shows frames in a window until it closes or `v.close()`, as `show` does.
+pub fn mac_show(title: str, v: Viewer) needs { Os, std.Unsafe } fails { win.Error } {
+    let r = try { mac_view(title, v)?; Option<win.Error>.None } catch { win.Error { what, hr } => .Some(win.Error { what, hr }) }
+    v.window.store(0, .Release)
+    v.closed.store(true, .Release)
+    // Frames still queued go nowhere.
+    while v.inbox.try_recv().is_ok() {}
+    if move r is .Some(e) { fail e }
+}
+
+priv fn mac_view(title: str, v: Viewer) needs { Os, std.Unsafe } fails { win.Error } {
+    let view: u64 = 0
+    let format: u64 = 0
+    let sets: Option<(Vec<u8>, Vec<u8>)> = .None
+    let arrived: Vec<Arrival> = []
+    let window_at = now_us()
+    let window_shown: u64 = 0
+    v.hw.store(true, .Relaxed)
+    loop {
+        if v.close_asked.load(.Acquire) { break }
+        if view != 0 {
+            let state = mac.Api.view_state(view)
+            if state & 1 != 0 { break }
+            v.fullscreen.store(state & 2 != 0, .Relaxed)
+        }
+        arrived.clear()
+        if v.inbox.recv_timeout(8_000_000) is .Ok(a) { arrived.push(a) }
+        let _ = v.inbox.drain(mut arrived)
+        for a in arrived {
+            let f = a.frame
+            if f.key {
+                if parameter_sets(f.data) is .Some(p) {
+                    let changed = if sets is .Some(old) { old != p } else { true }
+                    if changed {
+                        if format != 0 { mac.Api.cf_release(format) }
+                        format = mac_format(p.0, p.1)
+                        sets = .Some(p)
+                    }
+                }
+                if view == 0 && format != 0 {
+                    view = mac.Api.view_open(mac.cstr(title).view_of(), f.width.to_u32(), f.height.to_u32())
+                    if view == 0 { fail win.Error { what: "open the viewer window", hr: 0 } }
+                    v.window.store(view, .Release)
+                }
+            }
+            if view == 0 || format == 0 { v.need_key.store(true, .Relaxed); continue }
+            let sample = mac_sample(format, f.data)
+            if sample == 0 { continue }
+            let reset = mac.Api.view_show(view, sample)
+            mac.Api.cf_release(sample)
+            if reset != 0 { v.need_key.store(true, .Relaxed); continue }
+            let now = now_us()
+            let _ = v.shown.fetch_add(1, .Relaxed)
+            window_shown += 1
+            v.width.store(f.width.to_u32(), .Relaxed)
+            v.height.store(f.height.to_u32(), .Relaxed)
+            v.latency_us.store(if now > f.pts_us { now - f.pts_us } else { 0 }, .Relaxed)
+            v.local_us.store(if now > a.at_us { now - a.at_us } else { 0 }, .Relaxed)
+        }
+        let now = now_us()
+        if now - window_at >= 1_000_000 {
+            v.fps_x100.store((window_shown.to_f64() * 100_000_000.0 / (now - window_at).to_f64()).to_u32(), .Relaxed)
+            window_at = now
+            window_shown = 0
+        }
+    }
+    if view != 0 { mac.Api.view_close(view) }
+    if format != 0 { mac.Api.cf_release(format) }
 }

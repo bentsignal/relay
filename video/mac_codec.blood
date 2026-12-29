@@ -1,0 +1,247 @@
+/// H.264 on a Mac: VideoToolbox's encoder, in real time with low latency, and the Core Media
+/// samples the viewer's layer decodes. Frames cross the network as Annex B with SPS and PPS before
+/// every keyframe, as on Windows.
+namespace video
+
+/// RTLD_DEFAULT: every image the program has loaded.
+priv const MAC_ANY_IMAGE: u64 = 0xffff_ffff_ffff_fffe
+priv const MAC_AVC1: u32 = 0x6176_6331
+/// kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, '420v'.
+pub const MAC_NV12: u32 = 0x3432_3076
+/// kVTEncodeInfo_FrameDropped.
+priv const MAC_DROPPED: u32 = 2
+
+priv fn mac_rd64(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr<u64>.from_raw(at).read() }
+priv fn mac_wr64(at: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr<u64>.from_raw(at).write(v) }
+priv fn mac_wr8(at: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr<u8>.from_raw(at).write(v) }
+
+/// The address of Apple's symbol `name`, 0 when there is none.
+priv fn mac_symbol(name: str) -> u64 needs { mac.Os } { mac.Api.dlsym(MAC_ANY_IMAGE, mac.cstr(name).view_of()) }
+
+/// The value of Apple's constant `name`: a CFString key, kCFBooleanTrue and the like.
+priv fn mac_constant(name: str) -> u64 needs { mac.Os, std.Unsafe } {
+    let at = mac_symbol(name)
+    if at == 0 { 0 } else { mac_rd64(at) }
+}
+
+/// A CFDictionary of Core Foundation keys and values; release it.
+priv fn mac_dict(keys: Vec<u64>, values: Vec<u64>) -> u64 needs { mac.Os } {
+    mac.Api.cf_dict(0, keys, values, keys.len().to_i64(), mac_symbol("kCFTypeDictionaryKeyCallBacks"), mac_symbol("kCFTypeDictionaryValueCallBacks"))
+}
+
+priv fn mac_true(on: bool) -> u64 needs { mac.Os, std.Unsafe } { mac_constant(if on { "kCFBooleanTrue" } else { "kCFBooleanFalse" }) }
+
+/// VideoToolbox's callback: keeps the encoded sample in the encoder's slot, for `encode` to take.
+@target(os: "macos") @c_fn("relay_vt_encoded") pub fn vt_encoded(slot: u64, _frame: u64, status: i32, flags: u32, sample: u64) {
+    provide { std.Unsafe } { provide { mac.Api } {
+        if status != 0 || sample == 0 || flags & MAC_DROPPED != 0 { return }
+        let old = mac_rd64(slot)
+        if old != 0 { mac.Api.cf_release(old) }
+        mac_wr64(slot, mac.Api.cf_retain(sample))
+    } }
+}
+
+/// A VideoToolbox H.264 encoder for pictures of one size.
+pub struct MacEncoder {
+    session: u64
+    /// Where the callback leaves each encoded sample.
+    slot: u64
+    pub width: u32
+    pub height: u32
+    pub hw: bool
+}
+
+/// Opens an encoder, on the media engine when there is one.
+pub fn MacEncoder.open(width: u32, height: u32, fps: u32, kbps: u32) -> MacEncoder needs { Os, std.Unsafe } fails { win.Error } {
+    let slot = mac.Api.calloc(1, 8)
+    let session: u64 = 0
+    let status: i32 = -1
+    let hw = false
+    for need_hw in [true, false] {
+        let spec = mac_dict(
+            [mac_constant("kVTVideoEncoderSpecification_EnableLowLatencyRateControl"), mac_constant("kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder")],
+            [mac_true(true), mac_true(need_hw)]
+        )
+        status = mac.Api.vt_create(0, width.to_i32(), height.to_i32(), MAC_AVC1, spec, 0, 0, Procs.vt_encoded().raw(), slot, mut session)
+        mac.Api.cf_release(spec)
+        if status == 0 && session != 0 { hw = need_hw; break }
+    }
+    if status != 0 || session == 0 {
+        mac.Api.free(slot)
+        fail win.Error { what: "start the H.264 encoder", hr: status.to_u32() }
+    }
+    let e = MacEncoder { session, slot, width, height, hw }
+    e.set("kVTCompressionPropertyKey_RealTime", mac_true(true))
+    e.set("kVTCompressionPropertyKey_AllowFrameReordering", mac_true(false))
+    e.set("kVTCompressionPropertyKey_ProfileLevel", mac_constant("kVTProfileLevel_H264_ConstrainedHigh_AutoLevel"))
+    e.set_i64("kVTCompressionPropertyKey_AverageBitRate", kbps.to_i64() * 1000)
+    e.set_f64("kVTCompressionPropertyKey_ExpectedFrameRate", fps.to_f64())
+    e.set_i64("kVTCompressionPropertyKey_MaxKeyFrameInterval", fps.to_i64() * 4)
+    e.set_f64("kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration", 4.0)
+    let ready = mac.Api.vt_prepare(session)
+    if ready != 0 {
+        e.close()
+        fail win.Error { what: "prepare the H.264 encoder", hr: ready.to_u32() }
+    }
+    e
+}
+
+/// Sets a property; one the encoder doesn't have is passed over.
+priv fn MacEncoder.set(e: MacEncoder, key: str, value: u64) needs { Os, std.Unsafe } {
+    let k = mac_constant(key)
+    if k != 0 && value != 0 { let _ = mac.Api.vt_set(e.session, k, value) }
+}
+
+priv fn MacEncoder.set_i64(e: MacEncoder, key: str, v: i64) needs { Os, std.Unsafe } {
+    // kCFNumberSInt64Type
+    let n = mac.Api.cf_i64(0, 4, [v])
+    e.set(key, n)
+    mac.Api.cf_release(n)
+}
+
+priv fn MacEncoder.set_f64(e: MacEncoder, key: str, v: f64) needs { Os, std.Unsafe } {
+    // kCFNumberFloat64Type
+    let n = mac.Api.cf_f64(0, 6, [v])
+    e.set(key, n)
+    mac.Api.cf_release(n)
+}
+
+/// Encodes one picture (a CVPixelBuffer) taken at `pts_us`, as a keyframe when `key`. The frame in
+/// Annex B and whether it is a keyframe; `.None` when the encoder dropped it.
+pub fn MacEncoder.encode(e: MacEncoder, pixels: u64, pts_us: u64, key: bool) -> Option<(Vec<u8>, bool)> needs { Os, std.Unsafe } fails { win.Error } {
+    let props = if key { mac_dict([mac_constant("kVTEncodeFrameOptionKey_ForceKeyFrame")], [mac_true(true)]) } else { 0 }
+    let status = mac.Api.vt_encode(e.session, pixels, mac.CmTime.micros(pts_us.to_i64()), mac.CmTime.invalid(), props, 0, 0)
+    if props != 0 { mac.Api.cf_release(props) }
+    if status != 0 { fail win.Error { what: "encode a picture", hr: status.to_u32() } }
+    // Real time without reordering: each picture comes out before the next goes in.
+    let _ = mac.Api.vt_complete(e.session, mac.CmTime.invalid())
+    let sample = mac_rd64(e.slot)
+    mac_wr64(e.slot, 0)
+    if sample == 0 { return .None }
+    defer mac.Api.cf_release(sample)
+    if mac.Api.sample_ready(sample) == 0 { return .None }
+    let sync = mac_is_sync(sample)
+    match mac_annexb(sample, sync) {
+        .Some(data) => .Some((data, sync))
+        .None => .None
+    }
+}
+
+pub fn MacEncoder.close(e: MacEncoder) needs { Os, std.Unsafe } {
+    let _ = mac.Api.vt_complete(e.session, mac.CmTime.invalid())
+    mac.Api.vt_invalidate(e.session)
+    mac.Api.cf_release(e.session)
+    let left = mac_rd64(e.slot)
+    if left != 0 { mac.Api.cf_release(left) }
+    mac.Api.free(e.slot)
+}
+
+/// A sample is a keyframe unless marked NotSync.
+priv fn mac_is_sync(sample: u64) -> bool needs { Os, std.Unsafe } {
+    let all = mac.Api.sample_attachments(sample, 0)
+    if all == 0 || mac.Api.cf_count(all) == 0 { return true }
+    let v = mac.Api.cf_dict_get(mac.Api.cf_at(all, 0), mac_constant("kCMSampleAttachmentKey_NotSync"))
+    v == 0 || mac.Api.cf_bool(v) == 0
+}
+
+/// Copies `n` bytes at `at`.
+priv fn mac_bytes(at: u64, n: u64) -> Vec<u8> needs { std.Unsafe } {
+    let out = Vec.filled(n, 0u8)
+    let p = std.ffi.Ptr<u8>.from_raw(at)
+    for i in 0..n { out[i] = p.read_at(i) }
+    out
+}
+
+/// An encoded sample in Annex B, with SPS and PPS first when it is a keyframe.
+priv fn mac_annexb(sample: u64, key: bool) -> Option<Vec<u8>> needs { Os, std.Unsafe } {
+    let block = mac.Api.sample_data(sample)
+    if block == 0 { return .None }
+    let n = mac.Api.block_length(block)
+    let avcc = Vec.filled(n, 0u8)
+    if mac.Api.block_copy(block, 0, n, mut avcc.view_of_mut()) != 0 { return .None }
+    let format = mac.Api.sample_format(sample)
+    let sets: Vec<Vec<u8>> = []
+    let nal_length: i32 = 4
+    if format != 0 && key {
+        let at: u64 = 0
+        let size: u64 = 0
+        let count: u64 = 0
+        if mac.Api.h264_parameter(format, 0, mut at, mut size, mut count, mut nal_length) == 0 {
+            for i in 0..count {
+                let one: u64 = 0
+                let len: u64 = 0
+                let c: u64 = 0
+                let l: i32 = 0
+                if mac.Api.h264_parameter(format, i, mut one, mut len, mut c, mut l) == 0 { sets.push(mac_bytes(one, len)) }
+            }
+        }
+    }
+    h264.avcc_to_annexb(avcc, nal_length.to_u64(), sets)
+}
+
+/// A Core Media description of the stream an SPS and PPS describe; release it. 0 when they don't.
+pub fn mac_format(sps: [u8], pps: [u8]) -> u64 needs { Os, std.Unsafe } {
+    // The sets need addresses that hold still during the call.
+    let a = mac.Api.calloc(sps.len() + pps.len() + 2, 1)
+    for i in 0..sps.len() { mac_wr8(a + i, sps[i]) }
+    for i in 0..pps.len() { mac_wr8(a + sps.len() + 1 + i, pps[i]) }
+    let format: u64 = 0
+    let status = mac.Api.h264_format(0, 2, [a, a + sps.len() + 1], [sps.len(), pps.len()], 4, mut format)
+    mac.Api.free(a)
+    if status == 0 { format } else { 0 }
+}
+
+/// A frame's SPS and PPS, when it has them.
+pub fn parameter_sets(data: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let sps: Option<Vec<u8>> = .None
+    let pps: Option<Vec<u8>> = .None
+    for nal in h264.nal_units(data) {
+        let t = h264.nal_type(nal)
+        if t == 7 && sps.is_none() { sps = .Some(nal.clone()) }
+        if t == 8 && pps.is_none() { pps = .Some(nal.clone()) }
+    }
+    match (move sps, move pps) {
+        (.Some(s), .Some(p)) => .Some((s, p))
+        _ => .None
+    }
+}
+
+/// A frame as a Core Media sample of `format`, for the viewer's layer; release it. 0 when there is
+/// nothing to show in it.
+pub fn mac_sample(format: u64, data: [u8]) -> u64 needs { Os, std.Unsafe } {
+    let pictures: Vec<Vec<u8>> = []
+    // Everything but SPS, PPS and access unit delimiters, which the format carries or nobody needs.
+    for nal in h264.nal_units(data) { let t = h264.nal_type(nal); if t != 7 && t != 8 && t != 9 { pictures.push(nal.clone()) } }
+    if pictures.is_empty() { return 0 }
+    let avcc = h264.to_avcc(pictures)
+    let n = avcc.len()
+    let block: u64 = 0
+    // kCMBlockBufferAssureMemoryNowFlag
+    if mac.Api.block_create(0, 0, n, 0, 0, 0, n, 1, mut block) != 0 { return 0 }
+    defer mac.Api.cf_release(block)
+    if mac.Api.block_fill(avcc, block, 0, n) != 0 { return 0 }
+    let sample: u64 = 0
+    if mac.Api.sample_create(0, block, format, 1, 0, 0, 1, [n], mut sample) != 0 { return 0 }
+    sample
+}
+
+/// A test picture, NV12, whose bands move with `n`; release it. For the loopback demo and tests.
+pub fn mac_test_picture(width: u32, height: u32, n: u64) -> u64 needs { Os, std.Unsafe } {
+    let pixels: u64 = 0
+    if mac.Api.pixels_create(0, width.to_u64(), height.to_u64(), MAC_NV12, 0, mut pixels) != 0 { return 0 }
+    let _ = mac.Api.pixels_lock(pixels, 0)
+    let y = mac.Api.pixels_plane(pixels, 0)
+    let stride = mac.Api.pixels_stride(pixels, 0)
+    for row in 0..height.to_u64() {
+        let at = y + row * stride
+        for col in 0..width.to_u64() { mac_wr8(at + col, (16 + ((col + n * 8) / 16 % 2) * 180 + row * 32 / height.to_u64()).to_u8()) }
+    }
+    let uv = mac.Api.pixels_plane(pixels, 1)
+    let uv_stride = mac.Api.pixels_stride(pixels, 1)
+    for row in 0..height.to_u64() / 2 {
+        let at = uv + row * uv_stride
+        for col in 0..width.to_u64() { mac_wr8(at + col, if col % 2 == 0 { (128 + n % 64).to_u8() } else { 128 }) }
+    }
+    let _ = mac.Api.pixels_unlock(pixels, 0)
+    pixels
+}

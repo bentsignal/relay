@@ -91,7 +91,80 @@ pub shareable extern service Api {
     fn set_qos(class: u32, priority: i32) -> i32 = "pthread_set_qos_class_self_np";
     fn time(@ptr mut t: [i64]) -> i64 = "time";
     fn local_time(@ptr t: [i64], @ptr mut tm: [i32]) -> u64 = "localtime_r";
+    fn calloc(n: u64, size: u64) -> u64 = "calloc";
+    fn free(p: u64) = "free";
+    /// A symbol's address; for Apple's constants, which are variables.
+    fn dlsym(handle: u64, @ptr name: [u8]) -> u64 = "dlsym";
+
+    // video: native/video.m
+    fn grab_screen(display: u32, width: u32, height: u32, fps: u32, mut status: i32) -> u64 = "relay_grab_screen";
+    fn grab_camera(@ptr uid: [u8], mut status: i32) -> u64 = "relay_grab_camera";
+    fn grab_take(g: u64, wait_ms: i32, mut seen: u64) -> u64 = "relay_grab_take";
+    fn grab_failed(g: u64) -> i32 = "relay_grab_failed";
+    fn grab_stop(g: u64) = "relay_grab_stop";
+    fn camera_access() -> i32 = "relay_camera_access";
+    fn camera_request() = "relay_camera_request";
+    fn cameras(@ptr mut buf: [u8], size: i32) -> i32 = "relay_cameras";
+    fn view_open(@ptr title: [u8], width: u32, height: u32) -> u64 = "relay_view_open";
+    fn view_show(v: u64, sample: u64) -> i32 = "relay_view_show";
+    fn view_state(v: u64) -> i32 = "relay_view_state";
+    fn view_close(v: u64) = "relay_view_close";
+
+    // video: displays, Core Foundation values, VideoToolbox, Core Media, Core Video
+    fn online_displays(most: u32, @ptr mut ids: [u32], mut count: u32) -> i32 = "CGGetOnlineDisplayList";
+    fn display_mirrors(display: u32) -> u32 = "CGDisplayMirrorsDisplay";
+    fn main_display() -> u32 = "CGMainDisplayID";
+    fn display_mode(display: u32) -> u64 = "CGDisplayCopyDisplayMode";
+    fn mode_pixel_width(mode: u64) -> u64 = "CGDisplayModeGetPixelWidth";
+    fn mode_pixel_height(mode: u64) -> u64 = "CGDisplayModeGetPixelHeight";
+    fn mode_release(mode: u64) = "CGDisplayModeRelease";
+    fn screen_access() -> u8 = "CGPreflightScreenCaptureAccess";
+    fn screen_request() -> u8 = "CGRequestScreenCaptureAccess";
+    fn cf_retain(p: u64) -> u64 = "CFRetain";
+    fn cf_dict(alloc: u64, @ptr keys: [u64], @ptr values: [u64], n: i64, key_callbacks: u64, value_callbacks: u64) -> u64 = "CFDictionaryCreate";
+    fn cf_dict_get(d: u64, key: u64) -> u64 = "CFDictionaryGetValue";
+    fn cf_i64(alloc: u64, kind: i64, @ptr value: [i64]) -> u64 = "CFNumberCreate";
+    fn cf_f64(alloc: u64, kind: i64, @ptr value: [f64]) -> u64 = "CFNumberCreate";
+    fn cf_bool(b: u64) -> u8 = "CFBooleanGetValue";
+    fn cf_count(a: u64) -> i64 = "CFArrayGetCount";
+    fn cf_at(a: u64, i: i64) -> u64 = "CFArrayGetValueAtIndex";
+    fn vt_create(alloc: u64, width: i32, height: i32, codec: u32, spec: u64, source: u64, out_alloc: u64, callback: u64, refcon: u64, mut session: u64) -> i32 = "VTCompressionSessionCreate";
+    fn vt_set(session: u64, key: u64, value: u64) -> i32 = "VTSessionSetProperty";
+    fn vt_prepare(session: u64) -> i32 = "VTCompressionSessionPrepareToEncodeFrames";
+    fn vt_encode(session: u64, pixels: u64, move pts: CmTime, move duration: CmTime, props: u64, frame: u64, flags: u64) -> i32 = "VTCompressionSessionEncodeFrame";
+    fn vt_complete(session: u64, move until: CmTime) -> i32 = "VTCompressionSessionCompleteFrames";
+    fn vt_invalidate(session: u64) = "VTCompressionSessionInvalidate";
+    fn sample_ready(sample: u64) -> u8 = "CMSampleBufferDataIsReady";
+    fn sample_data(sample: u64) -> u64 = "CMSampleBufferGetDataBuffer";
+    fn sample_format(sample: u64) -> u64 = "CMSampleBufferGetFormatDescription";
+    fn sample_attachments(sample: u64, create: u8) -> u64 = "CMSampleBufferGetSampleAttachmentsArray";
+    fn sample_create(alloc: u64, data: u64, format: u64, samples: i64, timings: i64, timing: u64, sizes: i64, @ptr size: [u64], mut out: u64) -> i32 = "CMSampleBufferCreateReady";
+    fn block_length(block: u64) -> u64 = "CMBlockBufferGetDataLength";
+    fn block_copy(block: u64, offset: u64, length: u64, @ptr mut out: [u8]) -> i32 = "CMBlockBufferCopyDataBytes";
+    fn block_create(alloc: u64, memory: u64, length: u64, block_alloc: u64, custom: u64, offset: u64, data_length: u64, flags: u32, mut out: u64) -> i32 = "CMBlockBufferCreateWithMemoryBlock";
+    fn block_fill(@ptr data: [u8], block: u64, offset: u64, length: u64) -> i32 = "CMBlockBufferReplaceDataBytes";
+    fn h264_parameter(format: u64, index: u64, mut at: u64, mut size: u64, mut count: u64, mut nal_length: i32) -> i32 = "CMVideoFormatDescriptionGetH264ParameterSetAtIndex";
+    fn h264_format(alloc: u64, count: u64, @ptr sets: [u64], @ptr sizes: [u64], nal_length: i32, mut out: u64) -> i32 = "CMVideoFormatDescriptionCreateFromH264ParameterSets";
+    fn pixels_create(alloc: u64, width: u64, height: u64, format: u32, attributes: u64, mut out: u64) -> i32 = "CVPixelBufferCreate";
+    fn pixels_lock(pixels: u64, flags: u64) -> i32 = "CVPixelBufferLockBaseAddress";
+    fn pixels_unlock(pixels: u64, flags: u64) -> i32 = "CVPixelBufferUnlockBaseAddress";
+    fn pixels_plane(pixels: u64, plane: u64) -> u64 = "CVPixelBufferGetBaseAddressOfPlane";
+    fn pixels_stride(pixels: u64, plane: u64) -> u64 = "CVPixelBufferGetBytesPerRowOfPlane";
+    fn pixels_width(pixels: u64) -> u64 = "CVPixelBufferGetWidth";
+    fn pixels_height(pixels: u64) -> u64 = "CVPixelBufferGetHeight";
 }
+
+/// A CMTime: `value` / `timescale` seconds.
+@repr(C) @derive(Copy, Eq) pub struct CmTime {
+    pub value: i64
+    pub timescale: i32
+    /// kCMTimeFlags_Valid when 1.
+    pub flags: u32
+    pub epoch: i64 = 0
+}
+
+pub fn CmTime.invalid() -> CmTime { CmTime { value: 0, timescale: 0, flags: 0 } }
+pub fn CmTime.micros(us: i64) -> CmTime { CmTime { value: us, timescale: 1_000_000, flags: 1 } }
 
 pub bundle Os = { Api }
 

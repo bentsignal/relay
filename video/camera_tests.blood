@@ -14,6 +14,7 @@ priv fn fake_mapping(slot_size: u64) -> Mapping needs { Os, std.Unsafe } {
     Mapping { handle: 0, view, size: header + slot_size * 3, slot_size, header_size: header }
 }
 
+@target(os: "windows")
 test "frames land where RelayCamera.h says" {
     provide { std.Unsafe } { provide { win.Api, win.Call, mac.Api, Sys, Late, Procs } {
         let m = fake_mapping(64)
@@ -48,6 +49,7 @@ test "frames land where RelayCamera.h says" {
     } }
 }
 
+@target(os: "windows")
 test "the camera asks for a size only while an app reads it" {
     provide { std.Unsafe } { provide { win.Api, win.Call, mac.Api, Sys, Late, Procs } {
         let m = fake_mapping(1280 * 720 * 3 / 2)
