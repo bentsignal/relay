@@ -11,7 +11,7 @@ pub const IPC_VERSION: u32 = 2
 pub enum Source {
     /// A capture device such as a microphone. `key` is the system's lasting ID for it.
     Device { key: str, name: str }
-    /// One of Relay's virtual playback devices: what apps send to "Relay".
+    /// One of Relay's virtual speakers: what apps play to it (`VirtualDevice.index`).
     Virtual { index: u8 }
     /// The sound of one program, captured without a virtual device.
     App { process: str }
@@ -27,7 +27,7 @@ pub enum Source {
 @derive(Eq, std.Json)
 pub enum Sink {
     Device { key: str, name: str }
-    /// One of Relay's virtual microphones.
+    /// One of Relay's virtual microphones (`VirtualDevice.index`).
     VirtualMic { index: u8 }
     /// Sent to another device on the network.
     Network { peer: str }
@@ -124,11 +124,35 @@ pub enum VirtualAudioState {
     Error { why: str }
 }
 
+@derive(Copy, Eq, std.Json)
+pub enum VirtualKind {
+    /// Apps play to it; its sound comes into Relay as `Source.Virtual`.
+    Speaker
+    /// Apps record from it; a bus feeds it as `Sink.VirtualMic`.
+    Mic
+}
+
+/// One of Relay's virtual devices, which Windows lists as "Speakers (<name>)" or
+/// "Microphone (<name>)".
+@derive(Eq, std.Json)
+pub struct VirtualDevice {
+    pub kind: VirtualKind
+    /// Which one of its kind: `Source.Virtual { index }` or `Sink.VirtualMic { index }`. It stays the
+    /// same when others are added or removed.
+    pub index: u8
+    pub name: str
+    /// Windows' endpoint for it while it is plugged in, else empty.
+    pub key: str = ""
+}
+
 @derive(Eq, std.Json)
 pub struct VirtualAudio {
     pub state: VirtualAudioState = .Unknown
-    /// Relay's devices are the system's defaults.
+    /// Relay's first speaker and first microphone are the system's defaults.
     pub is_default: bool = false
+    pub devices: Vec<VirtualDevice> = []
+    /// How many of each kind there may be.
+    pub most: u8 = 4
 }
 
 // ------------------------------------------------------------------ Network
@@ -255,11 +279,6 @@ pub struct Video {
 
 // ------------------------------------------------------------------ Updates
 
-@derive(Copy, Eq, std.Json)
-pub enum Channel { Stable, Dev }
-
-pub fn Channel.name(c: Channel) -> str { match c { .Stable => "stable", .Dev => "dev" } }
-
 @derive(Eq, std.Json)
 pub enum UpdateState {
     Idle
@@ -273,11 +292,41 @@ pub enum UpdateState {
     Error { why: str }
 }
 
+/// A build Relay can change to: the released Relay (`released`), or one to try, made from a pull request
+/// (`pr`) or from `main` (`pr` 0).
+@derive(Eq, std.Json)
+pub struct Build {
+    pub released: bool = false
+    pub pr: u64 = 0
+    pub title: str = ""
+    pub version: str = ""
+    /// When it was made, in seconds since 1970; 0 for the released Relay.
+    pub made: i64 = 0
+}
+
+/// What `dev.json` beside the programs says this copy is: a build to try, with settings of its own.
+@derive(Eq, std.Json)
+pub struct DevBuild { pub pr: u64 = 0, pub title: str = "" }
+
 @derive(Eq, std.Json)
 pub struct Update {
-    pub channel: Channel = .Stable
+    /// The version that runs.
     pub current: str = ""
+    /// Installed by Relay's installer, so it can update itself and change builds.
+    pub installed: bool = false
+    /// Set when this copy is a build to try.
+    pub dev: Option<DevBuild> = .None
+    /// The user asked to be offered builds that are not released yet.
+    pub offer_builds: bool = false
     pub state: UpdateState = .Idle
+    /// The version being downloaded, while one is.
+    pub fetching: str = ""
+    /// What one can change to, once looked up (`ListBuilds`): the newest release, and builds to try.
+    pub released: Option<Build> = .None
+    pub builds: Vec<Build> = []
+    /// Said in place of the builds while there are none: that they are being looked up, that there are
+    /// none, or what went wrong.
+    pub builds_note: str = ""
 }
 
 // ------------------------------------------------------------------ Engine
@@ -351,6 +400,12 @@ pub enum Command {
     SetBusEffects { id: u32, effects: Effects }
 
     InstallVirtualAudio
+    /// A new virtual speaker or microphone; an empty name picks one.
+    AddVirtualDevice { kind: VirtualKind, name: str }
+    /// Renames one; Windows shows the new name. Strips and buses named after it follow.
+    RenameVirtualDevice { kind: VirtualKind, index: u8, name: str }
+    /// Unplugs one; strips and buses that used it show it as missing.
+    RemoveVirtualDevice { kind: VirtualKind, index: u8 }
     /// Runs the one-time administrator step that lets Relay through the firewall.
     FixFirewall
     MakeRelayDefault { on: bool }
@@ -368,9 +423,14 @@ pub enum Command {
     WatchVideo { peer: str, stream: u32 }
     SetVideoCamera { peer: str, stream: u32, on: bool }
 
-    SetChannel { channel: Channel }
     CheckForUpdates
     ApplyUpdate
+    /// Offers builds that are not released yet, or stops.
+    SetOfferBuilds { on: bool }
+    /// Looks up the released Relay and the builds to try.
+    ListBuilds
+    /// Installs a build to try (`pr`, 0 for `main`), or with `.None` the released Relay, and restarts.
+    SwitchBuild { pr: Option<u64> }
 
     /// Starts the guided setup of a microphone strip, or starts it over.
     StartMicSetup { strip: u32 }

@@ -1,20 +1,13 @@
 /// The Relay Camera, without installing it.
 ///
-///     camera.exe status          what this computer supports and has registered, and the cameras
-///     camera.exe feed [seconds]  publishes a test picture to whatever reads the camera's frames
+///     videodemo.exe camera status          what this computer supports and has registered, and the cameras
+///     videodemo.exe camera feed [seconds]  publishes a test picture to whatever reads the camera's frames
 ///
 /// `feed` draws a flat 1440x1080 picture (luma 200) and pushes it through the same path a viewer
 /// uses, so a reader asking for 1280x720 sees it pillarboxed with black (luma 16) at the sides.
 namespace video.demo.camera
 
-pub fn main() -> u8 {
-    provide { std.Unsafe } { provide { win.Api, win.Call, video.Sys, video.Late, video.Procs, std.sys.Host } {
-        run()
-    } }
-}
-
-priv fn run() -> u8 needs { video.Os, std.Unsafe, std.sys.Stdio, std.sys.Env } {
-    let args = std.os.args()
+pub fn run(args: Vec<str>) -> u8 needs { video.Os, std.Unsafe, std.sys.Stdio, std.sys.Env } {
     let mode = args.get_cloned(0) ?? "status"
     if mode == "feed" { return feed(video.demo.number(args.get_cloned(1), 4.0)) }
     video.demo.say("virtual cameras supported: ${video.camera_supported()}")

@@ -15,12 +15,13 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 .Mixer => mixer_page(s, w, body_h, mut v)
                 .Network => network_page(s, w, body_h, mut v)
                 .Settings => settings_page(s, w, body_h, mut v)
+                .Builds => builds_page(s, w, body_h, mut v)
             }
         }
         if s.status_open { status_details(s, w, mut v) }
         sound_layer(s, w, h, mut v)
         if s.menu is .Some(m) { menu(s, m, w, h, mut v) }
-        if s.naming is .Some(n) { if n.what == .Device { rename(s, n, mut v) } }
+        if s.naming is .Some(n) { if n.what == .Device || n.what is .Virtual { .. } { rename(s, n, mut v) } }
         if s.notice.len() > 0 { notice(s, mut v) }
         if s.tip is .Some(tip) { if tip.shown && s.menu.is_none() { tooltip(s, tip, w, h, mut v) } }
     }
@@ -35,7 +36,7 @@ priv fn header(s: State, mut v: ui.View<Msg>) {
         v.row("bar", ui.Box { h: .Fixed(HEADER_H - 1.0), align: .Center, gap: 4.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
             tab(mut v, "mixer", "Mixer", s.page == .Mixer, "", t, .Go { page: .Mixer })
             tab(mut v, "network", "Other computers", s.page == .Network, network_badge(s), t, .Go { page: .Network })
-            tab(mut v, "settings", "Settings", s.page == .Settings, "", t, .Go { page: .Settings })
+            tab(mut v, "settings", "Settings", s.page == .Settings || s.page == .Builds, "", t, .Go { page: .Settings })
             v.space()
             status_item(s, mut v)
         }
@@ -299,14 +300,18 @@ pub fn rename_field(s: State, what: Naming) -> ui.Id {
     match what {
         .Strip { id } => card_name_field(s, .Strip { id })
         .Bus { id } => card_name_field(s, .Bus { id })
-        .Device => name_field()
+        .Device | .Virtual { .. } => name_field()
     }
 }
 
 priv fn rename(s: State, n: Rename, mut v: ui.View<Msg>) {
     let t = s.theme
-    let title = match n.what { .Strip { .. } => "Rename input", .Bus { .. } => "Rename output", .Device => "Name this computer" }
-    let note = match n.what { .Device => "Other computers on the network see this name.", _ => "" }
+    let title = match n.what { .Strip { .. } => "Rename input", .Bus { .. } => "Rename output", .Device => "Name this computer", .Virtual { kind, .. } => if kind == .Speaker { "Rename virtual speaker" } else { "Rename virtual mic" } }
+    let note = match n.what {
+        .Device => "Other computers on the network see this name."
+        .Virtual { kind, .. } => if kind == .Speaker { "Windows and apps show it as “Speakers (this name)”." } else { "Windows and apps show it as “Microphone (this name)”." }
+        _ => ""
+    }
     v.stack("rename", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.overlay) }) }) { mut v =>
         v.rect("away", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
         v.on_click(.NameCancel)

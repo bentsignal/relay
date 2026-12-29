@@ -1,0 +1,29 @@
+namespace app
+
+test "the version line says what updating does" {
+    assert version_title(proto.Update { current: "0.2.0" }) == "Relay 0.2.0"
+    assert update_note(proto.Update { installed: true, state: .UpToDate }) == "Up to date"
+    assert update_note(proto.Update { state: .UpToDate }).contains("wasn't installed")
+    assert update_note(proto.Update { installed: true, fetching: "0.2.1", state: .Downloading { done: 0.426 } }) == "Downloading Relay 0.2.1… 43%"
+    assert update_note(proto.Update { state: .Error { why: "GitHub answered HTTP 503 when asked for the list of releases" } }).contains("HTTP 503")
+    let dev = proto.Update { current: "0.0.7", dev: .Some(proto.DevBuild { pr: 12, title: "Quieter meters" }) }
+    assert version_title(dev) == "Relay, build #12" && update_note(dev) == "Quieter meters"
+    assert update_note(proto.Update { dev: .Some(proto.DevBuild {}) }) == "Everything for the next release"
+}
+
+test "a build to try that was made again shows" {
+    let u = proto.Update { current: "0.0.7", dev: .Some(proto.DevBuild { pr: 12 }), builds: [proto.Build { pr: 12, version: "0.0.7" }, proto.Build { pr: 3, version: "0.0.9" }] }
+    assert !made_again(u)
+    u.builds.push(proto.Build { pr: 12, version: "0.0.10" })
+    assert made_again(u)
+    assert !made_again(proto.Update { current: "0.2.0", builds: [proto.Build { pr: 12, version: "0.3.0" }] })
+    assert version_after("0.0.10", "0.0.9") && !version_after("0.0.9", "0.0.9")
+}
+
+test "how long ago a build was made" {
+    assert ago(1000, 1030) == "just now"
+    assert ago(1000, 1000 + 5 * 60) == "5 minutes ago"
+    assert ago(1000, 1000 + 3 * 3600) == "3 hours ago"
+    assert ago(1000, 1000 + 2 * 86_400) == "2 days ago"
+    assert ago(0, 5000) == ""
+}

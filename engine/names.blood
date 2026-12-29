@@ -30,7 +30,7 @@ pub fn source_name(src: proto.Source) -> str {
 pub fn sink_name(sink: proto.Sink) -> str {
     match sink {
         .Device { name, .. } => short_device_name(name)
-        .VirtualMic { index } => if index == 0 { "Relay Mic" } else { "Relay Mic ${index.to_u32() + 1}" }
+        .VirtualMic { index } => default_virtual_name(.Mic, index)
         .Network { .. } => "Network"
         .None => "Output"
     }
@@ -77,8 +77,9 @@ pub fn rename_old(mut cfg: Config) {
     }
 }
 
-/// The first start: the default microphone sent to Relay Mic, which apps hear as a microphone, and
-/// what apps play to Relay ("Computer sound") sent to the default speakers or headphones.
+/// The first start: the default microphone sent to Relay's first microphone, which apps hear as a
+/// microphone, and what apps play to Relay's first speaker ("Computer sound") sent to the default
+/// speakers or headphones.
 pub fn first_run_layout(mut cfg: Config, devices: proto.Devices) {
     let out = pick_device(devices.outputs)
     let inp = pick_device(devices.inputs)
@@ -87,7 +88,7 @@ pub fn first_run_layout(mut cfg: Config, devices: proto.Devices) {
         .None => .None
     }
     let speakers = cfg.new_bus(sink_name(speakers_sink), speakers_sink)
-    let mic_bus = cfg.new_bus("Relay Mic", .VirtualMic { index: 0 })
+    let mic_bus = cfg.new_bus(virtual_name(cfg.virtuals(), .Mic, 0) ?? default_virtual_name(.Mic, 0), .VirtualMic { index: 0 })
     let desktop = cfg.new_strip(source_name(.Virtual { index: 0 }), .Virtual { index: 0 }, [speakers.id])
     let mic_source: proto.Source = match inp {
         .Some(d) => .Device { key: d.key.clone(), name: d.name.clone() }

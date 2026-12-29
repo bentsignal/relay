@@ -17,8 +17,8 @@ test "commands change the window's copy at once" {
     assert s.engine.mixer.strips[0].routes == [2]
     s.apply(.SetBusMute { id: 2, mute: true })
     s.apply(.SetStripGain { id: 1, gain_db: -3.0 })
-    s.apply(.SetChannel { channel: .Dev })
-    assert s.engine.mixer.buses[1].mute && s.gain_of(.Strip { id: 1 }) == -3.0 && s.engine.update.channel == .Dev
+    s.apply(.SetOfferBuilds { on: true })
+    assert s.engine.mixer.buses[1].mute && s.gain_of(.Strip { id: 1 }) == -3.0 && s.engine.update.offer_builds
 }
 
 test "a state from the engine leaves alone what is being dragged" {
@@ -61,4 +61,42 @@ priv fn check_demos() needs { std.sys.Fs } {
     let .Some(busy) = read_demo("app/demo/busy.json") else { return }
     assert busy.mixer.strips.len() == 5 && busy.network.peers.len() == 9 && busy.video.sending.len() == 1
     assert busy.mixer.strips[0].effects.compressor.ratio == 4.0 && busy.mixer.strips[0].effects.compressor.knee_db == 6.0
+}
+
+test "menus offer new virtual devices, and renaming and removing the one a strip or bus uses" {
+    let s = State {}
+    s.take_state(proto.EngineState {
+        mixer: proto.MixerConfig {
+            strips: [proto.Strip { id: 1, name: "Computer sound", source: .Virtual { index: 0 } }]
+            buses: [proto.Bus { id: 2, name: "Relay Mic", sink: .VirtualMic { index: 0 } }]
+        }
+        devices: proto.Devices { outputs: [proto.DeviceInfo { key: "o", name: "Speakers (Relay Speakers)", is_relay: true }] }
+        virtual_audio: proto.VirtualAudio { state: .Ready, most: 2, devices: [
+            proto.VirtualDevice { kind: .Speaker, index: 0, name: "Relay Speakers", key: "o" }
+            proto.VirtualDevice { kind: .Mic, index: 0, name: "Relay Mic" }
+            proto.VirtualDevice { kind: .Mic, index: 1, name: "Chat" }
+        ] }
+    })
+    let computer = labels_of(menu_items(s, .AddTo { group: .Computer }))
+    assert computer.contains("New virtual speaker")
+    // Two mics already, the most there may be.
+    assert !labels_of(menu_items(s, .AddTo { group: .AppsHear })).contains("New virtual mic")
+    assert speaker_name(s, 0) == "Speakers (Relay Speakers)" && mic_name(s, 1) == "Microphone (Chat)"
+    let strip = menu_items(s, .StripSource { id: 1 })
+    let found = false
+    for it in strip {
+        if it.label == "Rename this virtual speaker" { if it.msg is .StartRename { what } { found = what == .Virtual { kind: .Speaker, index: 0 } } }
+    }
+    assert found
+    assert labels_of(menu_items(s, .BusSink { id: 2 })).contains("Remove this virtual mic")
+    // Changing what a strip takes doesn't offer making a device.
+    assert !labels_of(strip).contains("New virtual speaker")
+    s.begin_rename(.Virtual { kind: .Mic, index: 1 })
+    assert s.naming is .Some(n) && n.text == "Chat"
+}
+
+priv fn labels_of(items: [Item]) -> Vec<str> {
+    let out: Vec<str> = []
+    for it in items { out.push(it.label.clone()) }
+    out
 }

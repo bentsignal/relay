@@ -198,7 +198,7 @@ priv fn lane(s: State, l: Lane, skip: u64, card_h: f32, fit: Fit, mut v: ui.View
                 if add { plus(mut v, g, t) }
             }
             if fit != .Tight { v.col("hint", ui.Box { w: .Fixed(w - 8.0), h: .Fixed(LANE_HEAD - 30.0 - 2.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-                v.text("text", group_hint(g, mic_name(s, 0)), v.style(ink(T_SMALL, ui.FACE_REGULAR, t.muted)))
+                v.text("text", group_hint(g, mic_name(s, first_virtual(s, .Mic))), v.style(ink(T_SMALL, ui.FACE_REGULAR, t.muted)))
             } }
         }
         v.row("list", ui.Box { h: .Fixed(card_h), gap: CARD_GAP }) { mut v =>

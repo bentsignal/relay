@@ -1,6 +1,6 @@
 /// What the window knows and what the user can do in it. Every action becomes the
-/// `proto.Command` the Rust window sent; gain, mute, routes, effects and the update channel
-/// change here at once, before the engine answers.
+/// `proto.Command` the Rust window sent; gain, mute, routes, effects and whether builds to try are
+/// offered change here at once, before the engine answers.
 namespace app
 
 /// A strip or a bus: what a fader, meter or effects panel belongs to.
@@ -12,7 +12,7 @@ pub fn Target.id(t: Target) -> u32 { match t { .Strip { id } | .Bus { id } => id
 @derive(Copy, Eq) pub enum Param { Gain, Band { i: u64 }, Field { f: FxField } }
 
 /// The pages under the header. `Network` is "Other computers".
-@derive(Copy, Eq) pub enum Page { Mixer, Network, Settings }
+@derive(Copy, Eq) pub enum Page { Mixer, Network, Settings, Builds }
 
 /// The parts of an effects chain that switch on and off.
 @derive(Copy, Eq) pub enum FxSwitch { Eq, Denoise, Gate, Compressor, Limiter }
@@ -37,7 +37,7 @@ pub struct Drag {
     pub h: f32
 }
 
-@derive(Copy, Eq) pub enum Naming { Strip { id: u32 }, Bus { id: u32 }, Device }
+@derive(Copy, Eq) pub enum Naming { Strip { id: u32 }, Bus { id: u32 }, Device, Virtual { kind: proto.VirtualKind, index: u8 } }
 
 /// A new name being typed.
 pub struct Rename { pub what: Naming, pub text: str }
@@ -101,7 +101,6 @@ pub enum Msg {
     NameText { text: str }
     NameDone
     NameCancel
-    Channel { channel: proto.Channel }
     /// Moves the mixer sideways by whole cards, no further than `last`, the first card shown when
     /// the last is at the right edge.
     Shift { by: i64, last: u64 }
@@ -146,6 +145,10 @@ pub struct State {
     pub messages: Vec<Msg> = []
     pub hwnd: u64 = 0
     pub dirty: bool = false
+    /// When the builds to try were last looked up (`builds.blood`).
+    pub builds_listed: i64 = 0
+    /// Seconds since 1970, for how long ago a build was made.
+    pub wall: i64 = 0
 }
 
 // ---- Finding things ------------------------------------------------------------------------------
@@ -211,7 +214,7 @@ pub fn State.apply(mut s: State, c: proto.Command) {
             if on { routes.push(bus) }
             s.engine.mixer.strips[i].routes = routes
         }
-        .SetChannel { channel } => s.engine.update.channel = channel
+        .SetOfferBuilds { on } => s.engine.update.offer_builds = on
         .SetDeviceName { name } => s.engine.network.this_name = name.clone()
         _ => {}
     }
@@ -237,6 +240,7 @@ pub fn State.begin_rename(mut s: State, what: Naming) {
         .Strip { id } => s.name_of(.Strip { id })
         .Bus { id } => s.name_of(.Bus { id })
         .Device => s.engine.network.this_name.clone()
+        .Virtual { kind, index } => if virtual_device(s, kind, index) is .Some(d) { d.name.clone() } else { "" }
     }
     s.menu = .None
     s.naming = .Some(Rename { what, text })
@@ -251,7 +255,10 @@ pub fn State.on(mut s: State, p: Post, move m: Msg) needs { win.Os } {
             s.menu = .None
             s.send(p, command)
         }
-        .Go { page } => { s.page = page; s.menu = .None; s.status_open = false; s.tip = .None }
+        .Go { page } => {
+            s.page = page; s.menu = .None; s.status_open = false; s.tip = .None
+            if page == .Builds { s.look_for_builds(p) }
+        }
         .Restart => {
             if !s.demo { win.open_path(engine_path(), "--background") }
             s.started = s.now
@@ -305,13 +312,13 @@ pub fn State.on(mut s: State, p: Post, move m: Msg) needs { win.Os } {
                         .Strip { id } => s.send(p, .SetStripName { id, name: name.clone() })
                         .Bus { id } => s.send(p, .SetBusName { id, name: name.clone() })
                         .Device => s.send(p, .SetDeviceName { name: name.clone() })
+                        .Virtual { kind, index } => s.send(p, .RenameVirtualDevice { kind, index, name: name.clone() })
                     }
                 }
             }
             s.naming = .None
         }
         .NameCancel => s.naming = .None
-        .Channel { channel } => s.send(p, .SetChannel { channel })
         .Shift { by, last } => s.first = std.num.clamp(std.num.min(s.first, last).to_i64() + by, 0, last.to_i64()).to_u64()
         .ShiftTo { at, last } => s.first = std.num.min(std.f32.round(std.f32.clamp(at, 0.0, 1.0) * last.to_f32()).to_u64(), last)
         .DismissNotice => s.notice = ""

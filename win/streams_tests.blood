@@ -8,6 +8,9 @@ test "Relay's devices are told apart by the word Relay" {
     assert !is_relay_name("Relayer Speakers")
     assert !is_relay_name("Speakers (Realtek(R) Audio)")
     assert !is_relay_name("")
+    assert is_relay_instance("{1}.USB\\VID_1209&PID_0002&MI_00\\3&2A&0&0000")
+    assert !is_relay_instance("{1}.USB\\VID_1209&PID_0100&MI_00\\3&2A&0&0000")
+    assert !is_relay_instance("{1}.HDAUDIO\\FUNC_01&VEN_10DE")
 }
 
 test "programs get names for people" {

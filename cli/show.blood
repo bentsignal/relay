@@ -1,0 +1,243 @@
+/// What `relayctl` prints: a summary, the inputs and outputs, devices, the network, video, updates, and levels.
+namespace relayctl
+
+priv fn fixed1(x: f32) -> str { std.text.fmt_f32_fixed(x, 1) }
+
+pub fn db_text(db: f32) -> str { if db > 0.0 { "+${fixed1(db)} dB" } else { "${fixed1(db)} dB" } }
+
+/// What an input listens to, in words.
+pub fn source_text(src: proto.Source, e: proto.EngineState) -> str {
+    match src {
+        .Device { name, .. } => "device:${name}"
+        .Virtual { index } => if index == 0 { "virtual (what apps play to Relay)" } else { "virtual:${index}" }
+        .App { process } => "app:${process}"
+        .Loopback { name, .. } => "loopback:${name} (what it plays)"
+        .Network { peer, stream } => "network:${peer_name(e, peer)}:${stream}"
+        .None => "none"
+    }
+}
+
+/// Where an output plays, in words.
+pub fn sink_text(sink: proto.Sink, e: proto.EngineState) -> str {
+    match sink {
+        .Device { name, .. } => "device:${name}"
+        .VirtualMic { index } => if index == 0 { "virtual-mic (Relay's microphone)" } else { "virtual-mic:${index}" }
+        .Network { peer } => "network:${peer_name(e, peer)}"
+        .None => "none"
+    }
+}
+
+priv fn peer_name(e: proto.EngineState, id: str) -> str {
+    for p in e.network.peers { if p.id == id { return p.name.clone() } }
+    id.clone()
+}
+
+pub fn status_text(s: proto.PortStatus) -> str {
+    match s {
+        .Idle => "idle"
+        .Starting => "starting"
+        .Running => "running"
+        .Missing { why } => "missing: ${why}"
+        .Error { why } => "error: ${why}"
+    }
+}
+
+priv fn bus_name(e: proto.EngineState, id: u32) -> str {
+    for b in e.mixer.buses { if b.id == id { return b.name.clone() } }
+    "#${id}"
+}
+
+/// What effects are on, as `eq, compressor`.
+pub fn effects_on(fx: proto.Effects) -> str {
+    let on: Vec<str> = []
+    if fx.eq_enabled { on.push("eq") }
+    if fx.denoise { on.push("denoise") }
+    if fx.gate.enabled { on.push("gate") }
+    if fx.compressor.enabled { on.push("compressor") }
+    if fx.limiter.enabled { on.push("limiter") }
+    if on.is_empty() { "none" } else { std.text.join(on, ", ") }
+}
+
+pub fn strip_lines(e: proto.EngineState) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in e.mixer.strips {
+        let to: Vec<str> = [bus_name(e, b) for b in x.routes]
+        out.push("  ${x.id}  \"${x.name}\"  ${source_text(x.source, e)}")
+        out.push("      ${db_text(x.gain_db)}${if x.mute { ", muted" } else { "" }}, to: ${if to.is_empty() { "nothing" } else { std.text.join(to, ", ") }}, effects: ${effects_on(x.effects)}, ${status_text(x.status)}")
+    }
+    if out.is_empty() { out.push("  none") }
+    out
+}
+
+pub fn bus_lines(e: proto.EngineState) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in e.mixer.buses {
+        out.push("  ${b.id}  \"${b.name}\"  ${sink_text(b.sink, e)}")
+        out.push("      ${db_text(b.gain_db)}${if b.mute { ", muted" } else { "" }}, effects: ${effects_on(b.effects)}, ${status_text(b.status)}")
+    }
+    if out.is_empty() { out.push("  none") }
+    out
+}
+
+pub fn virtual_text(v: proto.VirtualAudio) -> str {
+    let s = match v.state {
+        .Unknown => "not known yet"
+        .NeedsInstall => "not installed (relayctl virtual install)"
+        .Installing => "installing"
+        .Starting => "starting"
+        .Ready => "ready"
+        .Unsupported => "not available on this computer"
+        .Error { why } => "error: ${why}"
+    }
+    if v.is_default { "${s}, the Windows default" } else { s }
+}
+
+pub fn link_state_text(s: proto.LinkState) -> str {
+    match s {
+        .Available => "seen, not connected"
+        .Requesting => "asked to connect, waiting for it to allow"
+        .Incoming => "wants to connect (relayctl network accept)"
+        .Connecting => "connecting"
+        .Live => "connected"
+        .Degraded { why } => "connected, poorly: ${why}"
+        .Lost { why } => "lost: ${why}"
+        .Refused { why } => "refused: ${why}"
+        .Offline => "paired, not seen now"
+    }
+}
+
+pub fn network_lines(e: proto.EngineState) -> Vec<str> {
+    let n = e.network
+    let out: Vec<str> = []
+    out.push("Network: ${if n.enabled { "on" } else { "off" }}, this device \"${n.this_name}\" (id ${n.this_id}), port ${n.port}")
+    if n.problem is .Some(p) { out.push("  problem: ${p}") }
+    if n.firewall_blocked { out.push("  Windows Firewall is blocking Relay (relayctl network fix-firewall)") }
+    for p in n.peers {
+        out.push("  ${p.id}  \"${p.name}\"  ${link_state_text(p.state)}${if p.paired { ", paired" } else { "" }}")
+        for s in p.incoming { out.push("      sends ${if s.kind == .Audio { "audio" } else { "video" }} stream ${s.id} \"${s.name}\"") }
+    }
+    if n.peers.is_empty() { out.push("  no other devices seen") }
+    out
+}
+
+pub fn video_lines(e: proto.EngineState) -> Vec<str> {
+    let v = e.video
+    let out: Vec<str> = []
+    out.push("Video sources:")
+    for s in v.sources { out.push("  ${s.key}  \"${s.name}\"") }
+    out.push("Sending:")
+    for s in v.sending { out.push("  ${s.id}  ${s.source} to ${peer_name(e, s.peer)}${if s.with_audio { " with sound" } else { "" }}, ${s.width}x${s.height} ${fixed1(s.fps)} fps, ${status_text(s.status)}") }
+    if v.sending.is_empty() { out.push("  nothing") }
+    out.push("Receiving:")
+    for r in v.receiving { out.push("  ${peer_name(e, r.peer)} stream ${r.stream} \"${r.name}\", ${r.width}x${r.height} ${fixed1(r.fps)} fps${if r.as_camera { ", as Relay Camera" } else { "" }}") }
+    if v.receiving.is_empty() { out.push("  nothing") }
+    out.push("Relay Camera: ${if v.camera_supported { "ready" } else { "not set up" }}")
+    out
+}
+
+/// `#12`, as GitHub calls the pull request, or `main`.
+pub fn build_name(pr: u64) -> str { if pr == 0 { "main" } else { "#${pr}" } }
+
+pub fn update_state_text(u: proto.Update) -> str {
+    match u.state {
+        .Idle => "not checked yet"
+        .Checking => "checking"
+        .UpToDate => "up to date"
+        .Available { version } => "Relay ${version} is available${if u.installed { "" } else { ", but this copy wasn't installed, so it can't update itself" }}"
+        .Downloading { done } => "downloading Relay ${u.fetching}, ${std.f32.round(done * 100.0).to_u64()}%"
+        .Ready { version } => "Relay ${version} is downloaded (relayctl updates apply restarts Relay with it)"
+        .Error { why } => "error: ${why}"
+    }
+}
+
+pub fn update_lines(u: proto.Update) -> Vec<str> {
+    let out: Vec<str> = []
+    let what = match u.dev {
+        .Some(d) => "a build to try, ${build_name(d.pr)} \"${d.title}\""
+        .None => if u.installed { "installed" } else { "not installed, so it can't update itself" }
+    }
+    out.push("Relay ${u.current}, ${what}")
+    out.push("Updates: ${update_state_text(u)}")
+    // A build to try offers them anyway.
+    if u.dev.is_none() { out.push("Offer builds that are not released yet: ${if u.offer_builds { "on" } else { "off" }}") }
+    if u.released is .Some(r) { out.push("Released: Relay ${r.version}") }
+    if !u.builds.is_empty() {
+        out.push("Builds to try (relayctl updates switch <main|#N|released>):")
+        for b in u.builds { out.push("  ${build_name(b.pr)}  \"${if b.pr == 0 { "Everything for the next release" } else { b.title }}\"  ${b.version}") }
+    } else if !u.builds_note.is_empty() { out.push("Builds to try: ${u.builds_note}") }
+    out
+}
+
+pub fn status_lines(e: proto.EngineState) -> Vec<str> {
+    let out: Vec<str> = []
+    let h = e.engine
+    out.push("Relay ${e.version}, running for ${h.uptime_s} s, mixer at ${fixed1(h.cpu_pct)}% of a core, ${h.overruns} late blocks")
+    out.push("Relay's audio devices: ${virtual_text(e.virtual_audio)}")
+    out.push("Inputs (what Relay listens to):")
+    for l in strip_lines(e) { out.push(l.clone()) }
+    out.push("Outputs (where Relay plays):")
+    for l in bus_lines(e) { out.push(l.clone()) }
+    for l in network_lines(e) { out.push(l.clone()) }
+    out.push("Video: sending ${e.video.sending.len()}, receiving ${e.video.receiving.len()}")
+    for l in update_lines(e.update) { out.push(l.clone()) }
+    out
+}
+
+pub fn device_lines(e: proto.EngineState) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("Capture devices (device:<name> as a source):")
+    for d in e.devices.inputs { out.push("  \"${d.name}\"${if d.is_default { ", the default" } else { "" }}${if d.is_relay { ", Relay's own" } else { "" }}") }
+    out.push("Output devices (device:<name> as a sink, loopback:<name> as a source):")
+    for d in e.devices.outputs { out.push("  \"${d.name}\"${if d.is_default { ", the default" } else { "" }}${if d.is_relay { ", Relay's own" } else { "" }}") }
+    out.push("Programs playing sound (app:<program> as a source):")
+    for a in e.apps { out.push("  ${a.process}  \"${a.name}\"") }
+    if e.apps.is_empty() { out.push("  none") }
+    out
+}
+
+// ---- Levels -----------------------------------------------------------------------------------------
+
+/// What `relayctl meters` gathers for one input or output.
+pub struct Gathered { pub id: u32, pub peak: [f32; 2] = [0.0, 0.0], pub power: [f64; 2] = [0.0, 0.0], pub reduction: f32 = 0.0, pub n: u64 = 0 }
+
+/// Takes one set of levels into what is gathered: the highest peak, the mean power, the most reduction.
+pub fn gather(mut all: Vec<Gathered>, ms: [proto.Metered]) {
+    for m in ms {
+        let found: Option<u64> = .None
+        for i in 0..all.len() { if all[i].id == m.id { found = .Some(i) } }
+        let i = match found { .Some(i) => i, .None => { all.push(Gathered { id: m.id }); all.len() - 1 } }
+        let l = m.level
+        all[i].peak = [std.f32.max(all[i].peak[0], l.peak_l), std.f32.max(all[i].peak[1], l.peak_r)]
+        all[i].power = [all[i].power[0] + (l.rms_l * l.rms_l).to_f64(), all[i].power[1] + (l.rms_r * l.rms_r).to_f64()]
+        all[i].reduction = std.f32.max(all[i].reduction, l.reduction_db)
+        all[i].n += 1
+    }
+}
+
+/// dBFS to a tenth, with silence as -120.
+pub fn dbfs(lin: f32) -> f32 {
+    if lin <= 0.000001 { return -120.0 }
+    std.f32.max(std.f32.round(dsp.gain_to_db(lin) * 10.0) / 10.0, -120.0)
+}
+
+@derive(std.Json) pub struct LevelOut { pub id: u32, pub name: str, pub peak_dbfs: Vec<f32>, pub rms_dbfs: Vec<f32>, pub reduction_db: f32, pub muted: bool }
+@derive(std.Json) pub struct MetersOut { pub seconds: f32, pub inputs: Vec<LevelOut> = [], pub outputs: Vec<LevelOut> = [] }
+
+priv fn level_out(g: [Gathered], id: u32, name: str, muted: bool) -> LevelOut {
+    for x in g {
+        if x.id == id {
+            let n = std.num.max(x.n, 1).to_f64()
+            let rms = [std.f64.sqrt(x.power[0] / n).to_f32(), std.f64.sqrt(x.power[1] / n).to_f32()]
+            return LevelOut { id, name: name.clone(), peak_dbfs: [dbfs(x.peak[0]), dbfs(x.peak[1])], rms_dbfs: [dbfs(rms[0]), dbfs(rms[1])], reduction_db: std.f32.round(x.reduction * 10.0) / 10.0, muted }
+        }
+    }
+    LevelOut { id, name: name.clone(), peak_dbfs: [-120.0, -120.0], rms_dbfs: [-120.0, -120.0], reduction_db: 0.0, muted }
+}
+
+pub fn meters_out(e: proto.EngineState, strips: [Gathered], buses: [Gathered], seconds: f32) -> MetersOut {
+    MetersOut {
+        seconds
+        inputs: [level_out(strips, x.id, x.name, x.mute) for x in e.mixer.strips]
+        outputs: [level_out(buses, b.id, b.name, b.mute) for b in e.mixer.buses]
+    }
+}

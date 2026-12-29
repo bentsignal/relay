@@ -6,7 +6,8 @@ Free, open source audio and video routing for Windows and macOS. A modern replac
 - **Mixer.** Inputs (your microphones, the sound of your computer or of one app, other computers) are sent to outputs grouped by who hears them: *You hear* (speakers and headphones, tagged A1, A2…), *Apps hear* (Relay Mic, what Discord or OBS use as their microphone: B1…) and other computers (N1…). Each has EQ, gate, compressor, limiter and noise suppression.
 - **Your devices, connected.** Other computers running Relay show up under *Other computers*. Click Connect, allow it once on the other device, and they reconnect by themselves from then on.
 - **Video.** Send a screen or camera to another device. It opens in a low-latency viewer, and on Windows it's also a webcam (*Relay Camera*) for OBS, Discord and others.
-- **Updates.** Relay updates itself. Pick *Stable* or *Dev* in Settings; a bad update rolls back automatically.
+- **Updates.** Relay updates itself from the latest release here. To try changes before they are released, turn on *Offer builds that are not released yet* in Settings and pick one under *Builds*; a build to try keeps its settings apart from yours.
+- **A command line.** `relayctl` changes everything the window can, from a terminal or a script ([docs/CLI.md](docs/CLI.md)).
 
 ## Install
 
@@ -15,8 +16,6 @@ Download the latest build from [Releases](https://github.com/bentsignal/relay/re
 **Windows 10 and 11:** run `Relay-Setup.exe`. Relay installs for your user, adds itself to the Start menu and starts with Windows. It lives in the tray: click the icon to open the window, and closing the window leaves Relay running. The first time, it asks once for administrator rights to install its audio driver and firewall rule.
 
 **macOS:** being ported to Blood; not available yet.
-
-Pick *Stable* or *Dev* updates in Settings.
 
 ## How it works
 
@@ -37,11 +36,11 @@ Relay is written in [Blood](https://blood-lang.org). Each folder is a package (`
 
 ## Build (Windows)
 
-Needs Blood 0.0.23 and its LLVM on `PATH` ([docs/PORT.md](docs/PORT.md)).
+Needs Blood 0.0.23 and its LLVM on `PATH` ([AGENTS.md](AGENTS.md)).
 
 ```sh
-bash build.sh                  # out/relay/Relay.exe and relay-engine.exe
-blood test engine              # or any package
+bash build.sh                  # out/relay/Relay.exe, relay-engine.exe and relayctl.exe
+bash tools/test.sh             # checks and tests every package
 bash pack.sh 0.2.0 ../release  # signed installer, package and update feed
 ```
 

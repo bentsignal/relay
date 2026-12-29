@@ -101,18 +101,6 @@ pub fn link_color(t: Theme, s: proto.LinkState) -> ui.Color {
 
 pub fn is_live(s: proto.LinkState) -> bool { s is .Live | .Degraded { .. } }
 
-/// The line by the version on the settings page.
-pub fn update_text(u: proto.Update, version: str) -> str {
-    match u.state {
-        .Idle | .UpToDate => "Relay ${version} · up to date"
-        .Checking => "Checking…"
-        .Available { version: next } => "Relay ${next} is available"
-        .Downloading { done } => "Downloading… ${fixed(done * 100.0, 0)}%"
-        .Ready { version: next } => "Relay ${next} is ready"
-        .Error { why } => why.clone()
-    }
-}
-
 pub fn health_text(h: proto.EngineHealth) -> str {
     "${fixed(h.cpu_pct, 1)}% CPU · ${fixed(h.block_ms, 1)} ms blocks · ${h.overruns} late"
 }

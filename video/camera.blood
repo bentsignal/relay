@@ -249,3 +249,6 @@ pub fn CameraOwner.check(o: CameraOwner, id: u64) -> bool {
     o.owner.load(.Relaxed) == id
 }
 pub fn CameraOwner.release(o: CameraOwner, id: u64) { let _ = o.owner.compare_exchange(id, 0, .Relaxed, .Relaxed) }
+/// Someone turned the camera off: no stream has it until one is asked to, or a new one starts.
+pub fn CameraOwner.give_up(o: CameraOwner, id: u64) { let _ = o.owner.compare_exchange(id, NOBODY, .Relaxed, .Relaxed) }
+priv const NOBODY: u64 = 0xffff_ffff_ffff_ffff

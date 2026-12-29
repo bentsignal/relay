@@ -1,0 +1,81 @@
+/// A device's identity, which the engine changes while the device is unplugged and the server's
+/// threads read at any time (a listing may come in meanwhile). A sequence lock over atomic bytes:
+/// a reader that overlapped a change reads again.
+namespace usbip
+
+/// Room for the encoded identity; names past it are cut.
+priv const CELL_BYTES: u64 = 640
+priv const MOST_PRODUCT: u64 = 480
+priv const MOST_SERIAL: u64 = 96
+
+pub struct IdentityCell {
+    priv bytes: Vec<Atomic<u32>>
+    priv len: Atomic<u32>
+    /// Odd while a change is being written.
+    priv seq: Atomic<u64>
+}
+
+pub fn IdentityCell.new(id: Option<Identity>) -> IdentityCell {
+    let c = IdentityCell { bytes: Vec.zeroed_atomic_u32(CELL_BYTES), len: Atomic.new(0u32), seq: Atomic.new(0u64) }
+    c.store(id)
+    c
+}
+
+/// Only one thread may store at a time.
+pub fn IdentityCell.store(c: IdentityCell, id: Option<Identity>) {
+    let enc = encode_identity(id)
+    let cells: [Atomic<u32>] = c.bytes.view_of()
+    let _ = c.seq.fetch_add(1, .SeqCst)
+    for i in 0..enc.len() { cells[i].store(enc[i].to_u32(), .SeqCst) }
+    c.len.store(enc.len().to_u32(), .SeqCst)
+    let _ = c.seq.fetch_add(1, .SeqCst)
+}
+
+pub fn IdentityCell.load(c: IdentityCell) -> Option<Identity> {
+    let cells: [Atomic<u32>] = c.bytes.view_of()
+    loop {
+        let before = c.seq.load(.SeqCst)
+        if before & 1 == 0 {
+            let n = std.num.min(c.len.load(.SeqCst).to_u64(), CELL_BYTES)
+            let buf: Vec<u8> = Vec.with_capacity(n)
+            for i in 0..n { buf.push(cells[i].load(.SeqCst).to_u8()) }
+            if c.seq.load(.SeqCst) == before { return decode_identity(buf) }
+        }
+        std.sync.fence(.SeqCst)
+    }
+}
+
+/// Empty for none; else flags, product ID, terminal type, then the product and serial with their lengths.
+pub fn encode_identity(id: Option<Identity>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let .Some(i) = id else { return out }
+    let flags: u8 = 0x80 | (if i.playback { 1u8 } else { 0 }) | (if i.capture { 2u8 } else { 0 })
+    out.push(flags)
+    push_le16(mut out, i.product_id)
+    push_le16(mut out, i.mic_terminal)
+    push_text(mut out, i.product, MOST_PRODUCT)
+    push_text(mut out, i.serial, MOST_SERIAL)
+    out
+}
+
+pub fn decode_identity(b: [u8]) -> Option<Identity> {
+    if b.len() < 9 || b[0] & 0x80 == 0 { return .None }
+    let (product, at) = read_text(b, 5)
+    let (serial, _) = read_text(b, at)
+    .Some(Identity { product, serial, product_id: le_u16(b, 1), mic_terminal: le_u16(b, 3), playback: b[0] & 1 != 0, capture: b[0] & 2 != 0 })
+}
+
+priv fn push_text(mut out: Vec<u8>, s: str, most: u64) {
+    // Whole characters only.
+    let n = std.num.min(s.len(), most)
+    while n > 0 && n < s.len() && s.byte(n) & 0xC0 == 0x80 { n -= 1 }
+    push_le16(mut out, n.to_u16())
+    for k in 0..n { out.push(s.byte(k)) }
+}
+
+priv fn read_text(b: [u8], at: u64) -> (str, u64) {
+    if at + 2 > b.len() { return ("", b.len()) }
+    let n = le_u16(b, at).to_u64()
+    let end = std.num.min(at + 2 + n, b.len())
+    (std.text.from_utf8_lossy(b[at + 2..end]), end)
+}

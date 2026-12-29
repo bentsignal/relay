@@ -133,12 +133,14 @@ test "a group's + offers only what fits it and isn't there yet" {
     provide { std.sys.Host } {
         let (s, _w) = default_window()
         // The one microphone is in use; the HDMI output and Relay's speaker and mic are offered
-        // where they fit, and only once.
+        // where they fit, and only once. New virtual devices can be made.
         assert !can_add(s, .Mics)
         let outs = add_choices(s, .YouHear)
         assert outs.len() == 1 && outs[0].label == "S2719DGF (NVIDIA High Definition Audio)"
-        assert !can_add(s, .AppsHear)
+        let hear = add_choices(s, .AppsHear)
+        assert hear.len() == 1 && hear[0].label == "New virtual mic"
         let computer = add_choices(s, .Computer)
-        assert computer[0].heading && computer[0].label == "One app" && computer[1].label == "Spotify"
+        assert computer[0].heading && computer[0].label == "What apps play to Relay" && computer[1].label == "New virtual speaker"
+        assert computer[2].heading && computer[2].label == "One app" && computer[3].label == "Spotify"
     }
 }

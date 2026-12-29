@@ -1,17 +1,10 @@
 /// Captures a source (the first screen by default) for some seconds, writes the H.264 (Annex B)
 /// to a file and checks the stream's structure.
 ///
-///     capture.exe [seconds] [out.h264] [--source KEY]
+///     videodemo.exe capture [seconds] [out.h264] [--source KEY]
 namespace video.demo.capture
 
-pub fn main() -> u8 {
-    provide { std.Unsafe } { provide { win.Api, win.Call, video.Sys, video.Late, video.Procs, std.sys.Host, std.tasks.PoolTasks } {
-        run()
-    } }
-}
-
-priv fn run() -> u8 needs { video.Os, std.Unsafe, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
-    let args = std.os.args()
+pub fn run(args: Vec<str>) -> u8 needs { video.Os, std.Unsafe, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
     let rest = video.demo.plain(args)
     video.demo.say("sources:")
     for s in video.sources() { video.demo.say("  ${s.key}  ${video.demo.kind_name(s.kind)}  ${s.name}") }

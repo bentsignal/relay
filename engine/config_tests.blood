@@ -37,3 +37,15 @@ test "missing fields take their defaults" {
         assert c.next_id == 1
     }
 }
+
+test "settings from a version with update channels keep loading" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("data")?
+        std.sys.write_text("data/config.json", "{\"device_name\": \"Den\", \"channel\": \"Dev\", \"relay_default\": false}")?
+        let c = Config.load("data", "Host")
+        assert c.device_name == "Den" && !c.relay_default
+        assert c.offer_builds
+        std.sys.write_text("data/config.json", "{\"channel\": \"Stable\"}")?
+        assert !Config.load("data", "Host").offer_builds
+    }
+}

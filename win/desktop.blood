@@ -112,6 +112,13 @@ pub fn program_path() -> str needs { Os } {
     narrow(name.view_of())
 }
 
+/// Seconds since 1970.
+pub fn unix_time() -> i64 needs { Os } {
+    let t: i64 = 0
+    Api.system_time(mut t)
+    (t - 116_444_736_000_000_000) / 10_000_000
+}
+
 /// The local time as `2026-12-22 21.03.11`, which sorts and is allowed in file names.
 pub fn time_stamp() -> str needs { Os } {
     let t = Vec.filled(8, 0u16)

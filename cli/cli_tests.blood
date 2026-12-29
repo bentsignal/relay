@@ -1,0 +1,99 @@
+namespace relayctl
+
+priv fn sample() -> proto.EngineState {
+    proto.EngineState {
+        mixer: proto.MixerConfig {
+            strips: [
+                proto.Strip { id: 1, name: "Mic", source: .Device { key: "{in1}", name: "USB Microphone" }, routes: [3] }
+                proto.Strip { id: 2, name: "Desktop", source: .Virtual { index: 0 } }
+                proto.Strip { id: 5, name: "Mic 2", source: .None }
+            ]
+            buses: [proto.Bus { id: 3, name: "Speakers", sink: .Device { key: "{out1}", name: "S2719DGF" } }, proto.Bus { id: 4, name: "Relay Mic", sink: .VirtualMic { index: 0 } }]
+        }
+        devices: proto.Devices {
+            inputs: [proto.DeviceInfo { key: "{in1}", name: "USB Microphone" }, proto.DeviceInfo { key: "{in2}", name: "Line (Relay)", is_relay: true }]
+            outputs: [proto.DeviceInfo { key: "{out1}", name: "S2719DGF (NVIDIA High Definition Audio)" }, proto.DeviceInfo { key: "{out2}", name: "Headphones" }]
+        }
+        apps: [proto.AppInfo { pid: 7, process: "Spotify.exe", name: "Spotify" }]
+        network: proto.Network { peers: [proto.Peer { id: "ab12cd34ef", name: "Mac", incoming: [proto.RemoteStream { id: 9, kind: .Audio, name: "Mic" }] }] }
+    }
+}
+
+test "inputs and outputs are found by id or name" {
+    let e = sample()
+    assert find_strip(e, "1")?.name == "Mic" && find_strip(e, "#2")?.name == "Desktop"
+    // The whole name wins over a name that has it in it.
+    assert find_strip(e, "mic")?.id == 1 && find_strip(e, "desk")?.id == 2
+    assert find_bus(e, "relay")?.id == 4 && find_bus(e, "3")?.name == "Speakers"
+    assert (try { let _ = find_strip(e, "Guitar")?; 0u8 } catch { Failed { code, .. } => code }) == 2
+    // Two have "ic" in their names.
+    assert (try { let _ = find_strip(e, "ic")?; 0u8 } catch { Failed { code, .. } => code }) == 2
+    assert find_peer(e, "mac")?.id == "ab12cd34ef" && find_peer(e, "ab12")?.name == "Mac"
+}
+
+test "sources and sinks are written plainly" {
+    let e = sample()
+    assert parse_source("device:usb", e)? == proto.Source.Device { key: "{in1}", name: "USB Microphone" }
+    assert parse_source("loopback:S2719", e)? == proto.Source.Loopback { key: "{out1}", name: "S2719DGF (NVIDIA High Definition Audio)" }
+    assert parse_source("app:spotify", e)? == proto.Source.App { process: "Spotify.exe" }
+    assert parse_source("app:Discord.exe", e)? == proto.Source.App { process: "Discord.exe" }
+    assert parse_source("virtual", e)? == proto.Source.Virtual { index: 0 } && parse_source("virtual:2", e)? == proto.Source.Virtual { index: 2 }
+    assert parse_source("network:Mac", e)? == proto.Source.Network { peer: "ab12cd34ef", stream: 9 }
+    assert parse_source("none", e)? == proto.Source.None
+    assert parse_source("{\"App\":{\"process\":\"obs64.exe\"}}", e)? == proto.Source.App { process: "obs64.exe" }
+    assert (try { let _ = parse_source("speaker", e)?; 0u8 } catch { Failed { code, .. } => code }) == 2
+    assert parse_sink("device:headphones", e)? == proto.Sink.Device { key: "{out2}", name: "Headphones" }
+    assert parse_sink("virtual-mic", e)? == proto.Sink.VirtualMic { index: 0 }
+    assert parse_sink("network:mac", e)? == proto.Sink.Network { peer: "ab12cd34ef" }
+}
+
+test "effects change by their path in the JSON" {
+    let fx = proto.Effects {}
+    let f = with_fields(fx, ["eq.2.gain=3.5", "eq.2.freq=2500", "gate.threshold=-50", "compressor.enabled=on", "eq.0.kind=LowShelf"])?
+    assert f.eq[2].gain_db == 3.5 && f.eq[2].freq == 2500.0 && f.gate.threshold_db == -50.0 && f.compressor.enabled
+    assert f.eq[0].kind == .LowShelf
+    // The rest is as it was.
+    assert f.eq[1] == fx.eq[1] && f.limiter == fx.limiter && !f.eq_enabled
+    assert (try { let _ = with_fields(fx, ["eq.9.gain=1"])?; 0u8 } catch { Failed { code, .. } => code }) == 2
+    assert (try { let _ = with_fields(fx, ["gate.loudness=1"])?; 0u8 } catch { Failed { code, .. } => code }) == 2
+    assert (try { let _ = with_fields(fx, ["gate.threshold=loud"])?; 0u8 } catch { Failed { code, .. } => code }) == 2
+    assert (try { let _ = with_fields(fx, ["eq.0.kind=Wobble"])?; 0u8 } catch { Failed { code, .. } => code }) == 2
+    assert (try { let _ = with_fields(fx, ["eq.2.gain"])?; 0u8 } catch { Failed { code, .. } => code }) == 2
+}
+
+test "parts of the effects switch on and off, and reset" {
+    let fx = proto.Effects {}
+    let on = switched(switched(switched(fx, "eq", true)?, "denoise", true)?, "eq.0", true)?
+    assert on.eq_enabled && on.denoise && on.eq[0].enabled
+    assert effects_on(on) == "eq, denoise"
+    let loud = with_fields(on, ["eq.1.gain_db=6", "limiter.enabled=true"])?
+    let back = reset(loud, "eq")?
+    assert back.eq == fx.eq && !back.eq_enabled && back.limiter.enabled && back.denoise
+    assert reset(loud, "all")? == fx
+    assert (try { let _ = switched(fx, "reverb", true)?; 0u8 } catch { Failed { code, .. } => code }) == 2
+}
+
+test "the words and options after relayctl" {
+    let a = Args.parse(["input", "rename", "3", "Head", "set", "--name=X", "--seconds", "2", "--json"])
+    assert a.word(0) == "input" && a.rest(3) == "Head set" && a.word(9) == ""
+    assert a.option("--name") == .Some("X") && a.option("--seconds") == .Some("2") && a.has("--json") && !a.has("--audio")
+    assert on_off("", true)? && !on_off("OFF", true)? && (try { let _ = on_off("maybe", true)?; 0u8 } catch { Failed { code, .. } => code }) == 2
+    assert number_in("#12") == .Some(12) && number_in("x").is_none()
+}
+
+test "levels are dBFS, with silence at -120" {
+    assert dbfs(1.0) == 0.0 && dbfs(0.5) == -6.0 && dbfs(0.0) == -120.0
+    let g: Vec<Gathered> = []
+    gather(mut g, [proto.Metered { id: 1, level: proto.Level { peak_l: 0.5, peak_r: 0.25, rms_l: 0.1, rms_r: 0.1 } }])
+    gather(mut g, [proto.Metered { id: 1, level: proto.Level { peak_l: 0.25, peak_r: 0.5, rms_l: 0.1, rms_r: 0.1, reduction_db: 2.0 } }])
+    let out = meters_out(sample(), g, [], 1.0)
+    assert out.inputs.len() == 3 && out.outputs.len() == 2
+    assert out.inputs[0].peak_dbfs == [-6.0, -6.0] && out.inputs[0].rms_dbfs == [-20.0, -20.0] && out.inputs[0].reduction_db == 2.0
+    assert out.inputs[1].peak_dbfs == [-120.0, -120.0]
+}
+
+test "help says what there is" {
+    let all = std.text.join(help(""), "")
+    for word in ["Inputs", "Outputs", "Routes", "effects", "relayctl send", "meters", "updates switch", "Example"] { assert all.contains(word) }
+    assert std.text.join(help("effects"), "").contains("eq.2.gain_db")
+}
