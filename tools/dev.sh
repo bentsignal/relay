@@ -21,7 +21,10 @@ if [[ "$branch" == main ]]; then pr=0; else
 fi
 
 bash tools/test.sh
-py="$(command -v python3 || command -v python)"
+# Windows can have a python3 that only points at the Store, so take the first that runs.
+py=""
+for c in python3 python; do if "$c" -c "" 2>/dev/null; then py="$c"; break; fi; done
+[[ -n "$py" ]] || { echo "Needs python." >&2; exit 1; }
 if [[ "$(uname)" == Darwin ]]; then list=dev.osx.json; os=-osx; else list=dev.json; os=; fi
 export RELAY_DEV_LIST="$list"
 
