@@ -217,23 +217,23 @@ void relay_grab_stop(void *handle) {
     AVSampleBufferDisplayLayer *layer;
     atomic_int closed;
     atomic_int full;
+    // 0 waiting for the main thread, 1 the window is being made, 2 given up on.
+    atomic_int making;
 }
 - (void)windowWillClose:(NSNotification *)n { atomic_store(&closed, 1); }
 - (void)windowDidEnterFullScreen:(NSNotification *)n { atomic_store(&full, 1); }
 - (void)windowDidExitFullScreen:(NSNotification *)n { atomic_store(&full, 0); }
 @end
 
-static void on_main(dispatch_block_t b) {
-    if ([NSThread isMainThread]) b();
-    else dispatch_sync(dispatch_get_main_queue(), b);
-}
-
 // Opens a viewer window titled `title`, sized for `width` x `height` pictures. The main thread must
-// be running AppKit's loop.
+// be running AppKit's loop; NULL when it doesn't get to it within 3 s (the engine is quitting).
 void *relay_view_open(const char *title, uint32_t width, uint32_t height) {
     RelayViewer *v = [RelayViewer new];
     NSString *name = @(title);
-    on_main(^{
+    dispatch_semaphore_t made = dispatch_semaphore_create(0);
+    dispatch_block_t make = ^{
+        int expected = 0;
+        if (!atomic_compare_exchange_strong(&v->making, &expected, 1)) return;
         NSRect screen = NSScreen.mainScreen.visibleFrame;
         CGFloat w = width ? width : 1280, h = height ? height : 720;
         CGFloat scale = MIN(1.0, MIN(screen.size.width * 0.8 / w, screen.size.height * 0.8 / h));
@@ -256,7 +256,18 @@ void *relay_view_open(const char *title, uint32_t width, uint32_t height) {
         [v->window makeKeyAndOrderFront:nil];
         [v->window makeFirstResponder:view];
         [NSApp activateIgnoringOtherApps:YES];
-    });
+        dispatch_semaphore_signal(made);
+    };
+    if ([NSThread isMainThread]) make();
+    else {
+        dispatch_async(dispatch_get_main_queue(), make);
+        if (dispatch_semaphore_wait(made, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC))) {
+            int expected = 0;
+            if (atomic_compare_exchange_strong(&v->making, &expected, 2)) return NULL;
+            // The main thread is making it now.
+            dispatch_semaphore_wait(made, DISPATCH_TIME_FOREVER);
+        }
+    }
     return (__bridge_retained void *)v;
 }
 
@@ -283,10 +294,11 @@ int32_t relay_view_state(void *handle) {
     return atomic_load(&v->closed) | atomic_load(&v->full) << 1;
 }
 
-// Closes the window, if still open, and frees the viewer.
+// Closes the window, if still open, and frees the viewer. Without waiting: when the engine quits,
+// its main thread is waiting for this task to end.
 void relay_view_close(void *handle) {
     RelayViewer *v = (__bridge_transfer RelayViewer *)handle;
-    on_main(^{
+    dispatch_async(dispatch_get_main_queue(), ^{
         v->window.delegate = nil;
         [v->window close];
         [v->layer.sampleBufferRenderer flushWithRemovalOfDisplayedImage:YES completionHandler:nil];
