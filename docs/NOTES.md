@@ -27,12 +27,17 @@ Things that aren't obvious from the code.
 
 ## Updates
 
-- Tested end to end with a local manifest server (`RELAY_UPDATE_BASE`), a sandboxed install root (`RELAY_INSTALL_ROOT`) and a build that exits on start (`RELAY_VERSION` containing `crashtest`): install, update, automatic rollback, and the rolled-back version not being offered again.
-- Test installs with `RELAY_INSTALL_ROOT` don't touch login items or the Start menu.
+- Velopack's `Update.exe` sits one folder above the programs (`%LOCALAPPDATA%\Relay`); without it Relay says it wasn't installed and only checks. `current\sq.version` names the installed version.
+- A repository with no release yet answers the feed with HTTP 404, which reads as up to date; so does an empty or missing `dev.json`.
+- WinHTTP's own failures (12002, 12007, 12029, 12030) mean the computer couldn't reach GitHub, and the message says so; HTTP answers name their status.
 
 ## Environment switches (development)
 
-`RELAY_DATA_DIR`, `RELAY_IPC_NAME`, `RELAY_NET_PORT`, `RELAY_NO_VIRTUAL`, `RELAY_NO_TRAY`, `RELAY_INSTALL_ROOT`, `RELAY_UPDATE_BASE`, `RELAY_DEBUG_PIPES`, `RELAY_LOG`. Together they let two engines run side by side on one machine for network tests.
+- `RELAY_DATA_DIR`, `RELAY_IPC_NAME`, `RELAY_NET_PORT`, `RELAY_NO_VIRTUAL`: a copy of Relay of your own, beside the installed one and other agents'. Two of them pair and send sound and video to each other on one computer.
+- `RELAY_PEER_HINT`: addresses to dial when discovery can't see a device.
+- `RELAY_USBIP_DIR`: where the usbip-win2 client is, when not beside the programs. `RELAY_MIC_TERMINAL`: the USB terminal type of Relay's microphone, in hex.
+- `RELAY_THEME=light|dark`: the window's look, whatever Windows says.
+- `RELAY_DEMO_STATE`, `RELAY_DEMO_VIEW`, `RELAY_DEMO_LOG`: the window without an engine, drawing a saved state (`app/demo`).
 
 ## CI
 

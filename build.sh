@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds Relay into out/relay: `bash build.sh`. Windows only for now. Relay.exe is the window,
 # relay-engine.exe the engine, relayctl.exe the command line (docs/CLI.md).
-# Needs Blood 0.0.23 and its LLVM on PATH (docs/PORT.md). RELAY_VERSION sets the version the
+# Needs Blood 0.0.23 and its LLVM on PATH (AGENTS.md). RELAY_VERSION sets the version the
 # programs and their file properties show; it defaults to the one in engine/main.blood.
 set -euo pipefail
 cd "$(dirname "$0")"
