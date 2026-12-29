@@ -23,8 +23,9 @@ pub fn main() -> u8 {
 priv fn bring_forward() needs { win.Os } {
     // It may still be opening.
     for _ in 0..40 {
-        let hwnd = win.window_titled("BloodUiWindowClass", TITLE)
-        if hwnd != 0 {
+        // Only a window of this same program: another Relay may run from another folder.
+        let mine = win.windows_titled("BloodUiWindowClass", TITLE).find({ w => std.text.eq_ignore_ascii_case(win.window_program(w), win.program_path()) })
+        if mine is .Some(hwnd) {
             // SW_RESTORE when minimized, SW_SHOW otherwise.
             let _ = win.Api.show_window(hwnd, if win.Api.is_iconic(hwnd) != 0 { 9 } else { 5 })
             let _ = win.Api.set_foreground(hwnd)
@@ -92,7 +93,7 @@ priv fn window(p: Post, demo: str) -> u8 needs { win.Os, std.Unsafe, std.sys.Fs,
     defer r.close()
     let now = win.now()
     let s = State { started: now, now, theme: system_theme() }
-    if demo.len() > 0 { s.start_demo(demo) } else { p.send(.Meters { on: true }) }
+    if demo.len() > 0 { s.start_demo(demo) } else { p.send(.Meters { on: true }); s.open_views() }
     let log = ""
     let looked = now
     while !s.quitting {
@@ -104,7 +105,7 @@ priv fn window(p: Post, demo: str) -> u8 needs { win.Os, std.Unsafe, std.sys.Fs,
         })
         if !on { break }
         if s.hwnd == 0 {
-            s.hwnd = win.window_titled("BloodUiWindowClass", TITLE)
+            s.hwnd = win.own_window_titled("BloodUiWindowClass", TITLE)
             if s.hwnd != 0 {
                 win.set_window_icon(s.hwnd)
                 paint_title(s.hwnd, s.theme)

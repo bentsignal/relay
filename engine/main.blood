@@ -254,9 +254,12 @@ priv fn messages(s: Shared, hwnd: u64) needs { video.Os, std.Unsafe } {
         }
     }
     tray.remove()
-    // Quitting means all of Relay, so its window goes too (WM_CLOSE).
-    let window = win.window_titled("BloodUiWindowClass", "Relay")
-    if window != 0 { let _ = win.Api.post_message(window, 0x10, 0, 0) }
+    // Quitting means all of Relay, so its window goes too (WM_CLOSE). Only this copy's: another Relay may run
+    // from another folder.
+    let app = app_path()
+    for window in win.windows_titled("BloodUiWindowClass", "Relay") {
+        if std.text.eq_ignore_ascii_case(win.window_program(window), app) { let _ = win.Api.post_message(window, 0x10, 0, 0) }
+    }
 }
 
 /// The engine's work: the connected windows, the mixer's settings, devices and chores.
