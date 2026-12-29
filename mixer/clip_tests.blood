@@ -1,0 +1,44 @@
+namespace mixer
+
+test "a clip plays once, then silence" {
+    let (h, g) = graph<NoProcessor>()
+    let (sink, out) = capture(4096)
+    let data: Vec<f32> = []
+    for i in 0..BLOCK + 10 { data.push(0.5); data.push(-0.5) }
+    assert h.send_or_drop(.AddBus(BusRt.new(0, move sink, 0.0, false, fx())))
+    assert h.send_or_drop(.AddStrip(StripRt.new(0, Source.clip(data), 0.0, false, 1, fx(), .None)))
+    g.process()
+    g.process()
+    g.process()
+    let a = take_block(mut out)
+    let b = take_block(mut out)
+    let c = take_block(mut out)
+    assert a[0] == 0.5 && a[BLOCK - 1] == 0.5
+    assert b[9] == 0.5 && b[10] == 0.0
+    assert c[0] == 0.0
+    out.close()
+    h.close()
+    g.close()
+}
+
+test "a strip's limiter works after its gain" {
+    let (h, g) = graph<NoProcessor>()
+    let (sink, out) = capture(48000)
+    let effects = proto.Effects { limiter: dsp.LimiterParams { enabled: true, ceiling_db: -1.0 } }
+    assert h.send_or_drop(.AddBus(BusRt.new(0, move sink, 0.0, false, fx())))
+    // 0.5 is -6 dB; +12 dB of gain takes it to +6 dB, which the limiter brings down to -1 dB.
+    assert h.send_or_drop(.AddStrip(StripRt.new(0, .Constant(0.5), 12.0, false, 1, EffectsRt.new(effects), .None)))
+    for i in 0..20u64 { g.process() }
+    let ceil = dsp.db_to_gain(-1.0) + 0.000001
+    let last: Vec<f32> = []
+    for i in 0..20u64 { last = take_block(mut out) }
+    for x in last { assert std.f32.abs(x) <= ceil }
+    assert last[BLOCK - 1] > dsp.db_to_gain(-1.5)
+    let lvl = h.strip_level(0)
+    assert lvl.limit_db > 6.0 && lvl.comp_db == 0.0 && lvl.gate_db == 0.0
+    // What came in, before the gain.
+    assert std.f32.abs(lvl.input_peak - 0.5) < 0.000001
+    out.close()
+    h.close()
+    g.close()
+}

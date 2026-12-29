@@ -311,6 +311,12 @@ pub struct Level {
     pub rms_r: f32 = 0.0
     /// How much the dynamics are turning it down, in dB.
     pub reduction_db: f32 = 0.0
+    /// The peak coming in, before effects and gain.
+    pub input_peak: f32 = 0.0
+    /// How much the gate, the compressor and the limiter each turn it down, in dB.
+    pub gate_db: f32 = 0.0
+    pub comp_db: f32 = 0.0
+    pub limit_db: f32 = 0.0
 }
 
 /// One strip's or bus's level.

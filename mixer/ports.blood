@@ -9,6 +9,8 @@ pub linear enum Source {
     Bridge(InputBridge)
     /// A constant level on both channels, for tests and calibration.
     Constant(f32)
+    /// A sound played once: interleaved stereo at the mixer's rate, and how far it has got.
+    Clip { data: Vec<f32>, at: u64 }
 }
 
 /// Fills both channels completely. Returns false if nothing real was delivered.
@@ -31,6 +33,19 @@ pub fn Source.read(mut s: Source, mut left: [f32], mut right: [f32]) -> bool {
             for x in mut right { x = v }
             true
         }
+        .Clip { data, at } => {
+            let frames = data.len() / 2
+            let n = std.num.min(left.len(), right.len())
+            let got = std.num.min(n, frames - std.num.min(at, frames))
+            for i in 0..got {
+                left[i] = data[(at + i) * 2]
+                right[i] = data[(at + i) * 2 + 1]
+            }
+            for i in got..left.len() { left[i] = 0.0 }
+            for i in got..right.len() { right[i] = 0.0 }
+            s = .Clip { data, at: at + got }
+            got > 0
+        }
     }
 }
 
@@ -40,6 +55,7 @@ pub fn Source.close(move s: Source) {
         .Silence => {}
         .Bridge(b) => b.close()
         .Constant(_) => {}
+        .Clip { .. } => {}
     }
 }
 
@@ -123,17 +139,23 @@ pub fn EffectsRt.apply(mut e: EffectsRt, fx: proto.Effects) {
     e.limiter.set_params(fx.limiter)
 }
 
+/// The gate, EQ and compressor, on the sound as it comes in, before the gain.
 pub fn EffectsRt.process(mut e: EffectsRt, mut l: [f32], mut r: [f32]) {
     e.gate.process(mut l, mut r)
     if e.eq_on { e.eq.process(mut l, mut r) }
     e.comp.process(mut l, mut r)
-    e.limiter.process(mut l, mut r)
 }
+
+/// The limiter, last, after the gain: its ceiling is what leaves the strip or bus.
+pub fn EffectsRt.limit(mut e: EffectsRt, mut l: [f32], mut r: [f32]) { e.limiter.process(mut l, mut r) }
 
 /// The deepest gain reduction any dynamics stage is applying, in dB.
 pub fn EffectsRt.reduction_db(e: EffectsRt) -> f32 {
     std.f32.max(std.f32.max(e.gate.reduction_db(), e.comp.reduction_db()), e.limiter.reduction_db())
 }
+
+/// How far the gate, compressor and limiter each turn it down now, in dB.
+pub fn EffectsRt.reductions(e: EffectsRt) -> (f32, f32, f32) { (e.gate.reduction_db(), e.comp.reduction_db(), e.limiter.reduction_db()) }
 
 /// A source reading a pipe on a foreign clock.
 pub fn Source.bridged(move b: InputBridge) -> Source { .Bridge(move b) }
@@ -146,6 +168,9 @@ pub fn Sink.direct(move w: PipeWriter) -> Sink { .Direct(move w) }
 
 /// A source that delivers nothing.
 pub fn Source.silence() -> Source { .Silence }
+
+/// A source that plays `data`, interleaved stereo at the mixer's rate, once.
+pub fn Source.clip(move data: Vec<f32>) -> Source { .Clip { data, at: 0 } }
 
 /// A sink that drops everything.
 pub fn Sink.discard() -> Sink { .Discard }
