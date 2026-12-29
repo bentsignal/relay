@@ -1,0 +1,133 @@
+/// The connection to the running engine: the same one the window has. The engine sends its whole state after
+/// hello and again after every change, so a change is confirmed by the next state that shows it.
+namespace relayctl
+
+/// Why a command failed, said for whoever runs it. `code` is the exit code.
+pub struct Failed { pub why: str, pub code: u8 = 1 }
+
+pub linear struct Session {
+    link: ipc.Link
+    pub state: proto.EngineState
+    /// What the engine told us, and whether it was an error, not printed yet.
+    pub notices: Vec<(str, bool)> = []
+    /// Any error notice since the connection opened.
+    pub errors: u64 = 0
+    /// The engine closed the connection, as when it quits.
+    pub closed: bool = false
+    /// When we last said anything, on `std.sys.Clock.now`'s clock.
+    priv pinged: u64 = 0
+}
+
+/// Connects to the engine of this copy of Relay and waits for its state.
+pub fn connect() -> Session needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Failed } {
+    let file = ipc.address_file()
+    let .Some(a) = ipc.read_address(file) else {
+        fail Failed { why: "Relay isn't running: there is no engine address in ${file}. Start it with `relayctl start`.", code: 3 }
+    }
+    let dialed: Option<ipc.Link> = try { .Some(ipc.Link.dial_file(file, "relayctl")?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(link) = move dialed else {
+        fail Failed { why: "Relay isn't running: nothing answers on port ${a.port} (from ${file}). Start it with `relayctl start`.", code: 3 }
+    }
+    let s = Session { link, state: proto.EngineState {}, pinged: std.sys.Clock.now() }
+    if !s.next_state(5000) {
+        s.close()
+        fail Failed { why: "The engine took the connection but sent no state within 5 seconds.", code: 3 }
+    }
+    s
+}
+
+pub fn Session.send(mut s: Session, move m: proto.ClientMsg) needs { std.sys.Net, std.sys.Clock } {
+    let sent = try { s.link.send(proto.encode_client(m))?; true } catch { std.sys.IoError { .. } => false }
+    if !sent { s.closed = true }
+    s.pinged = std.sys.Clock.now()
+}
+
+pub fn Session.command(mut s: Session, move c: proto.Command) needs { std.sys.Net, std.sys.Clock } { s.send(.Command { command: c }) }
+
+/// Reads what has arrived without waiting. Calls `meters` for each set of levels. True when a state came.
+pub fn Session.pump(mut s: Session, meters: |proto.Meters| -> ()) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let got_state = false
+    loop {
+        match s.link.poll() {
+            .Nothing => break
+            .Closed => { s.closed = true; break }
+            .Message { text } => {
+                let m: Option<proto.ServerMsg> = try { .Some(std.json.decode<proto.ServerMsg>(text)?) } catch { std.json.Bad { .. } => .None }
+                match m {
+                    .Some(.State { state }) => { s.state = state.clone(); got_state = true }
+                    .Some(.Notice { text, error }) => {
+                        s.notices.push((text.clone(), error))
+                        if error { s.errors += 1 }
+                    }
+                    .Some(.Meters { meters: m }) => meters(m)
+                    _ => {}
+                }
+            }
+        }
+    }
+    // The engine forgets a client that says nothing for five seconds.
+    if std.sys.Clock.now() - s.pinged > 1_000_000_000 { s.send(.Ping) }
+    got_state
+}
+
+/// Waits up to `ms` for a state for which `done` holds. False when none came, or the engine went away.
+pub fn Session.wait_for(mut s: Session, ms: u64, done: |proto.EngineState| -> bool) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < end {
+        if s.pump({ _ => {} }) && done(s.state) { return true }
+        if s.closed { return false }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+/// Waits up to `ms` for the next state.
+pub fn Session.next_state(mut s: Session, ms: u64) -> bool needs { std.sys.Net, std.sys.Clock } { s.wait_for(ms, { _ => true }) }
+
+/// Reads for `ms` more, for notices that follow a state.
+pub fn Session.linger(mut s: Session, ms: u64) needs { std.sys.Net, std.sys.Clock } {
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < end && !s.closed {
+        let _ = s.pump({ _ => {} })
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// Waits until the engine closes the connection, as it does when it quits. False after `ms`.
+pub fn Session.wait_closed(mut s: Session, ms: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < end {
+        let _ = s.pump({ _ => {} })
+        if s.closed { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+/// Sends a command and waits until a state shows `done`. Fails, saying `what` did not happen, when none does
+/// within three seconds or the engine reports an error.
+pub fn Session.change(mut s: Session, move c: proto.Command, what: str, done: |proto.EngineState| -> bool) needs { std.sys.Net, std.sys.Clock } fails { Failed } {
+    let errors = s.errors
+    s.command(c)
+    let ok = s.wait_for(3000, done)
+    // An error about the command comes with or right after the state.
+    s.linger(150)
+    if s.errors > errors { fail Failed { why: "The engine refused it." } }
+    if !ok { fail Failed { why: if s.closed { "The engine closed the connection before it confirmed that ${what}." } else { "The engine didn't confirm that ${what} within 3 seconds." } } }
+}
+
+/// Prints what the engine said and has not been printed: errors to stderr, the rest to stdout.
+pub fn Session.say_notices(mut s: Session) needs { std.sys.Stdio } {
+    for (text, error) in std.mem.take(mut s.notices) {
+        if error { err_line("Relay: ${text}") } else { out_line("Relay: ${text}") }
+    }
+}
+
+pub fn Session.close(move s: Session) needs { std.sys.Net } {
+    let Session { link, .. } = move s
+    link.close()
+}
+
+pub fn out(text: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.write_out(text)?; true } catch { std.sys.IoError { .. } => false } }
+pub fn out_line(text: str) needs { std.sys.Stdio } { out("${text}\n") }
+pub fn err_line(text: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.write_err_bytes("${text}\n")?; true } catch { std.sys.IoError { .. } => false } }

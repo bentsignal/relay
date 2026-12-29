@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds Relay into out/relay: `bash build.sh`. Windows only for now.
+# Builds Relay into out/relay: `bash build.sh`. Windows only for now. Relay.exe is the window,
+# relay-engine.exe the engine, relayctl.exe the command line (docs/CLI.md).
 # Needs Blood 0.0.23 and its LLVM on PATH (docs/PORT.md). RELAY_VERSION sets the version the
 # programs and their file properties show; it defaults to the one in engine/main.blood.
 set -euo pipefail
@@ -37,8 +38,11 @@ R
 blood pkg fetch >/dev/null
 resource Relay "Relay"
 resource relay-engine "Relay engine"
+resource relayctl "Relay command line"
 # Windowed programs, so starting them brings no console along. Blood adds a name and version
 # of its own to every program: of two, the linker keeps the first, which is ours.
 gui="/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /FORCE:MULTIPLERES"
 LINK="$gui $(cygpath -w "$PWD/out/res/relay-engine.res")" blood build engine.main --release -o "$out/relay-engine.exe"
 LINK="$gui $(cygpath -w "$PWD/out/res/Relay.res")" blood build app.main --release -o "$out/Relay.exe"
+# A console program, so a terminal shows what it prints.
+LINK="/FORCE:MULTIPLERES $(cygpath -w "$PWD/out/res/relayctl.res")" blood build relayctl.main --release -o "$out/relayctl.exe"

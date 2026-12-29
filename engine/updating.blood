@@ -45,7 +45,7 @@ pub fn Engine.on_update_command(mut e: Engine, cmd: proto.Command) needs { video
 }
 
 priv fn Engine.list_builds(mut e: Engine) {
-    if e.update.builds.is_empty() { e.update.builds_note = "Looking for builds" }
+    e.update.builds_note = "Looking for builds"
     let _ = e.chores.send(.ListBuilds)
     e.dirty = true
 }

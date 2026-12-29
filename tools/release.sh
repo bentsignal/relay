@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Builds, signs and publishes a release of Relay. There is one track: every installed copy offers the
+# newest release here as an update. Builds to try are published by tools/dev.sh.
+#
+#   bash tools/release.sh                    the next version, published on GitHub
+#   bash tools/release.sh --pack VERSION     only packs into dist/VERSION, for trying out
+#
+# Needs gh, and what pack.sh needs.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+if [[ "${1:-}" == --pack ]]; then
+  version="${2:?which version?}"
+  exec bash pack.sh "$version" "dist/$version"
+fi
+
+[[ -z "$(git status --porcelain)" ]] || { echo "Commit everything first." >&2; exit 1; }
+[[ "$(git branch --show-current)" == main ]] || { echo "Releases come from main." >&2; exit 1; }
+git fetch --quiet --tags --force origin
+git merge-base --is-ancestor origin/main HEAD || { echo "origin/main has commits that are not here. Pull first." >&2; exit 1; }
+# Versions are 0.2.N, the first of them 0.2.0; builds to try are 0.0.N.
+last="$(git tag --list 'v0.2.*' --sort=-v:refname | head -n 1)"
+if [[ -z "$last" ]]; then version="0.2.0"; else version="0.2.$(( ${last##*.} + 1 ))"; fi
+bash tools/test.sh
+bash pack.sh "$version" "dist/$version"
+
+git tag "v$version"
+git push --quiet origin main "v$version"
+# The installed copies read "latest", so the release appears only once every file is there.
+notes=(--generate-notes)
+[[ -z "$last" ]] || notes+=(--notes-start-tag "$last")
+gh release create "v$version" "dist/$version/release"/* --draft --verify-tag --title "Relay $version" "${notes[@]}"
+gh release edit "v$version" --draft=false --latest
