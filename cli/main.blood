@@ -85,7 +85,8 @@ pub const VERSION: str = "0.2.0"
 priv fn start() needs { win.Os, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Failed } {
     let already: Option<Session> = try { .Some(connect()?) } catch { Failed { .. } => .None }
     if move already is .Some(s) { s.close(); out_line("Relay is running."); return }
-    let engine = "${win.folder_of(win.program_path())}\\relay-engine.exe"
+    let folder = win.folder_of(win.program_path())
+    let engine = if std.os.target() is .MacOs { std.path.join(folder, "relay-engine") } else { "${folder}\\relay-engine.exe" }
     win.open_path(engine, "--background")
     let end = std.sys.Clock.now() + 15_000_000_000
     while std.sys.Clock.now() < end {
