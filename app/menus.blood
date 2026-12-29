@@ -75,6 +75,7 @@ pub fn sources_for(s: State, g: Group, fresh: bool) -> Vec<Item> {
                 let src = proto.Source.Virtual { index: i }
                 offer(mut relay, speaker_name(s, i), .Cmd { command: .AddStrip { source: src.clone() } }, fresh && source_used(s, src))
             }
+            for it in move new_virtual(s, g) { relay.push(it) }
             section(mut out, "What apps play to Relay", relay)
             let apps: Vec<Item> = []
             for a in e.apps {
@@ -112,9 +113,12 @@ pub fn sinks_for(s: State, g: Group, fresh: bool) -> Vec<Item> {
             let sink = proto.Sink.Device { key: d.key.clone(), name: d.name.clone() }
             offer(mut out, d.name, .Cmd { command: .AddBus { sink: sink.clone() } }, fresh && sink_used(s, sink))
         }
-        .AppsHear => for i in 0..virtual_count(e.devices.inputs) {
-            let sink = proto.Sink.VirtualMic { index: i }
-            offer(mut out, mic_name(s, i), .Cmd { command: .AddBus { sink: sink.clone() } }, fresh && sink_used(s, sink))
+        .AppsHear => {
+            for i in 0..virtual_count(e.devices.inputs) {
+                let sink = proto.Sink.VirtualMic { index: i }
+                offer(mut out, mic_name(s, i), .Cmd { command: .AddBus { sink: sink.clone() } }, fresh && sink_used(s, sink))
+            }
+            for it in move new_virtual(s, g) { out.push(it) }
         }
         .ToNet => for p in e.network.peers {
             if !is_live(p.state) { continue }
@@ -124,6 +128,14 @@ pub fn sinks_for(s: State, g: Group, fresh: bool) -> Vec<Item> {
         _ => {}
     }
     out
+}
+
+/// Where the `+` of Computer sound and Apps hear will offer "New virtual speaker…" and "New virtual
+/// mic…", once the engine can make more of Relay's devices. It has one of each for now.
+priv fn new_virtual(s: State, g: Group) -> Vec<Item> {
+    let _ = s
+    let _ = g
+    []
 }
 
 /// What a group's `+` offers. Empty when there is nothing left to add.
