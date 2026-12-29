@@ -98,6 +98,8 @@ pub linear struct Engine {
     pub windows: u64 = 0
     /// The microphone setup and the level check (`tune.blood`).
     pub tuner: Tuner = Tuner {}
+    /// The sound streams other computers are sending, by peer and stream.
+    priv streams_in: Vec<(str, u32)> = []
 }
 
 /// Nanoseconds on the performance counter.
@@ -422,7 +424,8 @@ pub fn Engine.handle(mut e: Engine, cmd: proto.Command) needs { video.Os, win.Op
     match cmd {
         .AddStrip { source } => {
             let routes: Vec<u32> = []
-            if default_route(source, e.cfg.mixer.buses) is .Some(bus) { routes.push(bus) }
+            let to = if source is .Network { .. } { listening_bus(e.cfg.mixer) } else { default_route(source, e.cfg.mixer.buses) }
+            if to is .Some(bus) { routes.push(bus) }
             let strip = e.cfg.new_strip(e.source_display_name(source), source.clone(), routes)
             let id = strip.id
             e.cfg.mixer.strips.push(strip)
@@ -471,6 +474,10 @@ pub fn Engine.handle(mut e: Engine, cmd: proto.Command) needs { video.Os, win.Op
             e.changed()
         }
         .SetRoute { strip, bus, on } => {
+            if on && e.sends_back(strip, bus) {
+                e.notice("Sound from a computer can't be sent back to it", true)
+                return
+            }
             match e.strip_index(strip) {
                 .Some(i) => {
                     e.cfg.mixer.strips[i].routes.retain { b => b != bus }
@@ -549,6 +556,7 @@ pub fn Engine.handle(mut e: Engine, cmd: proto.Command) needs { video.Os, win.Op
             }
             e.dirty = true
         }
+        .ShareSound { peer, on } => e.share_sound(peer, on)
         .AddVirtualDevice { kind, name } => e.add_virtual(kind, name)
         .RenameVirtualDevice { kind, index, name } => e.rename_virtual(kind, index, name)
         .RemoveVirtualDevice { kind, index } => e.remove_virtual(kind, index)
@@ -756,7 +764,7 @@ pub fn Engine.peer_name(e: Engine, id: str) -> str {
 }
 
 /// What the network service reported, besides a new snapshot.
-pub fn Engine.on_net_event(mut e: Engine, ev: net.Event) needs { video.Os, win.Opened, std.Unsafe, std.Log } {
+pub fn Engine.on_net_event(mut e: Engine, ev: net.Event) needs { video.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
     match ev {
         .Paired { id, name, key } => {
             let addrs: Vec<str> = []
@@ -777,30 +785,18 @@ pub fn Engine.on_net_event(mut e: Engine, ev: net.Event) needs { video.Os, win.O
             e.cfg.peers.retain { p => p.id != id }
             e.changed()
         }
-        .StreamEnded { peer, stream } => e.drop_viewer(peer, stream)
+        .StreamEnded { peer, stream } => {
+            e.streams_in.retain { x => x.0 != peer || x.1 != stream }
+            e.drop_viewer(peer, stream)
+        }
         .IncomingStream { peer, stream, kind, name } => {
             if kind == .Video {
                 e.watch_video(peer, stream, name)
                 return
             }
-            for s in e.cfg.mixer.strips {
-                if s.source is .Network { peer: p, stream: st } { if p == peer && st == stream { return } }
-            }
-            // A new sound from another device: a strip for it, played on the first speakers.
-            let peer_name = e.peer_name(peer)
-            let base = if peer_name.is_empty() { "Network" } else { peer_name }
-            let taken = false
-            for s in e.cfg.mixer.strips { if s.name == base { taken = true } }
-            let label = if taken { "${base} ${name}" } else { base }
-            let routes: Vec<u32> = []
-            for b in e.cfg.mixer.buses {
-                if b.sink is .Device { .. } && routes.is_empty() { routes.push(b.id) }
-            }
-            let strip = e.cfg.new_strip(label, .Network { peer: peer.clone(), stream }, routes)
-            let id = strip.id
-            e.cfg.mixer.strips.push(strip)
-            e.build_strip(id)
-            e.changed()
+            e.streams_in.retain { x => x.0 != peer || x.1 != stream }
+            e.streams_in.push((peer.clone(), stream))
+            e.hear_stream(peer, stream)
         }
         _ => {}
     }

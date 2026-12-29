@@ -15,7 +15,7 @@ test "a state survives the trip to the window" {
 }
 
 test "commands keep their payloads" {
-    for c in [Command.SetRoute { strip: 3, bus: 4, on: true }, .Quit, .SetStripEffects { id: 2, effects: Effects { denoise: true } }, .AddVirtualDevice { kind: .Mic, name: "Chat" }, .RenameVirtualDevice { kind: .Speaker, index: 1, name: "Game" }, .RemoveVirtualDevice { kind: .Speaker, index: 1 }] {
+    for c in [Command.SetRoute { strip: 3, bus: 4, on: true }, .Quit, .SetStripEffects { id: 2, effects: Effects { denoise: true } }, .AddVirtualDevice { kind: .Mic, name: "Chat" }, .RenameVirtualDevice { kind: .Speaker, index: 1, name: "Game" }, .RemoveVirtualDevice { kind: .Speaker, index: 1 }, .ShareSound { peer: "ab12", on: true }] {
         let m = ClientMsg.Command { command: c.clone() }
         assert std.json.decode<ClientMsg>(std.json.encode(m))? == m
     }
@@ -44,4 +44,16 @@ test "a length that can't be ours is refused" {
     junk.push_str("GET / HTTP/1.1")
     let refused = try { let _ = take_frame(mut junk)?; false } catch { std.Malformed { .. } => true }
     assert refused
+}
+
+test "sound is shared once something of this computer's goes to the peer" {
+    let m = MixerConfig {
+        strips: [Strip { id: 1, name: "From Mac", source: .Network { peer: "ab12", stream: 9 }, routes: [3] }, Strip { id: 2, name: "Computer sound", source: .Virtual { index: 0 } }]
+        buses: [Bus { id: 3, name: "To Mac", sink: .Network { peer: "ab12" } }]
+    }
+    // An empty send, or one fed only by another computer, shares nothing.
+    assert !shares_sound(m, "ab12")
+    m.strips[1].routes.push(3)
+    assert shares_sound(m, "ab12")
+    assert !shares_sound(m, "cd34")
 }
