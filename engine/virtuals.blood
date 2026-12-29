@@ -41,8 +41,9 @@ pub fn virtual_name(list: [proto.VirtualDevice], kind: proto.VirtualKind, index:
     .None
 }
 
-/// `name` made fit: trimmed, cut short, the default when empty, and different from the others of its
-/// kind (Windows would show two the same).
+/// `name` made fit: trimmed, cut short, the default when empty, and different from the other devices'
+/// names. Windows numbers devices that share a name ("2- Relay"), and older versions of Relay had one
+/// called "Relay".
 pub fn fit_virtual_name(list: [proto.VirtualDevice], kind: proto.VirtualKind, index: u8, name: str) -> str {
     let n = name.trim().clone()
     if n.len() > MOST_NAME_BYTES {
@@ -50,7 +51,8 @@ pub fn fit_virtual_name(list: [proto.VirtualDevice], kind: proto.VirtualKind, in
         while cut > 0 && n.byte(cut) & 0xC0 == 0x80 { cut -= 1 }
         n = n[0..cut].trim().clone()
     }
-    if n.is_empty() { n = default_virtual_name(kind, index) }
+    // Unnamed ones are "Relay Speakers", "Relay Speakers 2" and so on, whichever is free.
+    if n.is_empty() { n = default_virtual_name(kind, 0) }
     if !name_taken(list, kind, index, n) { return n }
     for k in 2..100u32 {
         let c = "${n} ${k}"
@@ -60,12 +62,13 @@ pub fn fit_virtual_name(list: [proto.VirtualDevice], kind: proto.VirtualKind, in
 }
 
 priv fn name_taken(list: [proto.VirtualDevice], kind: proto.VirtualKind, index: u8, name: str) -> bool {
-    for d in list { if d.kind == kind && d.index != index && std.text.eq_ignore_ascii_case(d.name.clone(), name.clone()) { return true } }
+    if std.text.eq_ignore_ascii_case(name.clone(), "Relay") { return true }
+    for d in list { if !(d.kind == kind && d.index == index) && std.text.eq_ignore_ascii_case(d.name.clone(), name.clone()) { return true } }
     false
 }
 
 /// A free index for a new device of `kind`, preferring one no strip or bus still points at, so a new
-/// device never takes over a removed one's strips.
+/// device doesn't take over a removed one's strips while it can help it.
 pub fn free_virtual_index(list: [proto.VirtualDevice], kind: proto.VirtualKind, in_use: [u8]) -> Option<u8> {
     let free: Vec<u8> = []
     for i in 0..MOST_VIRTUAL {
@@ -73,19 +76,28 @@ pub fn free_virtual_index(list: [proto.VirtualDevice], kind: proto.VirtualKind, 
         for d in list { if d.kind == kind && d.index.to_u64() == i { taken = true } }
         if !taken { free.push(i.to_u8()) }
     }
-    for i in free {
-        let used = false
-        for u in in_use { if u == i { used = true } }
-        if !used { return .Some(i) }
-    }
+    for i in free { if !index_in(in_use, i) { return .Some(i) } }
     if free.is_empty() { .None } else { .Some(free[0]) }
 }
 
-/// Windows' endpoint for a device: one of Relay's, going its way, named "<kind> (<name>)".
+/// Windows' endpoint for a device: one of Relay's, going its way, named "<kind> (<name>)", or
+/// "<kind> (2- <name>)" when Windows numbered it: it does when another device, even one long unplugged,
+/// had the same name.
 pub fn virtual_endpoint(devices: proto.Devices, d: proto.VirtualDevice) -> str {
     let list = match d.kind { .Speaker => devices.outputs.view_of(), .Mic => devices.inputs.view_of() }
     for x in list { if x.is_relay && x.name.ends_with(" (${d.name})") { return x.key.clone() } }
+    for x in list { if x.is_relay && numbered_name(x.name, d.name) { return x.key.clone() } }
     ""
+}
+
+/// Whether `full` ends with " (<digits>- <name>)".
+pub fn numbered_name(full: str, name: str) -> bool {
+    let tail = "- ${name})"
+    if !full.ends_with(tail) { return false }
+    let i = full.len() - tail.len()
+    let digits: u64 = 0
+    while i > 0 && full.byte(i - 1) >= '0' && full.byte(i - 1) <= '9' { i -= 1; digits += 1 }
+    digits > 0 && i >= 2 && full.byte(i - 1) == '(' && full.byte(i - 2) == ' '
 }
 
 /// What the devices' kinds are called in messages.
@@ -95,10 +107,8 @@ priv fn kind_words(kind: proto.VirtualKind) -> str { match kind { .Speaker => "v
 
 pub fn Engine.has_virtual(e: Engine, kind: proto.VirtualKind, index: u8) -> bool { virtual_name(e.cfg.virtuals(), kind, index).is_some() }
 
-pub fn Engine.add_virtual(mut e: Engine, kind: proto.VirtualKind, name: str) needs { video.Os, win.Opened, std.Unsafe, std.Log } {
+pub fn Engine.add_virtual(mut e: Engine, kind: proto.VirtualKind, name: str) needs { video.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
     let list = e.cfg.virtuals()
-    let count: u64 = 0
-    for d in list { if d.kind == kind { count += 1 } }
     let in_use = e.virtual_users(kind)
     let .Some(index) = free_virtual_index(list, kind, in_use) else {
         e.notice("Relay can have up to ${MOST_VIRTUAL} ${kind_words(kind)}.", true)
@@ -109,6 +119,18 @@ pub fn Engine.add_virtual(mut e: Engine, kind: proto.VirtualKind, name: str) nee
     e.cfg.virtual_devices = .Some(list)
     std.Log.log(.Info, "virtual", "added '${fitted}'")
     e.virtuals_changed(kind, index)
+    // Ready to use: a strip with the new speaker's sound, or a bus into the new microphone.
+    if !index_in(in_use, index) {
+        match kind {
+            .Speaker => e.handle(.AddStrip { source: .Virtual { index } })
+            .Mic => e.handle(.AddBus { sink: .VirtualMic { index } })
+        }
+    }
+}
+
+priv fn index_in(list: [u8], index: u8) -> bool {
+    for x in list { if x == index { return true } }
+    false
 }
 
 pub fn Engine.rename_virtual(mut e: Engine, kind: proto.VirtualKind, index: u8, name: str) needs { video.Os, win.Opened, std.Unsafe, std.Log } {
@@ -133,11 +155,10 @@ pub fn Engine.rename_virtual(mut e: Engine, kind: proto.VirtualKind, index: u8, 
 
 pub fn Engine.remove_virtual(mut e: Engine, kind: proto.VirtualKind, index: u8) needs { video.Os, win.Opened, std.Unsafe, std.Log } {
     let list = e.cfg.virtuals()
-    let before = list.len()
+    let .Some(name) = virtual_name(list, kind, index) else { return }
     list.retain { d => !(d.kind == kind && d.index == index) }
-    if list.len() == before { return }
     e.cfg.virtual_devices = .Some(list)
-    std.Log.log(.Info, "virtual", "removed ${kind_words(kind)} ${index}")
+    std.Log.log(.Info, "virtual", "removed '${name}'")
     e.virtuals_changed(kind, index)
 }
 
@@ -305,10 +326,13 @@ test "names are trimmed, cut, defaulted and kept apart" {
     let list = default_virtuals()
     assert fit_virtual_name(list, .Speaker, 1, "  Game ") == "Game"
     assert fit_virtual_name(list, .Speaker, 1, "") == "Relay Speakers 2"
+    assert fit_virtual_name(list, .Speaker, 3, "") == "Relay Speakers 2"
+    assert fit_virtual_name([], .Mic, 2, "") == "Relay Mic"
     assert fit_virtual_name(list, .Speaker, 1, "relay speakers") == "relay speakers 2"
-    // A speaker and a microphone may share a name; a device keeps its own.
-    assert fit_virtual_name(list, .Mic, 1, "Relay Speakers") == "Relay Speakers"
+    // No two devices share a name, of either kind; a device keeps its own.
+    assert fit_virtual_name(list, .Mic, 1, "Relay Speakers") == "Relay Speakers 2"
     assert fit_virtual_name(list, .Speaker, 0, "Relay Speakers") == "Relay Speakers"
+    assert fit_virtual_name(list, .Speaker, 1, "Relay") == "Relay 2"
     let long = fit_virtual_name(list, .Mic, 1, std.text.repeat("é", 40))
     assert long.len() <= 48 && long.len() % 2 == 0
 }
@@ -336,4 +360,8 @@ test "a device's endpoint is found by its name in brackets" {
     assert virtual_endpoint(devices, proto.VirtualDevice { kind: .Speaker, index: 1, name: "Game" }) == "g"
     assert virtual_endpoint(devices, proto.VirtualDevice { kind: .Mic, index: 0, name: "Relay Mic" }) == "m"
     assert virtual_endpoint(devices, proto.VirtualDevice { kind: .Speaker, index: 0, name: "Relay Mic" }) == ""
+    assert numbered_name("Speakers (2- Relay Speakers)", "Relay Speakers")
+    assert numbered_name("Speakers (12- Game)", "Game") && !numbered_name("Speakers (Game)", "Game") && !numbered_name("Speakers (x2- Game)", "Game")
+    let numbered = proto.Devices { outputs: [proto.DeviceInfo { key: "n", name: "Speakers (2- Game)", is_relay: true }] }
+    assert virtual_endpoint(numbered, proto.VirtualDevice { kind: .Speaker, index: 1, name: "Game" }) == "n"
 }
