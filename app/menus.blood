@@ -2,10 +2,34 @@
 /// bus can feed, and the videos that can be shared.
 namespace app
 
-/// A menu line. A heading is a grey line over the items under it, and does nothing.
-pub struct Item { pub label: str, pub msg: Msg, pub danger: bool = false, pub heading: bool = false }
+/// A menu line. A heading is a grey line over the items under it, and does nothing; an empty one
+/// is a rule. `detail` follows the label in grey, `tip` shows beside the menu while the pointer
+/// rests on the line, and `on` marks what is chosen now.
+pub struct Item {
+    pub label: str
+    pub msg: Msg
+    pub danger: bool = false
+    pub heading: bool = false
+    pub detail: str = ""
+    pub tip: str = ""
+    pub on: bool = false
+    /// A heading's picture; the lines under it are set in to its text.
+    pub icon: Option<Icon> = .None
+}
 
 priv fn heading(text: str) -> Item { Item { label: text.clone(), msg: .CloseMenu, heading: true } }
+
+priv fn heading_with(text: str, icon: Icon, tip: str) -> Item { Item { label: text.clone(), msg: .CloseMenu, heading: true, icon: .Some(icon), tip: tip.clone() } }
+
+/// "Speakers (Realtek Audio)" as "Speakers" and "Realtek Audio", as Windows builds its names.
+pub fn split_name(name: str) -> (str, str) {
+    if !name.ends_with(")") { return (name.clone(), "") }
+    let at: Option<u64> = try { .Some(name.find(" (")?) } catch { std.NotFound {} => .None }
+    match at {
+        .Some(i) => if i > 0 { (name[0..i].clone(), name[i + 2..name.len() - 1].clone()) } else { (name.clone(), "") }
+        .None => (name.clone(), "")
+    }
+}
 
 /// What Windows calls Relay's virtual speaker `index`, what apps play to: "Speakers (Relay Speakers)".
 pub fn speaker_name(s: State, index: u8) -> str { windows_name(s, .Speaker, index) }
@@ -50,17 +74,22 @@ priv fn sink_used(s: State, sink: proto.Sink) -> bool {
     false
 }
 
-/// Adds a line that adds a strip or bus, unless `skip`.
-priv fn offer(mut out: Vec<Item>, label: str, move msg: Msg, skip: bool) {
-    if !skip { out.push(Item { label: label.clone(), msg }) }
+/// Adds a line that adds a strip or bus, unless `skip`: a device's name split as Windows builds it.
+priv fn offer(mut out: Vec<Item>, name: str, tip: str, move msg: Msg, skip: bool) {
+    if skip { return }
+    let (label, detail) = split_name(name)
+    out.push(Item { label, detail, tip: tip.clone(), msg })
 }
 
-/// Puts `part` under its heading, when there is anything in it.
-priv fn section(mut out: Vec<Item>, title: str, move part: Vec<Item>) {
+/// Puts `part` under `head`, when there is anything in it.
+priv fn section(mut out: Vec<Item>, move head: Option<Item>, move part: Vec<Item>) {
     if part.is_empty() { return }
-    if title.len() > 0 { out.push(heading(title)) }
+    if move head is .Some(h) { out.push(h) }
     for it in move part { out.push(it) }
 }
+
+/// A group's heading in the menus, with its picture.
+pub fn group_heading(g: Group) -> Item { heading_with(group_title(g), group_icon(g), "") }
 
 /// The sources that fit group `g`, as items that add a strip, under headings. Ones a strip
 /// already takes are left out when `fresh`.
@@ -71,35 +100,37 @@ pub fn sources_for(s: State, g: Group, fresh: bool) -> Vec<Item> {
         .Mics => for d in e.devices.inputs {
             if d.is_relay { continue }
             let src = proto.Source.Device { key: d.key.clone(), name: d.name.clone() }
-            offer(mut out, d.name, .Cmd { command: .AddStrip { source: src.clone() } }, fresh && source_used(s, src))
+            offer(mut out, d.name, "", .Cmd { command: .AddStrip { source: src.clone() } }, fresh && source_used(s, src))
         }
         .Computer => {
             let relay: Vec<Item> = []
             for i in virtual_indexes(s, .Speaker) {
                 let src = proto.Source.Virtual { index: i }
-                offer(mut relay, speaker_name(s, i), .Cmd { command: .AddStrip { source: src.clone() } }, fresh && source_used(s, src))
+                let short = if virtual_device(s, .Speaker, i) is .Some(d) { d.name.clone() } else { speaker_name(s, i) }
+                offer(mut relay, short, "What apps play to ${speaker_name(s, i)}. Choose it as the speaker in an app, or in ${proto.os_name()}.", .Cmd { command: .AddStrip { source: src.clone() } }, fresh && source_used(s, src))
             }
             for it in move new_virtual(s, g) { relay.push(it) }
-            section(mut out, "What apps play to Relay", relay)
+            section(mut out, .Some(heading_with("Apps playing to Relay", .Speaker, "")), relay)
             let apps: Vec<Item> = []
             for a in e.apps {
                 let src = proto.Source.App { process: a.process.clone() }
-                offer(mut apps, a.name, .Cmd { command: .AddStrip { source: src.clone() } }, fresh && source_used(s, src))
+                offer(mut apps, a.name, "Only ${a.name}'s sound, wherever it plays", .Cmd { command: .AddStrip { source: src.clone() } }, fresh && source_used(s, src))
             }
-            section(mut out, "One app", apps)
+            section(mut out, .Some(heading_with("One app", .App, "")), apps)
             let outs: Vec<Item> = []
             for d in e.devices.outputs {
                 if d.is_relay { continue }
                 let src = proto.Source.Loopback { key: d.key.clone(), name: d.name.clone() }
-                offer(mut outs, d.name, .Cmd { command: .AddStrip { source: src.clone() } }, fresh && source_used(s, src))
+                offer(mut outs, d.name, "Everything ${d.name} plays, as you hear it", .Cmd { command: .AddStrip { source: src.clone() } }, fresh && source_used(s, src))
             }
-            section(mut out, "Everything playing on", outs)
+            section(mut out, .Some(heading_with("Everything on a device", .Computer, "")), outs)
         }
         .FromNet => for p in e.network.peers {
             for st in p.incoming {
                 if st.kind != .Audio { continue }
                 let src = proto.Source.Network { peer: p.id.clone(), stream: st.id }
-                offer(mut out, "${p.name} · ${st.name}", .Cmd { command: .AddStrip { source: src.clone() } }, fresh && source_used(s, src))
+                if fresh && source_used(s, src) { continue }
+                out.push(Item { label: p.name.clone(), detail: st.name.clone(), tip: "What ${p.name} sends", msg: .Cmd { command: .AddStrip { source: src.clone() } } })
             }
         }
         _ => {}
@@ -115,19 +146,20 @@ pub fn sinks_for(s: State, g: Group, fresh: bool) -> Vec<Item> {
         .YouHear => for d in e.devices.outputs {
             if d.is_relay { continue }
             let sink = proto.Sink.Device { key: d.key.clone(), name: d.name.clone() }
-            offer(mut out, d.name, .Cmd { command: .AddBus { sink: sink.clone() } }, fresh && sink_used(s, sink))
+            offer(mut out, d.name, "", .Cmd { command: .AddBus { sink: sink.clone() } }, fresh && sink_used(s, sink))
         }
         .AppsHear => {
             for i in virtual_indexes(s, .Mic) {
                 let sink = proto.Sink.VirtualMic { index: i }
-                offer(mut out, mic_name(s, i), .Cmd { command: .AddBus { sink: sink.clone() } }, fresh && sink_used(s, sink))
+                let short = if virtual_device(s, .Mic, i) is .Some(d) { d.name.clone() } else { mic_name(s, i) }
+                offer(mut out, short, "Apps hear it when they use ${mic_name(s, i)} as their microphone", .Cmd { command: .AddBus { sink: sink.clone() } }, fresh && sink_used(s, sink))
             }
             for it in move new_virtual(s, g) { out.push(it) }
         }
         .ToNet => for p in e.network.peers {
             if !is_live(p.state) { continue }
             let sink = proto.Sink.Network { peer: p.id.clone() }
-            offer(mut out, p.name, .Cmd { command: .AddBus { sink: sink.clone() } }, fresh && sink_used(s, sink))
+            offer(mut out, p.name, "${p.name} hears it", .Cmd { command: .AddBus { sink: sink.clone() } }, fresh && sink_used(s, sink))
         }
         _ => {}
     }
@@ -144,7 +176,8 @@ priv fn new_virtual(s: State, g: Group) -> Vec<Item> {
     }
     if virtual_indexes(s, kind).len() >= s.engine.virtual_audio.most.to_u64() { return [] }
     let label = if kind == .Speaker { "New virtual speaker" } else { "New virtual mic" }
-    [Item { label, msg: .Cmd { command: .AddVirtualDevice { kind, name: "" } } }]
+    let tip = if kind == .Speaker { "Another speaker in ${proto.os_name()}, for apps you want to mix apart" } else { "Another microphone in ${proto.os_name()}, for a mix of its own" }
+    [Item { label: "+ ${label}", tip, msg: .Cmd { command: .AddVirtualDevice { kind, name: "" } } }]
 }
 
 /// For a strip or bus on one of Relay's virtual devices: renaming and removing the device itself.
@@ -172,15 +205,17 @@ pub fn menu_items(s: State, kind: MenuKind) -> Vec<Item> {
     let items: Vec<Item> = []
     match kind {
         .StripSource { id } => {
+            let now = if s.strip_at(id) is .Some(i) { s.engine.mixer.strips[i].source.clone() } else { proto.Source.None }
             for g in [Group.Mics, Group.Computer, Group.FromNet] {
                 let part: Vec<Item> = []
                 for it in move sources_for(s, g, false) {
                     // Turns "add a strip" into "change this strip"; making a new device has no place here.
+                    let on = match it.msg { .Cmd { command: .AddStrip { source } } => source == now, _ => false }
                     let msg: Msg = match it.msg { .Cmd { command: .AddStrip { source } } => .Cmd { command: .SetStripSource { id, source: source.clone() } }, _ => .CloseMenu }
-                    if it.heading || !(msg is .CloseMenu) { part.push(Item { label: it.label.clone(), msg, heading: it.heading }) }
+                    if it.heading || !(msg is .CloseMenu) { part.push(Item { label: it.label.clone(), detail: it.detail.clone(), tip: it.tip.clone(), icon: it.icon, msg, heading: it.heading, on }) }
                 }
                 // Computer sound brings headings of its own.
-                section(mut items, if g == .Computer { "" } else { group_title(g) }, part)
+                section(mut items, if g == .Computer { .None } else { .Some(group_heading(g)) }, part)
             }
             items.push(heading(""))
             items.push(Item { label: "Rename", msg: .StartRename { what: .Strip { id } } })
@@ -188,13 +223,15 @@ pub fn menu_items(s: State, kind: MenuKind) -> Vec<Item> {
             if s.strip_at(id) is .Some(i) { if s.engine.mixer.strips[i].source is .Virtual { index } { virtual_items(mut items, s, .Speaker, index) } }
         }
         .BusSink { id } => {
+            let now = if s.bus_at(id) is .Some(i) { s.engine.mixer.buses[i].sink.clone() } else { proto.Sink.None }
             for g in [Group.YouHear, Group.AppsHear, Group.ToNet] {
                 let part: Vec<Item> = []
                 for it in move sinks_for(s, g, false) {
+                    let on = match it.msg { .Cmd { command: .AddBus { sink } } => sink == now, _ => false }
                     let msg: Msg = match it.msg { .Cmd { command: .AddBus { sink } } => .Cmd { command: .SetBusSink { id, sink: sink.clone() } }, _ => .CloseMenu }
-                    if !(msg is .CloseMenu) { part.push(Item { label: it.label.clone(), msg }) }
+                    if !(msg is .CloseMenu) { part.push(Item { label: it.label.clone(), detail: it.detail.clone(), tip: it.tip.clone(), msg, on }) }
                 }
-                section(mut items, group_title(g), part)
+                section(mut items, .Some(group_heading(g)), part)
             }
             items.push(heading(""))
             items.push(Item { label: "Rename", msg: .StartRename { what: .Bus { id } } })
@@ -208,6 +245,7 @@ pub fn menu_items(s: State, kind: MenuKind) -> Vec<Item> {
             let command = proto.Command.StartVideo { source: src.key.clone(), peer: peer.clone(), with_audio: src.kind != .Camera }
             items.push(Item { label: "${what}: ${src.name}", msg: .Cmd { command } })
         }
+        .Apps { .. } => {}
     }
     items
 }

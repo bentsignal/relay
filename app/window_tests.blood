@@ -136,11 +136,11 @@ test "a group's + offers only what fits it and isn't there yet" {
         // where they fit, and only once. New virtual devices can be made.
         assert !can_add(s, .Mics)
         let outs = add_choices(s, .YouHear)
-        assert outs.len() == 1 && outs[0].label == "S2719DGF (NVIDIA High Definition Audio)"
+        assert outs.len() == 1 && outs[0].label == "S2719DGF" && outs[0].detail == "NVIDIA High Definition Audio"
         let hear = add_choices(s, .AppsHear)
-        assert hear.len() == 1 && hear[0].label == "New virtual mic"
+        assert hear.len() == 1 && hear[0].label == "+ New virtual mic"
         let computer = add_choices(s, .Computer)
-        assert computer[0].heading && computer[0].label == "What apps play to Relay" && computer[1].label == "New virtual speaker"
+        assert computer[0].heading && computer[0].label == "Apps playing to Relay" && computer[1].label == "+ New virtual speaker"
         assert computer[2].heading && computer[2].label == "One app" && computer[3].label == "Spotify"
     }
 }

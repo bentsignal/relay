@@ -112,6 +112,22 @@ pub struct AppInfo {
     pub name: str
 }
 
+/// A program's own volume on an output that a Computer sound input records, as Windows' volume
+/// mixer shows it. Empty on macOS, which has no volume per program.
+@derive(Eq, std.Json)
+pub struct AppVolume {
+    /// The output's endpoint.
+    pub key: str
+    /// The program's file name, such as `Spotify.exe`.
+    pub process: str
+    pub name: str
+    /// From 0 to 100.
+    pub percent: f32 = 100.0
+    pub muted: bool = false
+    /// Playing now, rather than only holding its sound open.
+    pub playing: bool = false
+}
+
 @derive(Eq, std.Json)
 pub enum VirtualAudioState {
     Unknown
@@ -360,6 +376,8 @@ pub struct EngineState {
     pub engine: EngineHealth = EngineHealth {}
     pub mic_setup: MicSetup = MicSetup {}
     pub levels: LevelCheck = LevelCheck {}
+    /// The programs playing on the outputs Computer sound inputs record, while a window is open.
+    pub app_volumes: Vec<AppVolume> = []
 }
 
 @derive(Copy, Eq, std.Json)
@@ -477,6 +495,11 @@ pub enum Command {
 
     /// Stops the engine: Relay quits, and its virtual devices go away.
     Quit
+
+    /// Sets a program's own volume, from 0 to 100, on output `key`, or with `key` empty on every
+    /// output in `EngineState.app_volumes`. It unmutes the program.
+    SetAppVolume { key: str, process: str, percent: f32 }
+    SetAppMute { key: str, process: str, mute: bool }
 }
 
 /// What the window sends.

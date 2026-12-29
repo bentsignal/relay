@@ -115,6 +115,7 @@ priv fn serve(a: Args, verb: str, mut s: Session) needs { win.Os, std.sys.Net, s
     if verb == "mic" { return mic(a, mut s)? }
     if verb == "levels" || verb == "level" { return levels(a, mut s)? }
     if verb == "volume" { return volume(a, mut s)? }
+    if verb == "apps" || verb == "app" { return apps(a, mut s)? }
     if verb == "play" { return play(a, mut s)? }
     if verb == "send" { return send_json(a, mut s)? }
     if verb == "quit" {

@@ -78,9 +78,9 @@ test "menus offer new virtual devices, and renaming and removing the one a strip
         ] }
     })
     let computer = labels_of(menu_items(s, .AddTo { group: .Computer }))
-    assert computer.contains("New virtual speaker")
+    assert computer.contains("+ New virtual speaker")
     // Two mics already, the most there may be.
-    assert !labels_of(menu_items(s, .AddTo { group: .AppsHear })).contains("New virtual mic")
+    assert !labels_of(menu_items(s, .AddTo { group: .AppsHear })).contains("+ New virtual mic")
     assert speaker_name(s, 0) == "Speakers (Relay Speakers)" && mic_name(s, 1) == (if std.os.target() is .MacOs { "Chat" } else { "Microphone (Chat)" })
     let strip = menu_items(s, .StripSource { id: 1 })
     let found = false
@@ -89,8 +89,9 @@ test "menus offer new virtual devices, and renaming and removing the one a strip
     }
     assert found
     assert labels_of(menu_items(s, .BusSink { id: 2 })).contains("Remove this virtual mic")
-    // Changing what a strip takes doesn't offer making a device.
-    assert !labels_of(strip).contains("New virtual speaker")
+    // Changing what a strip takes doesn't offer making a device, and marks what it takes now.
+    assert !labels_of(strip).contains("+ New virtual speaker")
+    assert strip.any({ it => it.on && it.label == "Relay Speakers" })
     s.begin_rename(.Virtual { kind: .Mic, index: 1 })
     assert s.naming is .Some(n) && n.text == "Chat"
 }
@@ -99,4 +100,36 @@ priv fn labels_of(items: [Item]) -> Vec<str> {
     let out: Vec<str> = []
     for it in items { out.push(it.label.clone()) }
     out
+}
+
+test "device names split as Windows builds them" {
+    assert split_name("Speakers (Realtek(R) Audio)") == ("Speakers", "Realtek(R) Audio")
+    assert split_name("S2719DGF (NVIDIA High Definition Audio)") == ("S2719DGF", "NVIDIA High Definition Audio")
+    assert split_name("Headphones") == ("Headphones", "") && split_name("(odd)") == ("(odd)", "")
+}
+
+test "each app's volume: listed under what a strip records, playing first, and changed at once" {
+    let s = State {}
+    s.take_state(proto.EngineState {
+        mixer: proto.MixerConfig { strips: [proto.Strip { id: 1, name: "Computer sound", source: .Virtual { index: 0 } }, proto.Strip { id: 2, name: "Mic", source: .Device { key: "m", name: "Mic" } }] }
+        virtual_audio: proto.VirtualAudio { state: .Ready, devices: [proto.VirtualDevice { kind: .Speaker, index: 0, name: "Relay Speakers", key: "o" }] }
+        app_volumes: [
+            proto.AppVolume { key: "o", process: "Zed.exe", name: "Zed", percent: 40.0 }
+            proto.AppVolume { key: "o", process: "Spotify.exe", name: "Spotify", percent: 80.0, playing: true }
+            proto.AppVolume { key: "other", process: "Game.exe", name: "Game" }
+        ]
+    })
+    let list = apps_on(s, strip_key(s, s.engine.mixer.strips[0].source))
+    assert list.len() == 2 && list[0].name == "Spotify" && list[1].name == "Zed"
+    assert strip_key(s, s.engine.mixer.strips[1].source) == "" && apps_label(1) == "1 app" && apps_label(3) == "3 apps"
+    s.apply(.SetAppMute { key: "o", process: "Zed.exe", mute: true })
+    assert s.engine.app_volumes[0].muted
+    s.apply(.SetAppVolume { key: "o", process: "Zed.exe", percent: 55.0 })
+    assert s.engine.app_volumes[0].percent == 55.0 && !s.engine.app_volumes[0].muted
+    // While its slider is dragged, a state from the engine keeps what the user set.
+    s.apps_ui.drag = .Some(AppDrag { key: "o", process: "Zed.exe" })
+    let n = s.engine.clone()
+    n.app_volumes[0].percent = 40.0
+    s.take_state(n)
+    assert s.engine.app_volumes[0].percent == 55.0
 }

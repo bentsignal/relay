@@ -2,7 +2,7 @@
 /// the `proto.EngineState` in that JSON file, with levels that move. `RELAY_DEMO_VIEW` opens parts
 /// of the window, with or without a demo state, comma separated: `settings`, `network`, `status`, `lost`, `lost:fresh`,
 /// `tip:<text>`, `fx:strip:<id>`, `fx:bus:<id>`, `menu:add:<group>` (`mics`, `computer`, `from-net`,
-/// `you-hear`, `apps-hear`, `to-net`), `menu:strip:<id>`, `menu:bus:<id>`, `menu:share:<peer>`,
+/// `you-hear`, `apps-hear`, `to-net`), `menu:strip:<id>`, `menu:bus:<id>`, `menu:apps:<strip id>`, `menu:share:<peer>`,
 /// `peer:<id>`, `rename:device`, `rename:strip:<id>`, `rename:virtual:<speaker|mic>:<index>`,
 /// `notice:<text>`, `error:<text>`, `sound:<what>` (see `sounddemo.blood`) and `scroll:<cards>`.
 /// `RELAY_DEMO_LOG=<file>` collects the commands the window sends, one JSON line each.
@@ -55,7 +55,7 @@ priv fn State.open_demo(mut s: State, part: str) {
         s.begin_rename(if arg == "strip" { Naming.Strip { id } } else if arg == "bus" { Naming.Bus { id } } else if arg == "virtual" { Naming.Virtual { kind, index } } else { Naming.Device })
     }
     else if what == "menu" {
-        let kind = if arg == "add" { MenuKind.AddTo { group: demo_group(bits) } } else if arg == "strip" { MenuKind.StripSource { id } } else if arg == "bus" { MenuKind.BusSink { id } } else { MenuKind.ShareVideo { peer: if bits.len() > 2 { bits[2].clone() } else { "" } } }
+        let kind = if arg == "add" { MenuKind.AddTo { group: demo_group(bits) } } else if arg == "strip" { MenuKind.StripSource { id } } else if arg == "bus" { MenuKind.BusSink { id } } else if arg == "apps" { MenuKind.Apps { strip: id } } else { MenuKind.ShareVideo { peer: if bits.len() > 2 { bits[2].clone() } else { "" } } }
         s.menu = .Some(Menu { kind, x: 180.0, y: 130.0 })
     }
 }

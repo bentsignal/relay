@@ -148,6 +148,18 @@ relayctl volume Speakers 40              # Windows' volume for a sound device, 0
 relayctl play Speakers voice.wav         # plays a WAV file on an output
 ```
 
+## Programs' volumes
+
+The programs playing on what Computer sound records (Relay's virtual speakers, or an output it loops back),
+with their own volume as Windows' volume mixer shows it. The window shows them under "N apps" on a Computer
+sound input. macOS has no volume per program, so the list is empty there.
+
+```sh
+relayctl apps [--json]                   # each program, its volume, whether it plays, and on which output
+relayctl apps volume Spotify 40          # 0 to 100; also unmutes it. Spotify.exe works too
+relayctl apps mute Spotify               # or: relayctl apps unmute Spotify, relayctl apps mute Spotify off
+```
+
 ## Other computers and video
 
 ```sh

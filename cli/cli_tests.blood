@@ -116,3 +116,19 @@ test "answers and takes are typed plainly" {
     assert take_of("room")? == proto.Take.Room && take_of("LOUD")? == proto.Take.Loud
     assert (try { let _ = answer_of("meh")?; 0u8 } catch { Failed { code, .. } => code }) == 2
 }
+
+test "programs are found by file name or name, once each" {
+    let list: Vec<proto.AppVolume> = [
+        proto.AppVolume { key: "{out1}", process: "Spotify.exe", name: "Spotify", percent: 80.0, playing: true }
+        proto.AppVolume { key: "{out2}", process: "spotify.exe", name: "Spotify", percent: 80.0 }
+        proto.AppVolume { key: "{out1}", process: "Discord.exe", name: "Discord", muted: true }
+    ]
+    assert find_app(list, "spotify")?.process == "Spotify.exe" && find_app(list, "Discord.exe")?.name == "Discord"
+    assert find_app(list, "disc")?.process == "Discord.exe"
+    assert (try { let _ = find_app(list, "Chrome")?; 0u8 } catch { Failed { code, .. } => code }) == 2
+    let e = sample()
+    e.app_volumes = list.clone()
+    let lines = app_lines(e)
+    assert lines[0] == "Spotify  80 %  playing  on S2719DGF (NVIDIA High Definition Audio)  (Spotify.exe)"
+    assert lines[2] == "Discord  muted  on S2719DGF (NVIDIA High Definition Audio)  (Discord.exe)"
+}

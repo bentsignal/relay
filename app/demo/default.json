@@ -29,5 +29,10 @@
   "network": { "this_id": "3f9a1c07b2e4", "this_name": "Studio PC", "enabled": true, "port": 47100 },
   "video": { "camera_supported": true },
   "update": { "channel": "Stable", "current": "0.3.0", "state": "UpToDate" },
-  "engine": { "cpu_pct": 0.6, "block_ms": 10.0, "overruns": 0, "uptime_s": 4210 }
+  "engine": { "cpu_pct": 0.6, "block_ms": 10.0, "overruns": 0, "uptime_s": 4210 },
+  "app_volumes": [
+    { "key": "{relay-out}", "process": "Spotify.exe", "name": "Spotify", "percent": 80, "playing": true },
+    { "key": "{relay-out}", "process": "firefox.exe", "name": "Firefox", "percent": 100, "playing": true },
+    { "key": "{relay-out}", "process": "Discord.exe", "name": "Discord", "percent": 65, "muted": true }
+  ]
 }

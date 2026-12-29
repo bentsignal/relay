@@ -73,6 +73,8 @@ pub struct AppVolume {
     pub name: str
     pub scalar: f32 = 1.0
     pub muted: bool = false
+    /// Playing right now rather than only holding a session open.
+    pub playing: bool = false
 }
 
 /// The programs with a sound session on endpoint `key`, and their volumes. Each program once, by
@@ -82,7 +84,7 @@ pub fn app_volumes(key: str) -> Vec<AppVolume> needs { Os, std.Unsafe } {
     let found: Vec<AppVolume> = []
     let procs = processes()
     let me = Api.process_id()
-    let _ = sessions_of(key) { pid, volume =>
+    let _ = sessions_of(key) { pid, volume, active =>
         if pid != 0 && pid != me {
             let m = zalloc(16)
             let _ = Call.i1(method(volume, ISimpleAudioVolume_GetMasterVolume), volume, m)
@@ -99,8 +101,9 @@ pub fn app_volumes(key: str) -> Vec<AppVolume> needs { Os, std.Unsafe } {
                     .Some(j) => {
                         if scalar < found[j].scalar { found[j].scalar = scalar }
                         if muted { found[j].muted = true }
+                        if active { found[j].playing = true }
                     }
-                    .None => found.push(AppVolume { pid, process: exe.clone(), name: pretty_app_name(exe), scalar, muted })
+                    .None => found.push(AppVolume { pid, process: exe.clone(), name: pretty_app_name(exe), scalar, muted, playing: active })
                 }
             }
         }
@@ -113,7 +116,7 @@ pub fn app_volumes(key: str) -> Vec<AppVolume> needs { Os, std.Unsafe } {
 pub fn set_app_volume(key: str, process: str, scalar: f32) needs { Os, std.Unsafe } {
     if std.os.target() is .MacOs { return }
     let procs = processes()
-    let _ = sessions_of(key) { pid, volume =>
+    let _ = sessions_of(key) { pid, volume, _ =>
         let is_it = match procs.find_index({ p => p.pid == pid }) {
             .Some(at) => std.text.eq_ignore_ascii_case(procs[at].exe, process)
             .None => false
@@ -126,9 +129,23 @@ pub fn set_app_volume(key: str, process: str, scalar: f32) needs { Os, std.Unsaf
     }
 }
 
-/// Calls `each` with the process and volume control of every live session on endpoint `key`, until
-/// it returns true. False when the device can't be read.
-priv fn sessions_of(key: str, each: (u32, u64) -> bool) -> bool needs { Os, std.Unsafe } {
+/// Mutes or unmutes every session program `process` has on endpoint `key`.
+pub fn set_app_muted(key: str, process: str, muted: bool) needs { Os, std.Unsafe } {
+    if std.os.target() is .MacOs { return }
+    let procs = processes()
+    let _ = sessions_of(key) { pid, volume, _ =>
+        let is_it = match procs.find_index({ p => p.pid == pid }) {
+            .Some(at) => std.text.eq_ignore_ascii_case(procs[at].exe, process)
+            .None => false
+        }
+        if is_it { let _ = Call.i2(method(volume, ISimpleAudioVolume_SetMute), volume, if muted { 1 } else { 0 }, 0) }
+        false
+    }
+}
+
+/// Calls `each` with the process, volume control and whether it plays, of every live session on
+/// endpoint `key`, until it returns true. False when the device can't be read.
+priv fn sessions_of(key: str, each: (u32, u64, bool) -> bool) -> bool needs { Os, std.Unsafe } {
     let all = try { enumerator()? } catch { Error { .. } => return false }
     defer release(all)
     let device = try { find_device(all, key)? } catch { Error { .. } => return false }
@@ -152,8 +169,8 @@ priv fn sessions_of(key: str, each: (u32, u64) -> bool) -> bool needs { Os, std.
         let pid: u64 = 0
         if more != 0 { let _ = Call.out1(method(more, IAudioSessionControl2_GetProcessId), more, mut pid) }
         release(more)
-        // AudioSessionStateExpired
-        let stop = state & 0xffff_ffff != 2 && volume != 0 && each((pid & 0xffff_ffff).to_u32(), volume)
+        // AudioSessionStateExpired; AudioSessionStateActive
+        let stop = state & 0xffff_ffff != 2 && volume != 0 && each((pid & 0xffff_ffff).to_u32(), volume, state & 0xffff_ffff == 1)
         release(volume)
         if stop { return true }
     }

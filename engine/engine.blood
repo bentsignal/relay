@@ -46,6 +46,8 @@ pub linear struct Engine {
     priv buses: Vec<PortRt>
     pub devices: proto.Devices
     pub apps: Vec<proto.AppInfo> = []
+    /// Programs' volumes on what Computer sound records (`appvolumes.blood`).
+    pub app_volumes: Vec<proto.AppVolume> = []
     priv watcher: Option<win.Watcher>
     priv heard: u32 = 0
     priv jobs: std.sync.Sink<Job>
@@ -558,6 +560,7 @@ pub fn Engine.handle(mut e: Engine, cmd: proto.Command) needs { video.Os, win.Op
             if !on { e.restore_hardware_defaults() }
             e.changed()
         }
+        .SetAppVolume { .. } | .SetAppMute { .. } => e.app_volume_command(cmd)
         .CheckForUpdates | .ApplyUpdate | .SetOfferBuilds { .. } | .ListBuilds | .SwitchBuild { .. } => e.on_update_command(cmd)
         .SetDeviceName { name } => {
             let n = name.trim().clone()
@@ -680,6 +683,7 @@ pub fn Engine.tick(mut e: Engine) needs { video.Os, win.Opened, std.Unsafe, std.
             e.dirty = true
         }
     }
+    if e.ticks % 2 == 1 && e.windows > 0 { e.poll_app_volumes() }
     // The mixer's load.
     let m = e.graph.meters()
     let (cycles, busy) = std.sync.Shared.with(m) { b => (b.cycles.load(.Relaxed), b.busy_ns.load(.Relaxed)) }
@@ -874,6 +878,7 @@ pub fn Engine.state(e: Engine) -> proto.EngineState needs { video.Os } {
         }
         mic_setup: e.tuner.mic.clone()
         levels: e.tuner.levels.clone()
+        app_volumes: e.app_volumes.clone()
     }
 }
 

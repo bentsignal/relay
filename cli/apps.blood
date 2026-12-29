@@ -1,0 +1,81 @@
+/// `relayctl apps`: the programs playing on what Computer sound records, and their own volumes, as
+/// Windows' volume mixer sets them.
+namespace relayctl
+
+/// The engine reads the programs about once a second while something is connected, so a fresh
+/// connection may have to wait for the first list.
+priv fn app_list(mut s: Session) -> Vec<proto.AppVolume> needs { std.sys.Net, std.sys.Clock } {
+    if s.state.app_volumes.is_empty() { let _ = s.wait_for(2500, { n => !n.app_volumes.is_empty() }) }
+    s.state.app_volumes.clone()
+}
+
+/// A line per program and output: `Spotify  80 %  playing  on Speakers (Relay Speakers)  Spotify.exe`.
+pub fn app_lines(e: proto.EngineState) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in e.app_volumes {
+        let on = "an output"
+        for d in e.devices.outputs { if d.key == a.key { on = d.name.clone() } }
+        let level = if a.muted { "muted" } else { "${std.text.fmt_f32_fixed(a.percent, 0)} %" }
+        out.push("${a.name}  ${level}${if a.playing { "  playing" } else { "" }}  on ${on}  (${a.process})")
+    }
+    out
+}
+
+/// The program the user means: by file name, with or without `.exe`, or by name.
+pub fn find_app(list: [proto.AppVolume], typed: str) -> proto.AppVolume fails { Failed } {
+    let keys: Vec<str> = []
+    let names: Vec<str> = []
+    let firsts: Vec<u64> = []
+    for i in 0..list.len() {
+        let p = std.text.ascii_lower_str(list[i].process)
+        if keys.contains(p) { continue }
+        keys.push(p)
+        names.push(list[i].name.clone())
+        firsts.push(i)
+    }
+    let t = std.text.ascii_lower_str(typed.trim())
+    let want = if t.ends_with(".exe") { t.clone() } else { "${t}.exe" }
+    for i in 0..keys.len() { if keys[i] == want || keys[i] == t { return list[firsts[i]].clone() } }
+    list[firsts[pick(typed, [], keys, names, "program playing")?]].clone()
+}
+
+pub fn apps(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let what = std.text.ascii_lower_str(a.word(1))
+    let list = app_list(mut s)
+    if what.is_empty() || what == "list" {
+        if a.has("--json") { print_json(std.json.encode(list)); return }
+        if list.is_empty() {
+            out_line(if std.os.target() is .MacOs { "macOS has no volume for each program." } else { "Nothing plays on what Computer sound records." })
+            return
+        }
+        print_lines(app_lines(s.state))
+        return
+    }
+    if what != "volume" && what != "mute" && what != "unmute" { fail Failed { why: "relayctl apps doesn't know \"${what}\". See relayctl help apps.", code: 2 } }
+    if a.words.len() < 3 { fail Failed { why: "Say which program: relayctl apps ${what} Spotify${if what == "volume" { " 40" } else { "" }}", code: 2 } }
+    if what == "volume" {
+        if a.words.len() < 4 { fail Failed { why: "Say a volume from 0 to 100: relayctl apps volume Spotify 40", code: 2 } }
+        let last = a.words[a.words.len() - 1].trim()
+        let typed = if last.ends_with("%") { last[0..last.len() - 1].clone() } else { last.clone() }
+        let percent = try { std.num.parse_f64(typed)?.to_f32() } catch { std.Malformed { .. } => fail Failed { why: "Say the volume from 0 to 100, not \"${typed}\".", code: 2 } }
+        let p = std.f32.round(std.f32.clamp(percent, 0.0, 100.0))
+        let words: Vec<str> = []
+        for i in 2..a.words.len() - 1 { words.push(a.words[i].clone()) }
+        let app = find_app(list, std.text.join(words, " "))?
+        let process = app.process.clone()
+        s.change(.SetAppVolume { key: "", process: process.clone(), percent: p }, "the volume changed", { n => n.app_volumes.any({ x => std.text.eq_ignore_ascii_case(x.process, process) && std.f32.abs(x.percent - p) < 1.0 && !x.muted }) })?
+        out_line("${app.name} plays at ${std.text.fmt_f32_fixed(p, 0)} %.")
+        return
+    }
+    // `mute Spotify off`: a last word of on or off says which.
+    let last = std.text.ascii_lower_str(a.words[a.words.len() - 1])
+    let said = what == "mute" && a.words.len() > 3 && (last == "on" || last == "off")
+    let on = if what == "unmute" { false } else if said { last == "on" } else { true }
+    let words: Vec<str> = []
+    for i in 2..a.words.len() - (if said { 1 } else { 0 }) { words.push(a.words[i].clone()) }
+    let typed = std.text.join(words, " ")
+    let app = find_app(list, typed)?
+    let process = app.process.clone()
+    s.change(.SetAppMute { key: "", process: process.clone(), mute: on }, "the mute changed", { n => n.app_volumes.any({ x => std.text.eq_ignore_ascii_case(x.process, process) && x.muted == on }) })?
+    out_line("${app.name} is ${if on { "muted" } else { "unmuted" }}.")
+}

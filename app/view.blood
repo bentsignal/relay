@@ -23,7 +23,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         if s.menu is .Some(m) { menu(s, m, w, h, mut v) }
         if s.naming is .Some(n) { if n.what == .Device || n.what is .Virtual { .. } { rename(s, n, mut v) } }
         if s.notice.len() > 0 { notice(s, mut v) }
-        if s.tip is .Some(tip) { if tip.shown && s.menu.is_none() { tooltip(s, tip, w, h, mut v) } }
+        if s.tip is .Some(tip) { if tip.shown { tooltip(s, tip, w, h, mut v) } }
     }
 }
 
@@ -226,20 +226,24 @@ pub fn banners(s: State, w: f32, mut v: ui.View<Msg>) -> f32 {
 
 // ---- Overlays ------------------------------------------------------------------------------------
 
-priv const MENU_W: f32 = 290.0
+priv const MENU_W: f32 = 300.0
 priv const MENU_ROW: f32 = 32.0
-priv const MENU_HEAD: f32 = 26.0
-priv const MENU_LINE: f32 = 9.0
-priv const MENU_MAX_H: f32 = 460.0
+/// A heading, with the room above it that sets its group apart.
+priv const MENU_HEAD: f32 = 38.0
+priv const MENU_LINE: f32 = 13.0
+priv const MENU_MAX_H: f32 = 520.0
+/// How far the lines under a heading with a picture are set in, to its text.
+priv const MENU_INDENT: f32 = 32.0
 
-priv fn item_h(it: Item) -> f32 { if !it.heading { MENU_ROW } else if it.label.is_empty() { MENU_LINE } else { MENU_HEAD } }
+priv fn item_h(it: Item, first: bool) -> f32 { if !it.heading { MENU_ROW } else if it.label.is_empty() { MENU_LINE } else if first { MENU_HEAD - 8.0 } else { MENU_HEAD } }
 
 /// A menu by where it was opened. A press anywhere else closes it.
 priv fn menu(s: State, m: Menu, w: f32, h: f32, mut v: ui.View<Msg>) {
+    if m.kind is .Apps { strip } { apps_panel(s, strip, m.x, m.y, w, h, mut v); return }
     let t = s.theme
     let items = menu_items(s, m.kind)
     let full: f32 = 8.0
-    for it in items { full += item_h(it) }
+    for i in 0..items.len() { full += item_h(items[i], i == 0) }
     let panel_h = std.f32.min(full, std.f32.min(MENU_MAX_H, h - 16.0))
     let left = std.f32.clamp(m.x, 8.0, std.f32.max(w - MENU_W - 8.0, 8.0))
     let top = std.f32.clamp(m.y, 8.0, std.f32.max(h - panel_h - 8.0, 8.0))
@@ -251,28 +255,59 @@ priv fn menu(s: State, m: Menu, w: f32, h: f32, mut v: ui.View<Msg>) {
             let panel = v.style(ui.Style { radius: 9.0, bg: .Some(t.card), border_w: 1.0, border: .Some(t.border), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.45 })
             v.col("panel", ui.Box { w: .Fixed(MENU_W), h: .Fixed(panel_h), style: panel }) { mut v =>
                 v.scroll("items", ui.Box { h: .Fill, pad: ui.Insets.all(4.0) }) { mut v =>
-                    for i in 0..items.len() { v.row_ix(i, ui.Box {}) { mut v => menu_row(mut v, items[i], t) } }
+                    let indent = false
+                    for i in 0..items.len() {
+                        let it = items[i]
+                        if it.heading { indent = it.icon.is_some() }
+                        v.row_ix(i, ui.Box {}) { mut v => menu_row(mut v, it, i == 0, indent, t) }
+                    }
                 }
             }
         }
     }
 }
 
-priv fn menu_row(mut v: ui.View<Msg>, it: Item, t: Theme) {
+/// A line of a menu: a heading with its picture, a rule, or something to pick. `indent` sets a
+/// line in under a heading with a picture.
+priv fn menu_row(mut v: ui.View<Msg>, it: Item, first: bool, indent: bool, t: Theme) {
     if it.heading {
         if it.label.is_empty() {
             v.col("line", ui.Box { h: .Fixed(MENU_LINE), justify: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => rule(mut v, "rule", t) }
         } else {
-            v.row("head", ui.Box { h: .Fixed(MENU_HEAD), align: .End, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 4.0 } }) { mut v =>
-                say_fit(mut v, "text", it.label, MENU_W - 28.0, T_SMALL, ui.FACE_SEMIBOLD, t.faint)
+            v.row("head", ui.Box { h: .Fixed(item_h(it, first)), align: .End, gap: 8.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 6.0 } }) { mut v =>
+                if it.icon is .Some(k) { icon(mut v, "icon", k, 14.0, t.muted) }
+                say_fit(mut v, "text", it.label, MENU_W - 50.0, T_LABEL, ui.FACE_SEMIBOLD, t.muted)
             }
         }
         return
     }
-    let f = font(T_LABEL, ui.FACE_REGULAR)
-    let label = fit(mut v, it.label, f, MENU_W - 32.0)
-    let st = v.style(ui.Style { font: f, color: .Some(if it.danger { t.bad } else { t.text }), radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(t.raised), pad: label_pad(MENU_ROW, T_LABEL, 10.0) })
-    v.button_box("item", label, .Fill, .Fixed(MENU_ROW), st, it.msg.clone())
+    let left = if indent { MENU_INDENT } else { 10.0 }
+    let room = MENU_W - 8.0 - left - 10.0 - (if it.on { 22.0 } else { 0.0 })
+    let st = v.style(ui.Style { radius: 6.0, bg: .Some(if it.on { tint(t.accent, 0.12) } else { ui.Color.clear() }), hover_bg: .Some(t.raised) })
+    v.row("item", ui.Box { h: .Fixed(MENU_ROW), align: .Center, gap: 8.0, pad: ui.Insets { left, top: 0.0, right: 10.0, bottom: 0.0 }, style: st }) { mut v =>
+        v.on_click(it.msg.clone())
+        let f = font(T_LABEL, if it.on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+        let label = fit(mut v, it.label, f, room)
+        say(mut v, "label", label, T_LABEL, if it.on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, if it.danger { t.bad } else { t.text })
+        let rest = room - v.measure_text(label, f) - 8.0
+        if it.detail.len() > 0 && rest > 40.0 { say_fit(mut v, "detail", it.detail, rest, T_SMALL, ui.FACE_REGULAR, t.faint) }
+        if it.on {
+            v.space()
+            say(mut v, "on", "✓", T_LABEL, ui.FACE_SEMIBOLD, t.accent)
+        }
+    }
+    if it.tip.len() > 0 { side_tip(mut v, it.tip) }
+}
+
+/// Shows `text` beside what was just drawn, to its right, while the pointer rests on it.
+priv fn side_tip(mut v: ui.View<Msg>, text: str) {
+    v.on_input({ move e =>
+        match e.kind {
+            .Move => .Send(.Hover { text: text.clone(), x: e.rect.x + e.rect.w + 10.0, y: e.rect.y + 2.0 })
+            .Leave => .Send(.Unhover { text: text.clone() })
+            _ => .Pass
+        }
+    })
 }
 
 /// What the pointer rests on says what it does.

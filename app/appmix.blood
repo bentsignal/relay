@@ -1,0 +1,236 @@
+/// Each app's own volume under a Computer sound input: "3 apps" on the input opens a panel with a
+/// slider and a mute for every program playing on what it records. It sets the program's volume in
+/// Windows, so it agrees with Windows' volume mixer. The engine reads and sets them
+/// (`engine/appvolumes.blood`); macOS has none, so nothing shows there.
+namespace app
+
+/// A program's slider being dragged.
+@derive(Eq) pub struct AppDrag { pub key: str, pub process: str }
+
+pub struct AppsUi { pub drag: Option<AppDrag> = .None }
+
+pub enum AppMsg {
+    /// The slider was pressed at `at`, from 0 at its left end to 1 at its right.
+    Grab { key: str, process: str, at: f32 }
+    Drag { at: f32 }
+    Release
+    /// The wheel, in percent.
+    Step { key: str, process: str, by: f32 }
+    Mute { key: str, process: str }
+}
+
+/// The output a Computer sound input records, or "" when it records none.
+pub fn strip_key(s: State, src: proto.Source) -> str {
+    match src {
+        .Loopback { key, .. } => key.clone()
+        .Virtual { index } => if virtual_device(s, .Speaker, index) is .Some(d) { d.key.clone() } else { "" }
+        _ => ""
+    }
+}
+
+/// The programs on output `key`: those playing first, then by name.
+pub fn apps_on(s: State, key: str) -> Vec<proto.AppVolume> {
+    let out: Vec<proto.AppVolume> = []
+    if key.is_empty() { return out }
+    for a in s.engine.app_volumes { if a.key == key { out.push(a.clone()) } }
+    out.sort_by { a, b => if a.playing != b.playing { if a.playing { .Less } else { .Greater } } else { std.text.lower(a.name).cmp(std.text.lower(b.name)) } }
+    out
+}
+
+/// "3 apps": how many programs play on what a strip records.
+pub fn apps_label(n: u64) -> str { if n == 1 { "1 app" } else { "${n} apps" } }
+
+pub fn State.on_apps(mut s: State, p: Post, m: AppMsg) {
+    match m {
+        .Grab { key, process, at } => {
+            s.apps_ui.drag = .Some(AppDrag { key: key.clone(), process: process.clone() })
+            s.set_app(p, key, process, at * 100.0)
+        }
+        .Drag { at } => if s.apps_ui.drag is .Some(d) { s.set_app(p, d.key, d.process, at * 100.0) }
+        .Release => s.apps_ui.drag = .None
+        .Step { key, process, by } => {
+            let now = if app_entry(s, key, process) is .Some(a) { a.percent } else { 100.0 }
+            s.set_app(p, key, process, now + by)
+        }
+        .Mute { key, process } => if app_entry(s, key, process) is .Some(a) {
+            s.send(p, .SetAppMute { key: key.clone(), process: process.clone(), mute: !a.muted })
+        }
+    }
+}
+
+priv fn app_entry(s: State, key: str, process: str) -> Option<proto.AppVolume> {
+    for a in s.engine.app_volumes { if a.key == key && a.process == process { return .Some(a.clone()) } }
+    .None
+}
+
+priv fn State.set_app(mut s: State, p: Post, key: str, process: str, percent: f32) {
+    let v = std.f32.round(std.f32.clamp(percent, 0.0, 100.0))
+    if app_entry(s, key, process) is .Some(a) { if a.percent == v && !a.muted { return } }
+    s.send(p, .SetAppVolume { key: key.clone(), process: process.clone(), percent: v })
+}
+
+/// What `SetAppVolume` and `SetAppMute` will make of the list, before the engine answers.
+pub fn State.apply_app(mut s: State, c: proto.Command) {
+    for a in mut s.engine.app_volumes {
+        match c {
+            .SetAppVolume { key, process, percent } => if (key.is_empty() || a.key == key) && a.process == process { a.percent = percent; a.muted = false }
+            .SetAppMute { key, process, mute } => if (key.is_empty() || a.key == key) && a.process == process { a.muted = mute }
+            _ => {}
+        }
+    }
+}
+
+/// A new state keeps the volume of the slider being dragged.
+pub fn State.keep_app_drag(s: State, mut n: proto.EngineState) {
+    let .Some(d) = s.apps_ui.drag else { return }
+    let .Some(was) = app_entry(s, d.key, d.process) else { return }
+    for a in mut n.app_volumes { if a.key == d.key && a.process == d.process { a.percent = was.percent; a.muted = was.muted } }
+}
+
+/// "3 apps ▾" on a strip, opening the panel; nothing when no program plays there.
+pub fn apps_link(s: State, x: proto.Strip, w: f32, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let list = apps_on(s, strip_key(s, x.source))
+    if list.is_empty() { return }
+    let playing = list.any({ a => a.playing })
+    let color = if playing { t.muted } else { t.faint }
+    let id = x.id
+    let st = v.style(ui.Style { radius: 4.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(t.card_hover) })
+    v.row("apps", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(2.0, 0.0), style: st }) { mut v =>
+        icon(mut v, "icon", .App, 12.0, color)
+        say_fit(mut v, "text", apps_label(list.len()), w - 30.0, T_SMALL, ui.FACE_MEDIUM, color)
+        say(mut v, "more", "▾", T_SMALL, ui.FACE_REGULAR, color)
+    }
+    let tip = "Each app's own volume in ${proto.os_name()}"
+    v.on_input({ move e =>
+        match e.kind {
+            .Down { .. } => .Send(.OpenMenu { kind: .Apps { strip: id }, x: e.rect.x, y: e.rect.y + e.rect.h + 4.0 })
+            .Move => .Send(.Hover { text: tip.clone(), x: e.rect.x, y: e.rect.y + e.rect.h + 6.0 })
+            .Leave => .Send(.Unhover { text: tip.clone() })
+            _ => .Pass
+        }
+    })
+}
+
+priv const APPS_W: f32 = 340.0
+priv const APP_ROW: f32 = 40.0
+priv const SLIDER_W: f32 = 120.0
+
+/// The panel of a strip's programs, opened below `x`, `y`. A press outside closes it.
+pub fn apps_panel(s: State, strip: u32, x: f32, y: f32, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let .Some(i) = s.strip_at(strip) else { return }
+    let st = s.engine.mixer.strips[i]
+    let key = strip_key(s, st.source)
+    let list = apps_on(s, key)
+    let rows = std.num.max(list.len(), 1)
+    let panel_h = std.f32.min(44.0 + rows.to_f32() * APP_ROW + 8.0, h - 16.0)
+    let left = std.f32.clamp(x, 8.0, std.f32.max(w - APPS_W - 8.0, 8.0))
+    let top = std.f32.clamp(y, 8.0, std.f32.max(h - panel_h - 8.0, 8.0))
+    v.stack("apps", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        v.rect("away", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.CloseMenu)
+        v.key(.Escape, ui.Mods {}, .CloseMenu)
+        v.col("place", ui.Box { pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let panel = v.style(ui.Style { radius: 10.0, bg: .Some(t.card), border_w: 1.0, border: .Some(t.border), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.45 })
+            v.col("panel", ui.Box { w: .Fixed(APPS_W), h: .Fixed(panel_h), pad: ui.Insets { left: 14.0, top: 10.0, right: 10.0, bottom: 8.0 }, style: panel }) { mut v =>
+                v.row("head", ui.Box { h: .Fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
+                    icon(mut v, "icon", .App, 14.0, t.muted)
+                    say_fit(mut v, "title", "App volumes", APPS_W - 60.0, T_LABEL, ui.FACE_SEMIBOLD, t.text)
+                }
+                hover_tip(mut v, "Each app's own volume in ${proto.os_name()}, as its volume mixer sets it. ${st.name} hears them at these volumes.")
+                if list.is_empty() {
+                    v.row("none", ui.Box { h: .Fixed(APP_ROW), align: .Center }) { mut v =>
+                        say(mut v, "text", "Nothing is playing here.", T_LABEL, ui.FACE_REGULAR, t.muted)
+                    }
+                    return
+                }
+                v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+                    for j in 0..list.len() { v.row_ix(j, ui.Box { h: .Fixed(APP_ROW), align: .Center, gap: 10.0 }) { mut v => app_row(s, list[j], mut v) } }
+                }
+            }
+        }
+    }
+}
+
+/// One program: its initial, its name, its slider, how loud, and its mute.
+priv fn app_row(s: State, a: proto.AppVolume, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let initial = if a.name.is_empty() { "?" } else { std.text.ascii_upper_str(a.name[0..a.name.floor_char_boundary(1)].clone()) }
+    let c = app_color(t, a.process)
+    v.row("face", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(tint(c, 0.2)) }) }) { mut v =>
+        v.decorative()
+        v.text("letter", initial, v.style(ui.Style { font: ui.Font.aligned(T_SMALL, ui.FACE_BOLD, .Center), color: .Some(c) }))
+    }
+    let name_w = APPS_W - 24.0 - 24.0 - SLIDER_W - 36.0 - 26.0 - 4.0 * 10.0
+    say_fit(mut v, "name", a.name, name_w, T_LABEL, ui.FACE_MEDIUM, if a.playing { t.text } else { t.muted })
+    hover_tip(mut v, if a.playing { a.process.clone() } else { "${a.process}, not playing now" })
+    v.space()
+    app_slider(s, a, mut v)
+    v.row("value", ui.Box { w: .Fixed(36.0), justify: .End }) { mut v =>
+        say(mut v, "text", "${std.f32.round(a.percent).to_u64()}", T_SMALL, ui.FACE_REGULAR, if a.muted { t.faint } else { t.muted })
+    }
+    let mst = v.style(ui.Style { radius: 6.0, bg: .Some(if a.muted { t.bad } else { t.raised }), hover_bg: .Some(if a.muted { ui.Color.mix_srgb(t.bad, t.bg, 0.12) } else { t.card_hover }) })
+    v.row("mute", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: mst }) { mut v =>
+        v.on_click(.Apps { m: .Mute { key: a.key.clone(), process: a.process.clone() } })
+        mute_icon(mut v, a.muted, if a.muted { rgb(0xffffff) } else { t.muted })
+    }
+    hover_tip(mut v, if a.muted { "Unmute ${a.name}" } else { "Mute ${a.name}" })
+}
+
+/// A program's volume as a slider: the fill to where it is, and a knob.
+priv fn app_slider(s: State, a: proto.AppVolume, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let pos = std.f32.clamp(a.percent / 100.0, 0.0, 1.0)
+    let fill = if a.muted { t.faint } else { tint(t.accent, 0.75) }
+    let dragging = s.apps_ui.drag.is_some()
+    v.stack("slider", ui.Box { w: .Fixed(SLIDER_W), h: .Fixed(24.0) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 10.0, SLIDER_W, 4.0), radius: 2.0, fill: t.track })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 10.0, SLIDER_W * pos, 4.0), radius: 2.0, fill })
+        v.col("knob", ui.Box { h: .Fill, pad: ui.Insets { left: std.f32.clamp(SLIDER_W * pos - 7.0, 0.0, SLIDER_W - 14.0), top: 5.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.decorative()
+            v.rect("face", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(if a.muted { t.muted } else { t.text }), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.35 }) })
+        }
+    }
+    let key = a.key.clone()
+    let process = a.process.clone()
+    v.on_input({ move e =>
+        let at = std.f32.clamp(e.x / std.f32.max(e.rect.w, 1.0), 0.0, 1.0)
+        match e.kind {
+            .Down { .. } => .Send(.Apps { m: .Grab { key: key.clone(), process: process.clone(), at } })
+            .Move => if dragging { .Send(.Apps { m: .Drag { at } }) } else { .Pass }
+            .Up { .. } | .Cancel => .Send(.Apps { m: .Release })
+            .Wheel { dy, .. } => .Send(.Apps { m: .Step { key: key.clone(), process: process.clone(), by: 0.0 - dy / WHEEL_LINE * 2.0 } })
+            _ => .Pass
+        }
+    })
+}
+
+/// A speaker, crossed out when muted.
+priv fn mute_icon(mut v: ui.View<Msg>, muted: bool, color: ui.Color) {
+    let k: f32 = 14.0
+    v.canvas_static("icon", ui.Size { w: k, h: k }) { mut c =>
+        let pen = ui.canvas.StrokeStyle { ink: color, width: 1.4, caps: ui.CAP_ROUND }
+        c.line(at(k, 0.1, 0.38), at(k, 0.28, 0.38), pen)
+        c.line(at(k, 0.1, 0.38), at(k, 0.1, 0.62), pen)
+        c.line(at(k, 0.1, 0.62), at(k, 0.28, 0.62), pen)
+        c.line(at(k, 0.28, 0.38), at(k, 0.5, 0.18), pen)
+        c.line(at(k, 0.5, 0.18), at(k, 0.5, 0.82), pen)
+        c.line(at(k, 0.5, 0.82), at(k, 0.28, 0.62), pen)
+        if muted {
+            c.line(at(k, 0.64, 0.36), at(k, 0.9, 0.64), pen)
+            c.line(at(k, 0.9, 0.36), at(k, 0.64, 0.64), pen)
+        } else {
+            c.arc(at(k, 0.52, 0.5), k * 0.18, 0.0 - 0.9, 0.9, pen)
+            c.arc(at(k, 0.52, 0.5), k * 0.34, 0.0 - 0.8, 0.8, pen)
+        }
+    }
+}
+
+/// A colour for a program's initial, the same each time.
+priv fn app_color(t: Theme, process: str) -> ui.Color {
+    let n: u64 = 0
+    let low = std.text.lower(process)
+    for i in 0..low.len() { n = (n * 31 + low.byte(i).to_u64()) % 1_000_003 }
+    match n % 5 { 0 => t.tag_a, 1 => t.tag_b, 2 => t.tag_n, 3 => t.good, _ => t.warn }
+}

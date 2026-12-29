@@ -17,8 +17,8 @@ pub fn Target.id(t: Target) -> u32 { match t { .Strip { id } | .Bus { id } => id
 /// The parts of an effects chain that switch on and off.
 @derive(Copy, Eq) pub enum FxSwitch { Eq, Denoise, Gate, Compressor, Limiter }
 
-/// `AddTo` is a group's `+`.
-@derive(Eq) pub enum MenuKind { StripSource { id: u32 }, BusSink { id: u32 }, AddTo { group: Group }, ShareVideo { peer: str } }
+/// `AddTo` is a group's `+`; `Apps` the programs playing on what a strip records.
+@derive(Eq) pub enum MenuKind { StripSource { id: u32 }, BusSink { id: u32 }, AddTo { group: Group }, ShareVideo { peer: str }, Apps { strip: u32 } }
 
 /// A menu, open below the point `x`, `y`.
 pub struct Menu { pub kind: MenuKind, pub x: f32, pub y: f32 }
@@ -107,6 +107,8 @@ pub enum Msg {
     ShiftTo { at: f32, last: u64 }
     DismissNotice
     QuitRelay
+    /// Each app's own volume (`appmix.blood`).
+    Apps { m: AppMsg }
 }
 
 /// 100 ns ticks, as `win.now` counts.
@@ -149,6 +151,7 @@ pub struct State {
     pub builds_listed: i64 = 0
     /// Seconds since 1970, for how long ago a build was made.
     pub wall: i64 = 0
+    pub apps_ui: AppsUi = AppsUi {}
 }
 
 // ---- Finding things ------------------------------------------------------------------------------
@@ -216,6 +219,7 @@ pub fn State.apply(mut s: State, c: proto.Command) {
         }
         .SetOfferBuilds { on } => s.engine.update.offer_builds = on
         .SetDeviceName { name } => s.engine.network.this_name = name.clone()
+        .SetAppVolume { .. } | .SetAppMute { .. } => s.apply_app(c)
         _ => {}
     }
 }
@@ -326,6 +330,7 @@ pub fn State.on(mut s: State, p: Post, move m: Msg) needs { win.Os } {
             p.send(.Command { command: .Quit })
             s.quitting = true
         }
+        .Apps { m } => s.on_apps(p, m)
     }
 }
 
@@ -437,6 +442,7 @@ pub fn State.take_state(mut s: State, move n: proto.EngineState) {
             }
         }
     }
+    s.keep_app_drag(mut n)
     s.engine = n
     s.has_state = true
     if s.first >= s.cards() { s.first = 0 }

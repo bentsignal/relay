@@ -68,6 +68,10 @@ priv const TUNING: str = "Setting up a microphone, step by step as in the window
 Why is it quiet or loud? Every volume on the way to an output, and what is off:
   relayctl levels <output> [--json]         checks; then fix | test | answer quiet|good|loud | undo | end
   relayctl volume <device> <0-100>          a sound device's own volume (Windows', the Mac's)
+Programs on what Computer sound records (Windows' volume mixer; none on macOS):
+  relayctl apps [--json]                    the programs, their volume and whether they play
+  relayctl apps volume <program> <0-100>    a program's own volume, e.g. relayctl apps volume Spotify 40
+  relayctl apps mute|unmute <program>       also: relayctl apps mute Spotify off
   relayctl play <output> <file.wav>         plays a WAV file there
 "
 
@@ -98,7 +102,7 @@ priv const ANY: str = "Anything else:
   relayctl send '<Command JSON>'      any command the window can send (proto/proto.blood, enum Command):
       relayctl send '\"CheckForUpdates\"'
       relayctl send '{\"SetStripGain\":{\"id\":1,\"gain_db\":-6}}'
-  relayctl help [inputs|outputs|effects|mic|levels|network|video|updates|all]
+  relayctl help [inputs|outputs|effects|mic|levels|apps|network|video|updates|all]
 "
 
 priv const EXAMPLE: str = "Example: make the microphone quieter, cleaner and heard on Relay's microphone:
@@ -114,7 +118,7 @@ pub fn help(topic: str) -> Vec<str> {
     let parts: Vec<str> = if t == "inputs" || t == "input" || t == "routes" { [INPUTS] }
         else if t == "outputs" || t == "output" { [OUTPUTS] }
         else if t == "effects" || t == "fx" || t == "eq" { [EFFECTS] }
-        else if t == "mic" || t == "levels" || t == "level" || t == "volume" || t == "play" { [TUNING] }
+        else if t == "mic" || t == "levels" || t == "level" || t == "volume" || t == "play" || t == "apps" { [TUNING] }
         else if t == "network" || t == "video" { [NETWORK] }
         else if t == "updates" || t == "update" || t == "builds" { [UPDATES] }
         else if t == "send" || t == "json" { [ANY] }

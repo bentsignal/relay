@@ -336,7 +336,9 @@ priv fn strip_card(s: State, x: proto.Strip, card_h: f32, fit: Fit, mut v: ui.Vi
     v.col("card", ui.Box { w: .Fixed(CARD_W), h: .Fixed(card_h), gap: ITEM_GAP, pad: ui.Insets.all(CARD_PAD), style: v.style(card_style(t, editing)) }) { mut v =>
         name_row(s, .Strip { id: x.id }, x.name, "", t.text, mut v)
         picker(mut v, source_text(s, x.source), .StripSource { id: x.id }, t)
-        status_line(mut v, x.status, t)
+        if port_status(t, x.status).is_none() && strip_group(x.source) == .Computer {
+            v.row("status", ui.Box { h: .Fixed(16.0), align: .Center }) { mut v => apps_link(s, x, INNER_W, mut v) }
+        } else { status_line(mut v, x.status, t) }
         meter_and_fader(s, target, x.gain_db, fader, mut v)
         gain_value(mut v, x.gain_db, t)
         keys(s, target, x.mute, x.effects, editing, mut v)

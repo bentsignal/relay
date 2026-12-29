@@ -1,0 +1,63 @@
+/// Programs' own volumes on the outputs that Computer sound inputs record, as Windows' volume mixer
+/// sets them. Read about once a second on the engine's task while a window is open; never on the
+/// mixer's.
+namespace engine
+
+/// The outputs Computer sound records: Relay's virtual speakers and loopbacks, each once.
+pub fn Engine.app_volume_keys(e: Engine) -> Vec<str> {
+    let keys: Vec<str> = []
+    let virtuals = e.virtual_list()
+    for s in e.cfg.mixer.strips {
+        let key = match s.source {
+            .Loopback { key, .. } => key.clone()
+            .Virtual { index } => {
+                let found = ""
+                for v in virtuals { if v.kind == .Speaker && v.index == index { found = v.key.clone() } }
+                found
+            }
+            _ => ""
+        }
+        if !key.is_empty() && !keys.contains(key) { keys.push(key) }
+    }
+    keys
+}
+
+/// Reads the programs on those outputs again.
+pub fn Engine.poll_app_volumes(mut e: Engine) needs { video.Os, std.Unsafe } {
+    let found: Vec<proto.AppVolume> = []
+    for key in e.app_volume_keys() {
+        for a in win.app_volumes(key) {
+            found.push(proto.AppVolume { key: key.clone(), process: a.process.clone(), name: a.name.clone(), percent: std.f32.round(a.scalar * 100.0), muted: a.muted, playing: a.playing })
+        }
+    }
+    if found != e.app_volumes {
+        e.app_volumes = found
+        e.dirty = true
+    }
+}
+
+/// `SetAppVolume` and `SetAppMute`. An empty key means every output the program is listed on.
+pub fn Engine.app_volume_command(mut e: Engine, cmd: proto.Command) needs { video.Os, std.Unsafe } {
+    let (key, process) = match cmd {
+        .SetAppVolume { key, process, .. } | .SetAppMute { key, process, .. } => (key.clone(), process.clone())
+        _ => return
+    }
+    let keys: Vec<str> = []
+    for a in e.app_volumes {
+        if std.text.eq_ignore_ascii_case(a.process, process) && (key.is_empty() || a.key == key) && !keys.contains(a.key) { keys.push(a.key.clone()) }
+    }
+    if keys.is_empty() && !key.is_empty() { keys.push(key.clone()) }
+    if keys.is_empty() {
+        e.notice("${process} isn't playing on what Computer sound records.", true)
+        return
+    }
+    for k in keys {
+        match cmd {
+            .SetAppVolume { percent, .. } => win.set_app_volume(k, process, std.f32.clamp(percent, 0.0, 100.0) / 100.0)
+            .SetAppMute { mute, .. } => win.set_app_muted(k, process, mute)
+            _ => {}
+        }
+    }
+    e.poll_app_volumes()
+    e.dirty = true
+}
