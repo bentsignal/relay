@@ -75,6 +75,8 @@ pub struct AppVolume {
     pub muted: bool = false
     /// Playing right now rather than only holding a session open.
     pub playing: bool = false
+    /// Its program file's full path, for its icon; empty when Windows will not say.
+    pub path: str = ""
 }
 
 /// The programs with a sound session on endpoint `key`, and their volumes. Each program once, by
@@ -103,7 +105,7 @@ pub fn app_volumes(key: str) -> Vec<AppVolume> needs { Os, std.Unsafe } {
                         if muted { found[j].muted = true }
                         if active { found[j].playing = true }
                     }
-                    .None => found.push(AppVolume { pid, process: exe.clone(), name: pretty_app_name(exe), scalar, muted, playing: active })
+                    .None => found.push(AppVolume { pid, process: exe.clone(), name: pretty_app_name(exe), scalar, muted, playing: active, path: process_path(pid) })
                 }
             }
         }

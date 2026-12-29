@@ -1,0 +1,12 @@
+namespace win
+
+test "an icon's pixels come out red first, with their colour no longer multiplied by opacity" {
+    // Blue-first: a half-clear red, a solid blue, a clear pixel.
+    let px: Vec<u8> = [0, 0, 64, 128, 255, 0, 0, 255, 0, 0, 0, 0]
+    straight_rgba(mut px)
+    assert px == [128, 0, 0, 128, 0, 0, 255, 255, 0, 0, 0, 0]
+    // Brighter than its opacity: it never was multiplied, so only the order changes.
+    let plain: Vec<u8> = [10, 20, 200, 100]
+    straight_rgba(mut plain)
+    assert plain == [200, 20, 10, 100]
+}

@@ -50,18 +50,21 @@ priv fn run() -> u8 needs { win.Os, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys
     let p = Post { mail: std.sync.Mutex.new(Mail {}) }
     let demo = demo_path()
     let code: u8 = 0
-    if demo.len() > 0 {
-        // Nothing to connect to.
-        code = window(p, demo)
-    } else {
-        let address = ipc.address_file()
-        let engine = engine_path()
-        scope(max_concurrency = 2) {
+    let address = ipc.address_file()
+    let engine = engine_path()
+    scope(max_concurrency = 3) {
+        let icons = fork { fetch_icons(p) }
+        if demo.len() > 0 {
+            // Nothing to connect to.
+            code = window(p, demo)
+        } else {
             let carrier = fork { carry(p, address, engine) }
             code = window(p, "")
             p.mail.with { mut b => b.quit = true }
             carrier.join_ok()
         }
+        p.mail.with { mut b => b.quit = true }
+        icons.join_ok()
     }
     let Post { mail } = move p
     let _ = mail.into_inner()
@@ -124,6 +127,13 @@ priv fn window(p: Post, demo: str) -> u8 needs { win.Os, std.Unsafe, std.sys.Fs,
             s.demo_levels()
         } else if s.take_mail(p) { s.dirty = true }
         if !s.demo { s.builds_tick(p) }
+        s.want_icons(p)
+        for f in p.mail.with({ mut b => std.mem.take(mut b.icons_found) }) {
+            let image = ui.ImageId.none()
+            if f.rgba.len() > 0 { let _ = r.with_window(ui.app.MAIN, { mut sh => image = sh.upload_image(f.rgba.view_of(), f.w, f.h) }) }
+            s.got_icon(f.path, image)
+            s.dirty = true
+        }
         if s.tick(t) { s.dirty = true }
         // Follows Windows when it changes between light and dark.
         if t - looked > 2 * SECOND {

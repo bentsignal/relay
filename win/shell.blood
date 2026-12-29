@@ -6,20 +6,36 @@ pub struct Picture { pub w: u32, pub h: u32, pub rgba: Vec<u8> }
 /// Windows' own thumbnail of a video or picture, about `w` by `h`. Windows keeps these, so the
 /// second time is instant.
 pub fn thumbnail(path: str, w: u32, h: u32) -> Picture needs { Os, std.Unsafe } fails { Error } {
+    // SIIGBF_THUMBNAILONLY
+    let p = shell_image(path, w, h, 8, "make a thumbnail")?
+    swap_red_blue(mut p.rgba)
+    p
+}
+
+/// The icon Explorer shows for a program or file, `size` pixels square, with its transparency.
+pub fn program_icon(path: str, size: u32) -> Picture needs { Os, std.Unsafe } fails { Error } {
+    if std.os.target() is .MacOs { fail Error { what: "read an icon", hr: 0 } }
+    // SIIGBF_ICONONLY
+    let p = shell_image(path, size, size, 4, "read an icon")?
+    straight_rgba(mut p.rgba)
+    p
+}
+
+/// What Explorer draws for `path`, about `w` by `h`, as Windows' bitmaps hold it: blue first.
+priv fn shell_image(path: str, w: u32, h: u32, flags: u32, what: str) -> Picture needs { Os, std.Unsafe } fails { Error } {
     let factory_: u64 = 0
     ok(Api.item_from_path(wide(path).view_of(), 0, [IID_IShellItemImageFactory], mut factory_), "open ${path}")?
     let bitmap: u64 = 0
-    // SIIGBF_THUMBNAILONLY
-    let hr = Call.out3(method(factory_, IShellItemImageFactory_GetImage), factory_, pair(h, w), 8, mut bitmap)
+    let hr = Call.out3(method(factory_, IShellItemImageFactory_GetImage), factory_, pair(h, w), flags.to_u64(), mut bitmap)
     release(factory_)
-    ok(hr, "make a thumbnail")?
+    ok(hr, what)?
     defer { let _ = Api.image_free(bitmap) }
     // BITMAP: its width and height are the second and third 32-bit fields.
     let shape = Vec.zeroed_u8(32)
     let _ = Api.image_get(bitmap, 32, mut shape.view_of_mut())
     let real_w = shape[4].to_u32() | shape[5].to_u32() << 8
     let real_h = shape[8].to_u32() | shape[9].to_u32() << 8
-    if real_w == 0 || real_h == 0 { fail Error { what: "read a thumbnail", hr: 0x8000_4005u32 } }
+    if real_w == 0 || real_h == 0 { fail Error { what: what.clone(), hr: 0x8000_4005u32 } }
     let info = zalloc(64)
     defer Api.mem_free(info)
     wr32(info, 0, 40)
@@ -31,9 +47,32 @@ pub fn thumbnail(path: str, w: u32, h: u32) -> Picture needs { Os, std.Unsafe } 
     let dc = Api.screen_dc(0)
     let rows = Api.image_bits(dc, bitmap, 0, real_h, mut rgba.view_of_mut(), info, 0)
     let _ = Api.release_dc(0, dc)
-    if rows == 0 { fail Error { what: "read a thumbnail", hr: 0x8000_4005u32 } }
-    swap_red_blue(mut rgba)
+    if rows == 0 { fail Error { what: what.clone(), hr: 0x8000_4005u32 } }
     Picture { w: real_w, h: real_h, rgba }
+}
+
+/// Blue-first pixels with their colour multiplied by their opacity, as the shell gives icons, made
+/// red-first and straight. Pixels brighter than their opacity show they weren't multiplied.
+pub fn straight_rgba(mut px: Vec<u8>) {
+    let n = px.len() / 4 * 4
+    let premultiplied = true
+    let i: u64 = 0
+    while i < n {
+        let a = px[i + 3]
+        if px[i] > a || px[i + 1] > a || px[i + 2] > a { premultiplied = false }
+        i += 4
+    }
+    i = 0
+    while i < n {
+        let b = px[i]
+        px[i] = px[i + 2]
+        px[i + 2] = b
+        let a = px[i + 3].to_u32()
+        if premultiplied && a > 0 && a < 255 {
+            for k in 0..3u64 { px[i + k] = std.num.min((px[i + k].to_u32() * 255 + a / 2) / a, 255).to_u8() }
+        }
+        i += 4
+    }
 }
 
 /// Each path with a NUL after it, and one more at the end, as the older shell functions want them.
