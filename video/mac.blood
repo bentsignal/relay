@@ -1,0 +1,13 @@
+/// Video on a Mac: what `capture`, `show` and `sources` hand over to there. Not ported yet: a Mac
+/// offers no sources to send and can't open a viewer.
+namespace video
+
+pub fn mac_sources() -> Vec<proto.VideoSource> { [] }
+
+pub fn mac_capture(_source: str, _settings: Settings, _c: Capture, _out: std.sync.Channel<EncodedVideo>) fails { win.Error } {
+    fail win.Error { what: "capture the screen on a Mac yet", hr: 0x8000_4001u32 }
+}
+
+pub fn mac_show(_title: str, _v: Viewer) fails { win.Error } {
+    fail win.Error { what: "show video on a Mac yet", hr: 0x8000_4001u32 }
+}

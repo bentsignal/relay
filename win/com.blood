@@ -101,6 +101,7 @@ pub fn pair(hi: u32, lo: u32) -> u64 { hi.to_u64() << 32 | lo.to_u64() }
 
 /// Windows' performance counter in 100 ns units, the clock of captured frames and audio.
 pub fn now() -> i64 needs { Os } {
+    if std.os.target() is .MacOs { return mac.now_100ns() }
     let c: i64 = 0
     let f: i64 = 1
     let _ = Api.qpc(mut c)

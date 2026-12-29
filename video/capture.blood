@@ -74,6 +74,7 @@ pub fn Capture.take_key(c: Capture) -> bool { c.key.swap(false, .Relaxed) }
 /// Fails at once if it cannot start; after that it restarts itself, as after a display change.
 /// A closed window or a closed `out` ends it.
 pub fn capture(source: str, settings: Settings, c: Capture, out: std.sync.Channel<EncodedVideo>) needs { Os, std.Unsafe } fails { win.Error } {
+    if std.os.target() is .MacOs { return mac_capture(source, settings, c, out)? }
     startup()
     // Before everything else, so a busy game does not make the stream stutter.
     let _ = win.Api.thread_priority(win.Api.current_thread(), 2)

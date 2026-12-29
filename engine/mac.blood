@@ -1,0 +1,245 @@
+/// The engine on a Mac: `main` hands over to `mac_main`, and the parts of `run` that differ by
+/// system hand over to the functions here. The menu bar item stands in for the tray icon, and
+/// Relay's virtual devices come from its Core Audio driver (`mac/driver`) instead of USB/IP.
+namespace engine
+
+/// The UID of the hidden device of Relay's driver that the engine runs; apps see "Relay".
+pub const MAC_ENGINE_UID: str = "relay.device.engine"
+pub const MAC_DRIVER: str = "RelayAudio.driver"
+pub const MAC_HAL_DIR: str = "/Library/Audio/Plug-Ins/HAL"
+
+/// What `main` does next on a Mac.
+pub enum MacStart { Run, Exit(u8) }
+
+/// Answers the command line and makes sure this is the only engine; `main` then runs it.
+priv fn mac_start(first: str) -> MacStart needs { video.Os, std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Stdio } {
+    if first == "--version" {
+        let _ = try { std.sys.Stdio.write_out("${VERSION}\n")?; true } catch { std.sys.IoError { .. } => false }
+        return .Exit(0)
+    }
+    if first == "quit" { return .Exit(if mac_ask_quit() { 0 } else { 1 }) }
+    // As on Windows: every stream waits in Core Audio, holding one of Blood's task slots.
+    if std.sys.Env.var_non_empty("BLOOD_THREADS").is_none() {
+        let _ = mac.restart_with_env("BLOOD_THREADS", "${TASK_SLOTS}")
+    }
+    let data = ipc.data_dir()
+    let _ = try { std.sys.Fs.make_dir_all(data)?; true } catch { std.sys.IoError { .. } => false }
+    // One engine per user: the lock lasts as long as the process.
+    if !mac.hold_lock(std.path.join(data, "${ipc.ipc_name()}.lock")) {
+        if first != "--background" { mac_open_app() }
+        return .Exit(0)
+    }
+    .Run
+}
+
+/// Asks the running engine to stop, over the window link. False when none runs.
+priv fn mac_ask_quit() -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Env } {
+    try {
+        let l = ipc.Link.dial_file(ipc.address_file(), "relay-engine quit")?
+        let sent = try { l.send(proto.encode_client(.Command { command: .Quit }))?; true } catch { std.sys.IoError { .. } => false }
+        l.close()
+        sent
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// The window: the app bundle the engine runs in, or `Relay` beside it.
+pub fn mac_app_path() -> str needs { video.Os } {
+    let me = mac.program_path()
+    let bundle = mac.bundle_of(me)
+    if !bundle.is_empty() { return bundle }
+    std.path.join(win.folder_of(me), "Relay")
+}
+
+pub fn mac_open_app() needs { video.Os } { mac.open_path(mac_app_path(), "") }
+
+/// The main thread's loop: AppKit's events and the menu bar item, until Quit or the engine stops.
+priv fn mac_messages(s: Shared) needs { video.Os } {
+    let shown = mac.shell_start()
+    if shown { mac.menubar_show("Relay", "Open Relay", "Quit Relay") }
+    loop {
+        let chosen = if shown { mac.pump(250) } else { mac.sleep_ms(250); mac.Chosen.Nothing }
+        if chosen == .Open { mac_open_app() }
+        if chosen == .Quit { break }
+        if s.control.with({ mut c => c.stop }) { break }
+    }
+    if shown { mac.menubar_remove() }
+    // Quitting means all of Relay, so its window goes too.
+    mac_close_window()
+}
+
+priv fn mac_close_window() needs { video.Os } {
+    let window = std.path.join(win.folder_of(mac.program_path()), "Relay")
+    for pid in mac.pids_running(window) { mac.terminate(pid) }
+}
+
+/// The mixer thread's clock on a Mac: mach time, and `mach_wait_until`, which wakes within microseconds.
+pub layer MacPacer: mixer.Pacer needs { mac.Os } {
+    fn promote(_frames: u32) -> bool { mac.promote_thread() }
+    fn now_ns() -> u64 { mac.now_ns() }
+    fn sleep_until(deadline_ns: u64) { if deadline_ns > mac.now_ns() { mac.sleep_until_ns(deadline_ns) } }
+}
+
+// SOL_SOCKET, SO_REUSEADDR, SO_BROADCAST and SO_REUSEPORT on macOS.
+priv const MAC_SOL_SOCKET: i32 = 0xffff
+priv const MAC_REUSEADDR: i32 = 0x4
+priv const MAC_BROADCAST: i32 = 0x20
+priv const MAC_REUSEPORT: i32 = 0x200
+priv const MAC_RCVBUF: i32 = 0x1002
+priv const MAC_SNDBUF: i32 = 0x1001
+
+/// Socket options on a Mac. mDNSResponder holds port 5353 with SO_REUSEPORT, which a second
+/// listener must set too.
+pub layer MacSockets: net.SocketOptions needs { std.os.Libc } {
+    fn prepare(fd: std.os.Fd, use: net.SocketUse) -> bool {
+        try {
+            match use {
+                .Main => {
+                    std.os.set_option(fd, MAC_SOL_SOCKET, MAC_RCVBUF, BUFFER_BYTES)?
+                    std.os.set_option(fd, MAC_SOL_SOCKET, MAC_SNDBUF, BUFFER_BYTES)?
+                }
+                .Beacon => {
+                    std.os.set_option(fd, MAC_SOL_SOCKET, MAC_REUSEADDR, 1)?
+                    std.os.set_option(fd, MAC_SOL_SOCKET, MAC_REUSEPORT, 1)?
+                    std.os.set_option(fd, MAC_SOL_SOCKET, MAC_BROADCAST, 1)?
+                }
+                .Mdns => {
+                    std.os.set_option(fd, MAC_SOL_SOCKET, MAC_REUSEADDR, 1)?
+                    std.os.set_option(fd, MAC_SOL_SOCKET, MAC_REUSEPORT, 1)?
+                }
+            }
+            true
+        } catch { std.os.Errno { .. } => false }
+    }
+    fn bind_shared(_fd: std.os.Fd, _port: u16) -> bool { false }
+}
+
+/// Relay's virtual devices on a Mac. The driver's hidden "Relay Engine" device loops into "Relay":
+/// what apps play to Relay arrives on its input, and what the engine plays to its output is Relay's
+/// microphone. The task runs both sides and every millisecond moves sound between them and the
+/// mixer's pipes, as `virt_task` does with the USB/IP device.
+pub fn mac_virt_task(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.sync.Channel<VirtJob>) needs { mac.Os, std.sys.Clock, std.Log, mixer.Pacer, codec.Native } {
+    let ends = Ends { buf: Vec.filled(9600, 0.0f32) }
+    loop {
+        take_jobs(jobs, mut ends)
+        if std.sync.Shared.with_mutex(ctl, { mut v => v.quit }) { break }
+        if !mac_driver_installed() {
+            set_state(ctl, .NeedsInstall)
+            idle(ctl, jobs, mut ends, 3000)
+            continue
+        }
+        if mac.device_by_uid(MAC_ENGINE_UID) == 0 {
+            set_state(ctl, .Error { why: "Relay's audio driver isn't loaded. Restart your Mac." })
+            idle(ctl, jobs, mut ends, 3000)
+            continue
+        }
+        mac_run_devices(ctl, jobs, mut ends)
+    }
+    let Ends { play, mic, clean, .. } = ends
+    close_writer(move play)
+    close_reader(move mic)
+    clean.close()
+}
+
+pub fn mac_driver_installed() -> bool needs { mac.Os } { mac.file_exists("${MAC_HAL_DIR}/${MAC_DRIVER}/Contents/Info.plist") }
+
+priv fn mac_run_devices(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.sync.Channel<VirtJob>, mut ends: Ends) needs { mac.Os, std.sys.Clock, std.Log, mixer.Pacer, codec.Native } {
+    let opened: Result<(mac.Stream, mac.Stream), str> = try {
+        let from_apps = mac.Stream.open(MAC_ENGINE_UID, true, true)?
+        let to_mic = try { mac.Stream.open(MAC_ENGINE_UID, false, true)? } catch { mac.Error { what, status } => { mac.Stream.close(move from_apps); fail mac.Error { what, status } } }
+        .Ok((from_apps, to_mic))
+    } catch { mac.Error { what, status } => .Err(mac.Error { what, status }.text()) }
+    let (from_apps, to_mic) = match move opened {
+        .Ok(pair) => pair
+        .Err(why) => {
+            set_state(ctl, .Error { why: "Couldn't start Relay's devices: ${why}" })
+            idle(ctl, jobs, mut ends, 5000)
+            return
+        }
+    }
+    let a = from_apps.start()
+    let b = to_mic.start()
+    if a != 0 || b != 0 {
+        set_state(ctl, .Error { why: "Couldn't start Relay's devices (${mac.status_text(if a != 0 { a } else { b })})" })
+    } else {
+        std.Log.log(.Info, "virtual", "Relay's devices are running")
+        set_state(ctl, .Ready)
+        let next = mixer.Pacer.now_ns()
+        loop {
+            take_jobs(jobs, mut ends)
+            let (stop, denoise) = std.sync.Shared.with_mutex(ctl) { mut v => (v.quit || v.recheck, v.denoise) }
+            if stop || from_apps.changed() || to_mic.changed() { break }
+            mac_move_sound(from_apps, to_mic, mut ends, denoise)
+            next += 1_000_000
+            let now = mixer.Pacer.now_ns()
+            if next < now { next = now } else { mixer.Pacer.sleep_until(next) }
+        }
+    }
+    from_apps.halt()
+    to_mic.halt()
+    mac.Stream.close(move from_apps)
+    mac.Stream.close(move to_mic)
+}
+
+/// How much Relay's microphone may hold ahead of the device reading it: two cycles and a little.
+priv const MAC_MIC_AHEAD: u64 = 3 * 256
+
+priv fn mac_move_sound(from_apps: mac.Stream, to_mic: mac.Stream, mut ends: Ends, denoise: bool) needs { mac.Os, codec.Native } {
+    let room = ends.buf.len()
+    let play = std.mem.replace(mut ends.play, .None)
+    match move play {
+        .Some(w) => {
+            let got = from_apps.take(mut ends.buf.slice_mut(0, room))
+            if got > 0 { ends.clean.pass(ends.buf[0..got * 2], denoise) { y => { let _ = w.write_interleaved(y) } } }
+            close_writer(std.mem.replace(mut ends.play, .Some(move w)))
+        }
+        // Nobody listens: keep the ring empty so it starts fresh.
+        .None => { let _ = from_apps.take(mut ends.buf.slice_mut(0, room)) }
+    }
+    let mic = std.mem.replace(mut ends.mic, .None)
+    match move mic {
+        .Some(r) => {
+            let have = to_mic.queued()
+            let ahead = std.num.max(MAC_MIC_AHEAD, to_mic.period().to_u64() * 2 + 96)
+            if have < ahead {
+                let n = std.num.min(std.num.min(ahead - have, r.fill_frames()), room / 2)
+                if n > 0 {
+                    let got = r.read_interleaved(mut ends.buf.slice_mut(0, n * 2))
+                    if got > 0 { let _ = to_mic.give(ends.buf[0..got * 2]) }
+                }
+            }
+            close_reader(std.mem.replace(mut ends.mic, .Some(move r)))
+        }
+        .None => {}
+    }
+}
+
+/// Relay's driver as this build carries it: beside the engine, or in the app bundle's Resources.
+pub fn mac_bundled_driver() -> str needs { mac.Os } {
+    let dir = win.folder_of(mac.program_path())
+    for p in [std.path.join(dir, MAC_DRIVER), std.path.join(dir, "../Resources/${MAC_DRIVER}")] {
+        if mac.file_exists("${p}/Contents/Info.plist") { return p.clone() }
+    }
+    ""
+}
+
+/// `s` in single quotes for the shell.
+pub fn shell_quoted(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
+
+/// The AppleScript that copies the driver into place and restarts the audio server, behind one
+/// administrator prompt.
+pub fn mac_install_script(driver: str) -> str {
+    let dst = "${MAC_HAL_DIR}/${MAC_DRIVER}"
+    let shell = "mkdir -p ${shell_quoted(MAC_HAL_DIR)} && rm -rf ${shell_quoted(dst)} && cp -R ${shell_quoted(driver)} ${shell_quoted(MAC_HAL_DIR)}/ && xattr -cr ${shell_quoted(dst)}; launchctl kickstart -k system/com.apple.audio.coreaudiod || killall coreaudiod"
+    let escaped = shell.replace("\\", "\\\\").replace("\"", "\\\"")
+    "do shell script \"${escaped}\" with administrator privileges"
+}
+
+/// Installs the driver, asking for an administrator's password.
+priv fn mac_setup() -> ChoreDone needs { mac.Os, std.Log } {
+    let driver = mac_bundled_driver()
+    if driver.is_empty() { return .Setup { ok: false, why: "${MAC_DRIVER} is missing from Relay. Reinstall Relay." } }
+    let code = mac.run_wait("/usr/bin/osascript", "-e", mac_install_script(driver))
+    if code == 0 && mac_driver_installed() { return .Setup { ok: true, why: "" } }
+    std.Log.log(.Warn, "setup", "installing the driver ended with ${code}")
+    .Setup { ok: false, why: "The audio driver wasn't installed." }
+}

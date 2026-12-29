@@ -1,0 +1,9 @@
+namespace engine
+
+test "the driver's install script quotes its paths for the shell and for AppleScript" {
+    let s = mac_install_script("/Applications/Relay's \"App\".app/Contents/Resources/RelayAudio.driver")
+    assert s.starts_with("do shell script \"")
+    assert s.ends_with("\" with administrator privileges")
+    assert s.contains("'/Applications/Relay'\\\\''s \\\"App\\\".app/Contents/Resources/RelayAudio.driver'")
+    assert s.contains("launchctl kickstart -k system/com.apple.audio.coreaudiod || killall coreaudiod")
+}

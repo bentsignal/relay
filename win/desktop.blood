@@ -107,6 +107,7 @@ pub fn known_folder(id: Guid) -> str needs { Os, std.Unsafe } {
 
 /// This program's own path.
 pub fn program_path() -> str needs { Os } {
+    if std.os.target() is .MacOs { return mac.program_path() }
     let name = Vec.filled(1024, 0u16)
     let _ = Api.module_file_name(0, mut name.view_of_mut(), 1024)
     narrow(name.view_of())
@@ -114,6 +115,7 @@ pub fn program_path() -> str needs { Os } {
 
 /// The local time as `2026-12-22 21.03.11`, which sorts and is allowed in file names.
 pub fn time_stamp() -> str needs { Os } {
+    if std.os.target() is .MacOs { return mac.time_stamp() }
     let t = Vec.filled(8, 0u16)
     Api.local_time(mut t.view_of_mut())
     "${t[0]}-${two(t[1])}-${two(t[3])} ${two(t[4])}.${two(t[5])}.${two(t[6])}"
@@ -123,6 +125,7 @@ priv fn two(n: u16) -> str { if n < 10 { "0${n}" } else { "${n}" } }
 
 /// How many bytes still fit on the disk that `dir` is on. Plenty when Windows will not say.
 pub fn room(dir: str) -> u64 needs { Os } {
+    if std.os.target() is .MacOs { return 0xffff_ffff_ffff }
     let free: u64 = 0
     if Api.disk_room(wide(dir).view_of(), mut free, 0, 0) == 0 { 0xffff_ffff_ffff } else { free }
 }
@@ -133,6 +136,7 @@ pub fn next_refresh() needs { Os } { if Api.desktop_flush() < 0 { Api.sleep(5) }
 
 /// Opens a file, folder or program the way Explorer would.
 pub fn open_path(path: str, args: str) needs { Os } {
+    if std.os.target() is .MacOs { return mac.open_path(path, args) }
     let _ = Api.shell_execute(0, wide("open").view_of(), wide(path).view_of(), wide(args).view_of(), 0, 5)
 }
 

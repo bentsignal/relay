@@ -32,7 +32,7 @@ pub fn Clients.open(version: str, token: str, file: str) -> Clients needs { std.
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
     let port = try { std.sys.Net.local_port(listener)? } catch { e => { std.sys.Net.close_quiet(listener); fail e } }
     try { std.sys.Net.set_nonblocking(listener, true)? } catch { e => { std.sys.Net.close_quiet(listener); fail e } }
-    let a = ipc.Address { port, token: token.clone(), pid: win.Api.process_id(), version: version.clone() }
+    let a = ipc.Address { port, token: token.clone(), pid: win.process_id(), version: version.clone() }
     try { ipc.write_address(file, a)? } catch { e => { std.sys.Net.close_quiet(listener); fail e } }
     Clients { listener, all: Vec.new_linear<Client>(), token: token.clone(), port }
 }

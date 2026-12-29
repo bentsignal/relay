@@ -8,7 +8,7 @@ priv const WINDOW: ui.app.WindowSpec = ui.app.WindowSpec {
 }
 
 pub fn main() -> u8 {
-    provide { std.Unsafe } { provide { win.Api, win.Call, std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+    provide { std.Unsafe } { provide { win.Api, win.Call, mac.Api, std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
         // One window. The mutex lasts until the process ends.
         let _ = win.Api.create_mutex(0, 1, win.wide("Local\\RelayWindow-${ipc.ipc_name()}").view_of())
         if win.Api.last_error() == 183 {

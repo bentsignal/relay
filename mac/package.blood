@@ -1,0 +1,13 @@
+/// `mac`: macOS from Blood. Core Audio devices and streams, the menu bar, processes. C only where Blood
+/// can't go: `native/audio.c` runs on Core Audio's realtime thread, `native/shell.m` is the menu bar item.
+Package {
+    name: "mac"
+    ffi: Ffi {
+        symbols: ["*", "@indirect"]
+        macos: Link {
+            c_sources: ["native/audio.c", "native/shell.m"]
+            c_flags: ["-O2", "-fobjc-arc"]
+            frameworks: ["CoreAudio", "CoreFoundation", "AudioToolbox", "AppKit"]
+        }
+    }
+}

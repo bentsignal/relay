@@ -6,7 +6,7 @@
 namespace video.demo.loopback
 
 pub fn main() -> u8 {
-    provide { std.Unsafe } { provide { win.Api, win.Call, video.Sys, video.Late, video.Procs, std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { win.Api, win.Call, mac.Api, video.Sys, video.Late, video.Procs, std.sys.Host, std.tasks.PoolTasks } {
         run()
     } }
 }

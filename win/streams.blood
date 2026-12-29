@@ -50,6 +50,8 @@ pub struct Stream {
     failure: Atomic<u32>
     moved: Atomic<u64>
     gaps: Atomic<u64>
+    /// The Core Audio stream on a Mac (`mac.blood`).
+    on_mac: mac.Stream = mac.Stream.none()
 }
 
 // AUDCLNT_STREAMFLAGS_*
@@ -61,6 +63,7 @@ priv const CONVERT: u64 = 0x8800_0000
 /// render endpoint's key. `low_latency` asks for the shortest period the device allows (IAudioClient3);
 /// otherwise Windows' usual 10 ms.
 pub fn Stream.open(kind: Kind, key: str, low_latency: bool) -> Stream needs { Os, std.Unsafe } fails { Error } {
+    if std.os.target() is .MacOs { return mac_stream(kind, key, low_latency)? }
     if kind == .App { fail Error { what: "open a program's sound by key", hr: 0x8007_0057u32 } }
     let all = enumerator()?
     defer release(all)
@@ -75,6 +78,7 @@ pub fn Stream.open(kind: Kind, key: str, low_latency: bool) -> Stream needs { Os
 /// Records what the process `pid` and the processes it started play (process loopback, Windows 10
 /// 2004 and later), as 48 kHz stereo. See `app_process` for finding `pid`.
 pub fn Stream.open_app(pid: u32) -> Stream needs { Os, Opened, std.Unsafe } fails { Error } {
+    if std.os.target() is .MacOs { return mac_stream(.App, "", false)? }
     com()
     // Never freed: Windows may still hold it.
     let handler = listening_object(Opened.done().raw())
@@ -200,6 +204,7 @@ pub fn Stream.pump(s: Stream, ring: Ring) needs { Os, std.Unsafe } {
 /// `pump` for a capture, loopback or app stream, handing each piece to `heard` as interleaved
 /// stereo instead of writing a ring. `heard` runs on the stream's thread and must not block.
 pub fn Stream.record_with(s: Stream, heard: [f32] -> ()) needs { Os, std.Unsafe } {
+    if std.os.target() is .MacOs { return mac_record_with(s, heard) }
     let mm = s.begin()
     let hr = Call.i0(method(s.client, IAudioClient_Start), s.client)
     if hr >= 0 { hr = s.record(heard) }
@@ -211,6 +216,7 @@ pub fn Stream.record_with(s: Stream, heard: [f32] -> ()) needs { Os, std.Unsafe 
 /// it wrote; at least `least`, padding with silence when it has less, or the device runs dry. It
 /// runs on the stream's thread and must not block.
 pub fn Stream.play_with(s: Stream, fill: (mut [f32], u64) -> u64) needs { Os, std.Unsafe } {
+    if std.os.target() is .MacOs { return mac_play_with(s, fill) }
     let mm = s.begin()
     let hr = s.play(fill)
     s.end(mm, hr)
@@ -315,22 +321,24 @@ priv fn stereo_to(data: u64, frames: u64, channels: u64, from: [f32]) needs { st
 
 /// Ends `pump` soon after; safe from any thread.
 pub fn Stream.stop(s: Stream) needs { Os } {
+    if std.os.target() is .MacOs { return mac_stop(s) }
     s.stopping.store(true, .Release)
     let _ = Api.set_event(s.event)
 }
 
 /// The HRESULT that ended `pump`, or 0.
-pub fn Stream.failure(s: Stream) -> u32 { s.failure.load(.Acquire) }
+pub fn Stream.failure(s: Stream) -> u32 { if std.os.target() is .MacOs { mac_failure(s) } else { s.failure.load(.Acquire) } }
 
 /// Whether `pump` ended because the device went away or Windows' audio service restarted: list the
 /// devices again and open a new stream.
 pub fn Stream.invalidated(s: Stream) -> bool {
+    if std.os.target() is .MacOs { return mac_failure(s) == mac.DEVICE_CHANGED }
     let f = s.failure()
     f == AUDCLNT_E_DEVICE_INVALIDATED || f == AUDCLNT_E_RESOURCES_INVALIDATED || f == AUDCLNT_E_SERVICE_NOT_RUNNING
 }
 
 /// Frames moved so far.
-pub fn Stream.frames(s: Stream) -> u64 { s.moved.load(.Relaxed) }
+pub fn Stream.frames(s: Stream) -> u64 { if std.os.target() is .MacOs { mac_frames(s) } else { s.moved.load(.Relaxed) } }
 
 /// Times Windows says a capture skipped some sound. A render stream's shortfalls are counted where
 /// it reads from: `Ring.underruns`, or the engine's own `fill`.
@@ -338,6 +346,7 @@ pub fn Stream.gaps(s: Stream) -> u64 { s.gaps.load(.Relaxed) }
 
 /// Frees the stream once `pump` has returned.
 pub fn Stream.close(move s: Stream) needs { Os, std.Unsafe } {
+    if std.os.target() is .MacOs { return mac_close(move s) }
     release(s.io)
     release(s.client)
     if s.event != 0 { let _ = Api.close(s.event) }

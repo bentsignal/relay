@@ -33,21 +33,21 @@ pub struct Viewer {
 
 pub fn Viewer.open() -> Viewer needs { Os } {
     // An auto-reset event.
-    Viewer { inbox: std.sync.Channel.new(16), wake: win.Api.create_event(0, 0, 0, 0) }
+    Viewer { inbox: std.sync.Channel.new(16), wake: if std.os.target() is .Windows { win.Api.create_event(0, 0, 0, 0) } else { 0 } }
 }
 
 /// Frees what is left once the window's task has ended.
 pub fn Viewer.release(move v: Viewer) needs { Os } {
     let Viewer { inbox, wake, .. } = move v
     inbox.release()
-    if wake != 0 { let _ = win.Api.close(wake) }
+    if wake != 0 && std.os.target() is .Windows { let _ = win.Api.close(wake) }
 }
 
 /// Queues a frame for the window. False once it has closed.
 pub fn Viewer.push(v: Viewer, move f: EncodedVideo) -> bool needs { Os } {
     if v.closed.load(.Acquire) { return false }
     let _ = v.inbox.try_send(Arrival { frame: f, at_us: now_us() })
-    let _ = win.Api.set_event(v.wake)
+    if std.os.target() is .Windows { let _ = win.Api.set_event(v.wake) }
     true
 }
 
@@ -62,7 +62,7 @@ pub fn Viewer.hwnd(v: Viewer) -> u64 { v.window.load(.Acquire) }
 /// Asks the window to close.
 pub fn Viewer.close(v: Viewer) needs { Os } {
     v.close_asked.store(true, .Release)
-    let _ = win.Api.set_event(v.wake)
+    if std.os.target() is .Windows { let _ = win.Api.set_event(v.wake) }
 }
 pub fn Viewer.stats(v: Viewer) -> ViewerStats {
     ViewerStats {
@@ -73,6 +73,7 @@ pub fn Viewer.stats(v: Viewer) -> ViewerStats {
 }
 
 /// The window procedure. It keeps no state: the window's task reads the input from its queue.
+@target(os: "windows")
 @c_fn("relay_video_viewer_proc")
 pub fn viewer_proc(hwnd: u64, msg: u32, w: u64, l: u64) -> u64 needs { win.Api, Sys } {
     // WM_ERASEBKGND: the swap chain covers it.
@@ -151,6 +152,7 @@ priv fn swap_chain(gpu: win.Gpu, hwnd: u64) -> u64 needs { Os, std.Unsafe } fail
 
 /// Opens the viewer's window and runs it on this task until it closes or `v.close()`.
 pub fn show(title: str, v: Viewer, owner: CameraOwner) needs { Os, std.Unsafe } fails { win.Error } {
+    if std.os.target() is .MacOs { return mac_show(title, v)? }
     startup()
     let r = try { run_viewer(title, v, owner)?; Option<win.Error>.None } catch { win.Error { what, hr } => .Some(win.Error { what, hr }) }
     v.camera.store(false, .Relaxed)

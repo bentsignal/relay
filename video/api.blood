@@ -47,6 +47,6 @@ pub shareable extern service Procs {
 }
 
 /// Everything outside the program that `video` calls.
-pub bundle Os = { win.Api, win.Call, Sys, Late, Procs }
+pub bundle Os = { win.Api, win.Call, mac.Api, Sys, Late, Procs }
 
 pub const S_OK: i32 = 0

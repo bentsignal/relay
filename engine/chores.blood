@@ -38,6 +38,7 @@ pub fn chore_worker(chores: std.sync.Channel<Chore>, done: std.sync.Channel<Chor
 }
 
 priv fn setup() -> ChoreDone needs { win.Os, win.Spawn, std.Unsafe, std.sys.Fs, std.Log } {
+    if std.os.target() is .MacOs { return mac_setup() }
     let .Some(script) = setup_script() else { return .Setup { ok: false, why: "The setup script is missing. Reinstall Relay." } }
     match run_setup(script) {
         .Exited { code } => if code == 0 { .Setup { ok: true, why: "" } } else {
@@ -50,6 +51,8 @@ priv fn setup() -> ChoreDone needs { win.Os, win.Spawn, std.Unsafe, std.sys.Fs, 
 }
 
 priv fn update(channel: proto.Channel, changed_channel: bool, done: std.sync.Channel<ChoreDone>) -> Result<(), std.sync.SendError<ChoreDone>> needs { win.Os, std.Unsafe, std.sys.Fs, std.Log } {
+    // A Mac copy doesn't update itself yet.
+    if std.os.target() is .MacOs { return done.send(.Update { state: .UpToDate }) }
     done.send(.Update { state: .Checking })?
     let found: Result<Option<Release>, str> = try { .Ok(check(channel, changed_channel)?) } catch { win.Error { what, .. } => .Err(what) }
     let r = match found {

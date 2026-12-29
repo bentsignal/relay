@@ -4,7 +4,7 @@ namespace win
 
 /// The engine insists on an object to report events to. Vial asks for its state instead, so these
 /// do nothing; they may be called from any thread.
-@c_fn("vial_notify_query") pub fn notify_query(me: u64, _iid: u64, out: u64) -> i32 needs { Api } {
+@target(os: "windows") @c_fn("vial_notify_query") pub fn notify_query(me: u64, _iid: u64, out: u64) -> i32 needs { Api } {
     // The object keeps its own address in its last field.
     Api.copy_mem(out, me + 40, 8)
     0

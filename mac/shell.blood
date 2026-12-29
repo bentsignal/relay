@@ -1,0 +1,143 @@
+/// The program's place on a Mac: time, its own path, starting programs, one copy at a time, and the
+/// menu bar item that stands in for Windows' notification area icon.
+namespace mac
+
+/// `s` as a NUL-terminated C string.
+pub fn cstr(s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    b.push(0)
+    b
+}
+
+/// The host clock in 100 ns units, as `win.now` counts.
+pub fn now_100ns() -> i64 needs { Os } { (now_ns() / 100).to_i64() }
+
+/// The host clock in nanoseconds: mach time, which Core Audio's timestamps use too.
+pub fn now_ns() -> u64 needs { Os } {
+    let (numer, denom) = timebase()
+    let t = Api.mach_time()
+    // Apple silicon counts 24 MHz ticks (125/3 ns): split to keep the product in range.
+    t / denom.to_u64() * numer.to_u64() + t % denom.to_u64() * numer.to_u64() / denom.to_u64()
+}
+
+/// Sleeps until `now_ns()` reaches `deadline`, to within a few microseconds.
+pub fn sleep_until_ns(deadline: u64) needs { Os } {
+    let (numer, denom) = timebase()
+    let ticks = deadline / numer.to_u64() * denom.to_u64() + deadline % numer.to_u64() * denom.to_u64() / numer.to_u64()
+    let _ = Api.wait_until(ticks)
+}
+
+priv fn timebase() -> (u32, u32) needs { Os } {
+    let info: Vec<u32> = [0, 0]
+    let _ = Api.timebase(mut info.view_of_mut())
+    if info[0] == 0 || info[1] == 0 { (1, 1) } else { (info[0], info[1]) }
+}
+
+pub fn sleep_ms(ms: u32) needs { Os } { let _ = Api.usleep(ms * 1000) }
+
+/// Asks for the scheduling a realtime-ish thread gets: QOS_CLASS_USER_INTERACTIVE.
+pub fn promote_thread() -> bool needs { Os } { Api.set_qos(0x21, 0) == 0 }
+
+/// This program's own path.
+pub fn program_path() -> str needs { Os } {
+    let buf = Vec.filled(4096, 0u8)
+    let size: u32 = 4096
+    if Api.executable_path(mut buf.view_of_mut(), mut size) != 0 { return "" }
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 { n += 1 }
+    std.text.from_utf8_slice(buf.view_of()[0..n]) ?? ""
+}
+
+/// The `.app` bundle this program runs from, or empty when it runs loose.
+pub fn bundle_of(path: str) -> str {
+    let marker = ".app/Contents/MacOS/"
+    let at = try { path.find(marker)? } catch { NotFound { .. } => return "" }
+    path[0..at + 4].clone()
+}
+
+/// Opens an app bundle, or starts a program with `arg`, without waiting.
+pub fn open_path(path: str, arg: str) needs { Os } {
+    if path.ends_with(".app") { let _ = Api.open_app(cstr(path).view_of()); return }
+    let _ = Api.spawn(cstr(path).view_of(), cstr(arg).view_of(), cstr("").view_of())
+}
+
+/// Runs `path` with two arguments and waits for it: its exit status, or -1 when it didn't run.
+pub fn run_wait(path: str, a: str, b: str) -> i32 needs { Os } {
+    let pid = Api.spawn(cstr(path).view_of(), cstr(a).view_of(), cstr(b).view_of())
+    if pid <= 0 { -1 } else { Api.wait_pid(pid) }
+}
+
+/// Asks `pid` to end (SIGTERM).
+pub fn terminate(pid: u32) needs { Os } { let _ = Api.kill(pid.to_i32(), 15) }
+
+/// Starts this program again in place with `name` set to `value`. False when it couldn't.
+pub fn restart_with_env(name: str, value: str) -> bool needs { Os } {
+    Api.exec_with_env(cstr(name).view_of(), cstr(value).view_of()) != 0
+}
+
+pub fn pid_alive(pid: u32) -> bool needs { Os } { Api.pid_alive(pid.to_i32()) != 0 }
+
+pub fn pid() -> u32 needs { Os } { Api.getpid().to_u32() }
+
+/// Holds the lock on `path` until the process ends, so only one copy runs. False when another
+/// copy holds it.
+pub fn hold_lock(path: str) -> bool needs { Os } {
+    // O_RDWR | O_CREAT | O_CLOEXEC, 0600
+    let fd = Api.open_file(cstr(path).view_of(), 0x0102 | 0x0100_0000, 0x180)
+    if fd < 0 { return true }
+    // LOCK_EX | LOCK_NB; the descriptor stays open for the life of the process.
+    Api.flock(fd, 2 | 4) == 0
+}
+
+/// Starts AppKit on this, the main, thread. False when it isn't the main thread.
+pub fn shell_start() -> bool needs { Os } { Api.shell_start() != 0 }
+
+/// What the menu bar item's menu chose.
+@derive(Copy, Eq) pub enum Chosen { Nothing, Open, Quit }
+
+pub fn menubar_show(tip: str, open: str, quit: str) needs { Os } {
+    Api.menubar_show(cstr(tip).view_of(), cstr(open).view_of(), cstr(quit).view_of())
+}
+
+pub fn menubar_remove() needs { Os } { Api.menubar_remove() }
+
+/// Runs AppKit's events for up to `ms`, and says what the menu chose meanwhile.
+pub fn pump(ms: u32) -> Chosen needs { Os } {
+    match Api.shell_pump(ms.to_i32()) {
+        1 => .Open
+        2 => .Quit
+        _ => .Nothing
+    }
+}
+
+/// The local time as `2026-12-22 21.03.11`, as `win.time_stamp` writes it.
+pub fn time_stamp() -> str needs { Os } {
+    let t: Vec<i64> = [0]
+    let _ = Api.time(mut t.view_of_mut())
+    // struct tm: sec, min, hour, mday, mon, year, ...
+    let tm = Vec.filled(16, 0i32)
+    let _ = Api.local_time(t.view_of(), mut tm.view_of_mut())
+    "${tm[5] + 1900}-${two(tm[4] + 1)}-${two(tm[3])} ${two(tm[2])}.${two(tm[1])}.${two(tm[0])}"
+}
+
+priv fn two(n: i32) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+/// Whether `path` exists, without needing `std.sys.Fs`.
+pub fn file_exists(path: str) -> bool needs { Os } { Api.access(cstr(path).view_of(), 0) == 0 }
+
+/// The processes running the program at `path`, leaving out this one.
+pub fn pids_running(path: str) -> Vec<u32> needs { Os } {
+    let found: Vec<u32> = []
+    let pids = Vec.filled(4096, 0i32)
+    let n = Api.list_pids(mut pids.view_of_mut(), 4096 * 4)
+    let me = Api.getpid()
+    let buf = Vec.filled(4096, 0u8)
+    for i in 0..std.num.min(std.num.max(n, 0).to_u64(), pids.len()) {
+        let p = pids[i]
+        if p <= 0 || p == me { continue }
+        let len = Api.pid_path(p, mut buf.view_of_mut(), 4096)
+        if len <= 0 { continue }
+        if (std.text.from_utf8_slice(buf.view_of()[0..len.to_u64()]) ?? "") == path { found.push(p.to_u32()) }
+    }
+    found
+}

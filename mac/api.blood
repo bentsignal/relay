@@ -1,0 +1,96 @@
+/// The C functions `mac` calls: Core Audio, Core Foundation, libc, and `native/*`. Pointers are plain
+/// `u64` addresses, as in `win`.
+namespace mac
+
+/// A Core Audio property: what, which side (input, output or both) and which element.
+@repr(C) @derive(Copy, Eq) pub struct Address {
+    pub selector: u32
+    pub scope: u32 = SCOPE_GLOBAL
+    pub element: u32 = 0
+}
+
+@target(os: "macos")
+pub shareable extern service Api {
+    // Core Audio
+    fn has_property(id: u32, addr: Address) -> u8 = "AudioObjectHasProperty";
+    fn property_size(id: u32, addr: Address, qsize: u32, q: u64, mut size: u32) -> i32 = "AudioObjectGetPropertyDataSize";
+    fn property_u32s(id: u32, addr: Address, qsize: u32, q: u64, mut size: u32, @ptr mut data: [u32]) -> i32 = "AudioObjectGetPropertyData";
+    fn property_bytes(id: u32, addr: Address, qsize: u32, q: u64, mut size: u32, @ptr mut data: [u8]) -> i32 = "AudioObjectGetPropertyData";
+    fn property_f64(id: u32, addr: Address, qsize: u32, q: u64, mut size: u32, @ptr mut data: [f64]) -> i32 = "AudioObjectGetPropertyData";
+    fn property_f32(id: u32, addr: Address, qsize: u32, q: u64, mut size: u32, @ptr mut data: [f32]) -> i32 = "AudioObjectGetPropertyData";
+    fn property_ptr(id: u32, addr: Address, qsize: u32, @ptr q: [u64], mut size: u32, @ptr mut data: [u64]) -> i32 = "AudioObjectGetPropertyData";
+    fn property_uid_device(id: u32, addr: Address, qsize: u32, @ptr q: [u64], mut size: u32, @ptr mut data: [u32]) -> i32 = "AudioObjectGetPropertyData";
+    fn set_property_u32s(id: u32, addr: Address, qsize: u32, q: u64, size: u32, @ptr data: [u32]) -> i32 = "AudioObjectSetPropertyData";
+    fn set_property_f32(id: u32, addr: Address, qsize: u32, q: u64, size: u32, @ptr data: [f32]) -> i32 = "AudioObjectSetPropertyData";
+    fn settable(id: u32, addr: Address, mut yes: u8) -> i32 = "AudioObjectIsPropertySettable";
+
+    // Core Foundation
+    fn cf_string(alloc: u64, @ptr bytes: [u8], len: i64, encoding: u32, external: u8) -> u64 = "CFStringCreateWithBytes";
+    fn cf_length(s: u64) -> i64 = "CFStringGetLength";
+    fn cf_max_size(len: i64, encoding: u32) -> i64 = "CFStringGetMaximumSizeForEncoding";
+    fn cf_utf8(s: u64, @ptr mut buf: [u8], size: i64, encoding: u32) -> u8 = "CFStringGetCString";
+    fn cf_release(p: u64) = "CFRelease";
+
+    // libc
+    fn getpid() -> i32 = "getpid";
+    fn usleep(us: u32) -> i32 = "usleep";
+    fn executable_path(@ptr mut buf: [u8], mut size: u32) -> i32 = "_NSGetExecutablePath";
+    fn mach_time() -> u64 = "mach_absolute_time";
+    fn kill(pid: i32, sig: i32) -> i32 = "kill";
+
+    // native/audio.c
+    fn io_open(device: u32, input: i32, room: u64, mut status: i32) -> u64 = "relay_io_open";
+    fn io_start(io: u64) -> i32 = "relay_io_start";
+    fn io_stop(io: u64) = "relay_io_stop";
+    fn io_wake(io: u64) = "relay_io_wake";
+    fn io_close(io: u64) = "relay_io_close";
+    fn io_wait(io: u64, ms: i32) -> i32 = "relay_io_wait";
+    fn io_fill(io: u64) -> u64 = "relay_io_fill";
+    fn io_room(io: u64) -> u64 = "relay_io_room";
+    fn io_period(io: u64) -> u32 = "relay_io_period";
+    fn io_cycles(io: u64) -> u64 = "relay_io_cycles";
+    fn io_lost(io: u64) -> u64 = "relay_io_lost";
+    fn io_missed(io: u64) -> u64 = "relay_io_missed";
+    fn io_failed(io: u64) -> u32 = "relay_io_failed";
+    fn io_read(io: u64, @ptr mut out: [f32], frames: u64) -> u64 = "relay_io_read";
+    fn io_write(io: u64, @ptr samples: [f32], frames: u64) -> u64 = "relay_io_write";
+    fn device_changes() -> u32 = "relay_device_changes";
+    fn device_counter() -> u64 = "relay_device_counter";
+
+    // native/shell.m
+    fn shell_start() -> i32 = "relay_shell_start";
+    fn menubar_show(@ptr tip: [u8], @ptr open: [u8], @ptr quit: [u8]) = "relay_menubar_show";
+    fn menubar_remove() = "relay_menubar_remove";
+    fn shell_pump(ms: i32) -> i32 = "relay_shell_pump";
+    fn open_app(@ptr path: [u8]) -> i32 = "relay_open_app";
+    fn spawn(@ptr path: [u8], @ptr a: [u8], @ptr b: [u8]) -> i32 = "relay_spawn";
+    fn wait_pid(pid: i32) -> i32 = "relay_wait";
+    fn exec_with_env(@ptr name: [u8], @ptr value: [u8]) -> i32 = "relay_exec_with_env";
+    fn pid_alive(pid: i32) -> i32 = "relay_pid_alive";
+
+    // files, time and threads
+    fn open_file(@ptr path: [u8], flags: i32, mode: i32) -> i32 = "open";
+    fn flock(fd: i32, how: i32) -> i32 = "flock";
+    fn access(@ptr path: [u8], mode: i32) -> i32 = "access";
+    fn list_pids(@ptr mut pids: [i32], bytes: i32) -> i32 = "proc_listallpids";
+    fn pid_path(pid: i32, @ptr mut buf: [u8], size: u32) -> i32 = "proc_pidpath";
+    fn timebase(@ptr mut info: [u32]) -> i32 = "mach_timebase_info";
+    fn wait_until(deadline: u64) -> i32 = "mach_wait_until";
+    fn set_qos(class: u32, priority: i32) -> i32 = "pthread_set_qos_class_self_np";
+    fn time(@ptr mut t: [i64]) -> i64 = "time";
+    fn local_time(@ptr t: [i64], @ptr mut tm: [i32]) -> u64 = "localtime_r";
+}
+
+pub bundle Os = { Api }
+
+/// A Core Audio status as text: its four letters when it has them.
+pub fn status_text(status: i32) -> str {
+    let code = status.to_u32()
+    let out = ""
+    for i in 0..4u32 {
+        let b = (code >> (24 - i * 8) & 0xff).to_u8()
+        if b < 32 || b > 126 { return "${status}" }
+        out.push(std.text.from_utf8_slice([b]) ?? "?")
+    }
+    "'${out}'"
+}
