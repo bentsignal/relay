@@ -61,6 +61,16 @@ test "a very quiet microphone is turned up in Windows as far as it goes" {
     assert about(p.gain_db, 12.0) && about(p.compressor.makeup_db, 8.0)
 }
 
+test "a very quiet microphone without a Windows level says so, and where its voice ends up" {
+    let p = plan_mic(room(-82.0), take(-80.0, -49.0, -36.0, -30.0, 0), take(-80.0, -41.0, -28.0, -22.0, 0), .None)
+    assert about(p.gain_db, 12.0) && about(p.compressor.makeup_db, 12.0)
+    assert p.notes[0].contains("the most Relay gives") && p.notes[0].contains("near -25")
+    assert p.notes[1].contains("very quietly")
+    // A microphone that only needs the gain hears nothing about it.
+    let ok = plan_mic(room(-70.0), take(-68.0, -30.0, -14.0, -10.0, 0), take(-68.0, -22.0, -8.0, -4.0, 0), .None)
+    for n in ok.notes { assert !n.contains("very quietly") }
+}
+
 test "without a Windows level the setup says what to do about clipping" {
     let p = plan_mic(room(-70.0), take(-66.0, -14.0, -2.0, -0.5, 10), take(-66.0, -6.0, 0.0, 0.0, 200), .None)
     assert p.windows_change_db == 0.0

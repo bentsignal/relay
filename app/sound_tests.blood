@@ -129,3 +129,28 @@ test "the level check asks how loud only after the test sound, and not after Goo
         ]
     } } }
 }
+
+test "typing into a setting's box and pressing Enter sets it" {
+    provide { std.Unsafe } { provide { win.Api, win.Call, std.sys.Host } {
+        let p = Post { mail: std.sync.Mutex.new(Mail {}) }
+        let (s, w) = default_window()
+        let mic = Target.Strip { id: 3 }
+        s.fx = .Some(mic)
+        s.sound.part = .Compressor
+        step(mut w, s)
+        let field = sheet("body").child("detail").child("settings").child("comp-threshold").child("value").child("box").child("field")
+        assert w.rect_of(field).is_some()
+        w.input_with(mut s, .Focus { id: field }, draw, test_on)
+        w.input_with(mut s, .Key { key: .End }, draw, test_on)
+        for _ in 0..8 { w.input_with(mut s, .Key { key: .Backspace }, draw, test_on); settle(mut s, p); step(mut w, s) }
+        w.input_with(mut s, .Commit { text: "-40" }, draw, test_on)
+        settle(mut s, p)
+        step(mut w, s)
+        w.input_with(mut s, .Key { key: .Enter }, draw, test_on)
+        settle(mut s, p)
+        assert (s.effects_of(mic) ?? proto.Effects {}).compressor.threshold_db == -40.0
+        assert s.sound.typing.is_none()
+        let Post { mail } = move p
+        let _ = mail.into_inner()
+    } }
+}

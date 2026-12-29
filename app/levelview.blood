@@ -35,9 +35,17 @@ pub fn level_check(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
             } else {
                 big_button(mut v, "test", if s.sound.tested { "Play it again" } else { "Play a test sound" }, c.fixes == 0, th, .Sound { m: .TestSound { bus: c.bus } })
             }
-            if c.fixes > 0 { big_button(mut v, "fix", if c.fixes == 1 { "Fix it" } else { "Fix all ${c.fixes}" }, true, th, .Cmd { command: .FixLevels { bus: c.bus } }) }
+            // Fix also turns the end down to match, so it is named by what is off.
+            let off = off_count(c)
+            if c.fixes > 0 { big_button(mut v, "fix", if off <= 1 { "Fix it" } else { "Fix all ${off}" }, true, th, .Cmd { command: .FixLevels { bus: c.bus } }) }
         }
     }
+}
+
+pub fn off_count(c: proto.LevelCheck) -> u64 {
+    let n: u64 = 0
+    for st in c.stages { if !st.ok { n += 1 } }
+    n
 }
 
 /// The stages in order, grouped by the input they belong to, joined by a line.

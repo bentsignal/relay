@@ -156,7 +156,15 @@ pub fn plan_mic(noise: Measure, normal: Measure, loud: Measure, windows: Option<
     let want = SPEECH_TARGET_DB - speech
     plan.gain_db = std.f32.round(std.f32.clamp(want, MIN_GAIN_DB, MAX_GAIN_DB) * 2.0) / 2.0
     let makeup = std.f32.clamp(want - plan.gain_db, 0.0, 12.0)
-    plan.notes.push("Gain ${signed_db(plan.gain_db)}: your normal voice sits near ${db1(SPEECH_TARGET_DB)} dB, with room above it for loud moments.")
+    let short = want - plan.gain_db - makeup
+    if makeup < 0.5 {
+        plan.notes.push("Gain ${signed_db(plan.gain_db)}: your normal voice sits near ${db1(SPEECH_TARGET_DB)} dB, with room above it for loud moments.")
+    } else {
+        plan.notes.push("Gain ${signed_db(plan.gain_db)}, the most Relay gives, and ${signed_db(std.f32.round(makeup * 2.0) / 2.0)} more from the compressor: your normal voice sits near ${db1(SPEECH_TARGET_DB - short)} dB.")
+    }
+    if short > 2.0 || (makeup >= 0.5 && plan.windows_change_db <= 0.0) {
+        plan.notes.push("Your microphone comes in very quietly. Turning it up on the microphone itself, or in Windows' sound settings, would add less hiss than Relay's gain.")
+    }
     let after = plan.gain_db + makeup
 
     // Noise: suppression when the room would be heard, a gate when there is a clear gap.
