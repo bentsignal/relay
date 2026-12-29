@@ -270,7 +270,7 @@ priv fn menu_row(mut v: ui.View<Msg>, it: Item, t: Theme) {
     }
     let f = font(T_LABEL, ui.FACE_REGULAR)
     let label = fit(mut v, it.label, f, MENU_W - 32.0)
-    let st = v.style(ui.Style { font: f, color: .Some(if it.danger { t.bad } else { t.text }), radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(t.raised), pad: ui.Insets.xy(10.0, 7.0) })
+    let st = v.style(ui.Style { font: f, color: .Some(if it.danger { t.bad } else { t.text }), radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(t.raised), pad: label_pad(MENU_ROW, T_LABEL, 10.0) })
     v.button_box("item", label, .Fill, .Fixed(MENU_ROW), st, it.msg.clone())
 }
 

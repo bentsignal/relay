@@ -8,8 +8,7 @@ pub const T_LABEL: f32 = 13.0
 pub const T_BODY: f32 = 14.0
 pub const T_TITLE: f32 = 15.0
 pub const T_HEAD: f32 = 18.0
-/// How tall buttons and chips are. A button's text is one line only while the room for it is
-/// under about twice the font's size, so taller buttons pad their text.
+/// How tall buttons and chips are.
 pub const BUTTON_H: f32 = 30.0
 pub const CHIP_H: f32 = 26.0
 
@@ -115,7 +114,7 @@ pub fn dot(mut v: ui.View<Msg>, key: str, color: ui.Color, size: f32) {
 pub fn button(mut v: ui.View<Msg>, key: str, label: str, t: Theme, move msg: Msg) {
     let f = ui.Font.aligned(T_LABEL, ui.FACE_REGULAR, .Center)
     let w = v.measure_text(label, f) + 28.0
-    let st = v.style(ui.Style { font: f, pad: ui.Insets.xy(0.0, 5.0), color: .Some(t.text), radius: 7.0, bg: .Some(t.raised), hover_bg: .Some(ui.Color.mix_srgb(t.raised, t.text, 0.08)), pressed_bg: .Some(t.border) })
+    let st = v.style(ui.Style { font: f, pad: label_pad(BUTTON_H, T_LABEL, 0.0), color: .Some(t.text), radius: 7.0, bg: .Some(t.raised), hover_bg: .Some(ui.Color.mix_srgb(t.raised, t.text, 0.08)), pressed_bg: .Some(t.border) })
     v.button_box(key, label, .Fixed(w), .Fixed(BUTTON_H), st, msg)
 }
 
@@ -123,7 +122,7 @@ pub fn button(mut v: ui.View<Msg>, key: str, label: str, t: Theme, move msg: Msg
 pub fn primary_button(mut v: ui.View<Msg>, key: str, label: str, t: Theme, move msg: Msg) {
     let f = ui.Font.aligned(T_LABEL, ui.FACE_SEMIBOLD, .Center)
     let w = v.measure_text(label, f) + 32.0
-    let st = v.style(ui.Style { font: f, pad: ui.Insets.xy(0.0, 5.0), color: .Some(t.accent_text), radius: 7.0, bg: .Some(t.accent), hover_bg: .Some(ui.Color.mix_srgb(t.accent, t.bg, 0.1)), pressed_bg: .Some(ui.Color.mix_srgb(t.accent, t.bg, 0.2)) })
+    let st = v.style(ui.Style { font: f, pad: label_pad(BUTTON_H, T_LABEL, 0.0), color: .Some(t.accent_text), radius: 7.0, bg: .Some(t.accent), hover_bg: .Some(ui.Color.mix_srgb(t.accent, t.bg, 0.1)), pressed_bg: .Some(ui.Color.mix_srgb(t.accent, t.bg, 0.2)) })
     v.button_box(key, label, .Fixed(w), .Fixed(BUTTON_H), st, msg)
 }
 
@@ -134,7 +133,7 @@ pub fn chip(mut v: ui.View<Msg>, key: str, label: str, on: bool, w: f32, t: Them
     let text = if w > 0.0 { fit(mut v, label, f, w - 14.0) } else { label.clone() }
     let (bg, fg) = if on { (t.accent, t.accent_text) } else { (t.raised, t.muted) }
     let hover = if on { ui.Color.mix_srgb(t.accent, t.bg, 0.1) } else { t.card_hover }
-    let st = v.style(ui.Style { font: f, pad: ui.Insets.zero(), color: .Some(fg), hover_color: .Some(if on { fg } else { t.text }), radius: 6.0, bg: .Some(bg), hover_bg: .Some(hover) })
+    let st = v.style(ui.Style { font: f, pad: label_pad(CHIP_H, T_SMALL, 0.0), color: .Some(fg), hover_color: .Some(if on { fg } else { t.text }), radius: 6.0, bg: .Some(bg), hover_bg: .Some(hover) })
     v.button_box(key, text, .Fixed(width), .Fixed(CHIP_H), st, msg)
 }
 
@@ -160,7 +159,7 @@ pub fn segmented(mut v: ui.View<Msg>, key: str, labels: [str], pick: u64, t: The
             let on = i == pick
             let f = ui.Font.aligned(T_LABEL, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center)
             let w = v.measure_text(labels[i], f) + 28.0
-            let st = v.style(ui.Style { font: f, pad: ui.Insets.zero(), color: .Some(if on { t.text } else { t.muted }), hover_color: .Some(t.text), radius: 5.0, bg: .Some(if on { t.card } else { ui.Color.clear() }), hover_bg: .Some(if on { t.card } else { t.card_hover }) })
+            let st = v.style(ui.Style { font: f, pad: label_pad(BUTTON_H - 4.0, T_LABEL, 0.0), color: .Some(if on { t.text } else { t.muted }), hover_color: .Some(t.text), radius: 5.0, bg: .Some(if on { t.card } else { ui.Color.clear() }), hover_bg: .Some(if on { t.card } else { t.card_hover }) })
             v.button_box(labels[i], labels[i], .Fixed(w), .Fixed(BUTTON_H - 4.0), st, choose(i))
         }
     }
@@ -173,6 +172,11 @@ pub fn button_w(mut v: ui.View<Msg>, label: str, primary: bool) -> f32 {
 
 /// A thin line across.
 pub fn rule(mut v: ui.View<Msg>, key: str, t: Theme) { v.rect(key, ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.border) }) }) }
+
+/// The padding that keeps a button's label on one centred line. The toolkit lays a label out as
+/// text that wraps from the top left once the room for it is more than 2.2 times the font's size,
+/// so every button `h` tall with a `size` font pads its label down to one line's height.
+pub fn label_pad(h: f32, size: f32, side: f32) -> ui.Insets { ui.Insets.xy(side, std.f32.max((h - size * 1.5) / 2.0, 0.0)) }
 
 /// The colour of an output group's tag.
 pub fn group_color(t: Theme, g: Group) -> ui.Color { match g { .AppsHear => t.tag_b, .ToNet => t.tag_n, _ => t.tag_a } }

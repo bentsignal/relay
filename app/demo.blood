@@ -1,6 +1,6 @@
 /// A developer switch for trying the window without an engine. `RELAY_DEMO_STATE=<file>` shows
 /// the `proto.EngineState` in that JSON file, with levels that move. `RELAY_DEMO_VIEW` opens parts
-/// of the window, comma separated: `settings`, `network`, `status`, `lost`, `lost:fresh`,
+/// of the window, with or without a demo state, comma separated: `settings`, `network`, `status`, `lost`, `lost:fresh`,
 /// `tip:<text>`, `fx:strip:<id>`, `fx:bus:<id>`, `menu:add:<group>` (`mics`, `computer`, `from-net`,
 /// `you-hear`, `apps-hear`, `to-net`), `menu:strip:<id>`, `menu:bus:<id>`, `menu:share:<peer>`,
 /// `peer:<id>`, `rename:device`, `rename:strip:<id>`, `rename:virtual:<speaker|mic>:<index>`,
@@ -22,6 +22,11 @@ pub fn State.start_demo(mut s: State, path: str) needs { std.sys.Fs, std.sys.Env
     s.connected = true
     s.ever = true
     if read_demo(path) is .Some(e) { s.take_state(e.clone()) } else { s.tell("Can't read the demo state in ${path}", true) }
+    s.open_views()
+}
+
+/// Opens what `RELAY_DEMO_VIEW` asks for, with or without an engine.
+pub fn State.open_views(mut s: State) needs { std.sys.Env } {
     let view = std.sys.Env.var_non_empty("RELAY_DEMO_VIEW") ?? ""
     for part in view.split(",") { s.open_demo(part.trim()) }
 }

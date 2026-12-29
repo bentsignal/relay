@@ -152,6 +152,28 @@ pub fn window_titled(class: str, title: str) -> u64 needs { Os } {
     }
 }
 
+/// Every window of a class with this exact title, whichever program has it.
+pub fn windows_titled(class: str, title: str) -> Vec<u64> needs { Os } {
+    let found = Vec.new()
+    let hwnd: u64 = 0
+    loop {
+        hwnd = Api.find_window(0, hwnd, wide(class).view_of(), 0)
+        if hwnd == 0 { return found }
+        if window_title(hwnd) == title { found.push(hwnd) }
+    }
+}
+
+/// This program's own window of a class with this exact title, or 0. Another copy may have one too.
+pub fn own_window_titled(class: str, title: str) -> u64 needs { Os } {
+    let me = Api.process_id()
+    for hwnd in windows_titled(class, title) {
+        let pid: u32 = 0
+        let _ = Api.window_process(hwnd, mut pid)
+        if pid == me { return hwnd }
+    }
+    0
+}
+
 /// Colours a window's title bar, `0xrrggbb`. Windows 10 cannot, and leaves it as it is.
 pub fn set_title_colour(hwnd: u64, colour: u32) needs { Os } {
     let bgr = (colour & 0xff) << 16 | colour & 0xff00 | colour >> 16
