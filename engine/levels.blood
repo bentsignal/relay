@@ -1,0 +1,167 @@
+/// The level check: every volume a sound passes on its way to an output, in plain words, what is
+/// off, and what Fix sets. Relay's own devices and gains should pass sound on as it is; how loud it
+/// is gets set once, at the end, on the real speakers or headphones.
+namespace engine
+
+/// A device's volume as the check sees it.
+@derive(Eq)
+pub struct DeviceFacts {
+    pub key: str
+    pub name: str
+    pub volume: win.Volume
+}
+
+/// A program's own volume in Windows' volume mixer.
+@derive(Eq)
+pub struct AppFacts { pub process: str, pub name: str, pub scalar: f32, pub muted: bool }
+
+@derive(Copy, Eq) pub enum SoundKind { Computer, App, Mic, Other }
+
+/// One input routed to the output.
+@derive(Eq)
+pub struct StripFacts {
+    pub id: u32
+    pub name: str
+    pub kind: SoundKind
+    pub gain_db: f32
+    pub mute: bool
+    /// Relay's speakers for computer sound, the microphone for a mic.
+    pub device: Option<DeviceFacts> = .None
+    pub apps: Vec<AppFacts> = []
+}
+
+@derive(Eq)
+pub struct LevelFacts {
+    pub bus: u32
+    pub bus_name: str
+    pub bus_gain_db: f32
+    pub bus_mute: bool
+    pub strips: Vec<StripFacts> = []
+    /// The real speakers or headphones the output plays on; none for Relay Mic or the network.
+    pub device: Option<DeviceFacts> = .None
+}
+
+/// A change Fix makes.
+@derive(Eq)
+pub enum LevelFix {
+    StripGain { id: u32, db: f32 }
+    StripUnmute { id: u32 }
+    BusGain { id: u32, db: f32 }
+    BusUnmute { id: u32 }
+    /// A device's volume as Windows' slider shows it, 0 to 1, unmuted.
+    DeviceScalar { key: str, scalar: f32 }
+    DeviceDb { key: str, db: f32 }
+    DeviceUnmute { key: str }
+    App { key: str, process: str, scalar: f32 }
+}
+
+priv fn percent(scalar: f32) -> str { "${std.text.fmt_f32_fixed(std.f32.round(scalar * 100.0), 0)} %" }
+
+/// What a program's volume is in dB: Windows applies it as a plain multiplier.
+priv fn app_db(scalar: f32) -> f32 { dsp.gain_to_db(std.f32.max(scalar, 0.001)) }
+
+/// A program this far down in the volume mixer is called out.
+priv const APP_LOW: f32 = 0.5
+/// A Relay gain this far from 0 dB is called out.
+priv const GAIN_OFF_DB: f32 = 6.0
+
+/// What the check shows, what Fix would do, and the line above it all.
+pub fn check_levels(f: LevelFacts) -> (Vec<proto.LevelStage>, Vec<LevelFix>, str) {
+    let stages: Vec<proto.LevelStage> = []
+    let fixes: Vec<LevelFix> = []
+    let out_name = match f.device {
+        .Some(d) => d.name.clone()
+        .None => f.bus_name.clone()
+    }
+    // How much louder each input's way gets from the fixes; the loudest decides the end.
+    let raise: f32 = -120.0
+    let any_path = false
+    for s in f.strips {
+        let up: f32 = 0.0
+        for a in s.apps {
+            let low = a.muted || a.scalar < APP_LOW
+            let advice = if a.muted { "Muted in Windows' volume mixer. Fix unmutes it." } else if low { "Turned down in Windows' volume mixer. Fix sets it to 100 %." } else { "" }
+            stages.push(proto.LevelStage { what: "${a.name}'s volume in Windows", value: if a.muted { "Muted" } else { percent(a.scalar) }, ok: !low, advice, group: s.name.clone() })
+            if low && s.device.is_some() {
+                let key = match s.device { .Some(d) => d.key.clone(), .None => "" }
+                fixes.push(.App { key, process: a.process.clone(), scalar: 1.0 })
+                if !a.muted { up = std.f32.max(up, 0.0 - app_db(a.scalar)) }
+            }
+        }
+        match s.device {
+            .Some(d) => {
+                let v = d.volume
+                if s.kind == .Computer {
+                    let off = v.muted || v.scalar < 0.99
+                    let advice = if off { "Relay's speakers should pass sound on as it is. Fix sets them to 100 % and turns ${out_name} down to match." } else { "" }
+                    stages.push(proto.LevelStage { what: "Windows' volume for ${d.name}", value: if v.muted { "Muted" } else { percent(v.scalar) }, ok: !off, advice, group: s.name.clone() })
+                    if off {
+                        fixes.push(.DeviceScalar { key: d.key.clone(), scalar: 1.0 })
+                        if !v.muted { up += v.max_db - v.db }
+                    }
+                } else if s.kind == .Mic {
+                    stages.push(proto.LevelStage { what: "Windows' level for ${d.name}", value: if v.muted { "Muted" } else { percent(v.scalar) }, ok: !v.muted, advice: if v.muted { "The microphone is muted in Windows. Fix unmutes it." } else { "Set up my mic sets this for you." }, group: s.name.clone() })
+                    if v.muted { fixes.push(.DeviceUnmute { key: d.key.clone() }) }
+                }
+            }
+            .None => {}
+        }
+        let gain_off = s.kind != .Mic && std.f32.abs(s.gain_db) > GAIN_OFF_DB
+        let advice = if s.mute { "Muted in Relay. Fix unmutes it." } else if gain_off { "Far from 0 dB. Fix sets it to 0 dB and moves the difference to ${out_name}." } else { "" }
+        stages.push(proto.LevelStage { what: "Relay: ${s.name}'s gain", value: if s.mute { "Muted" } else { dsp.signed_db(s.gain_db) }, ok: !s.mute && !gain_off, advice, group: s.name.clone() })
+        if s.mute { fixes.push(.StripUnmute { id: s.id }) }
+        if gain_off {
+            fixes.push(.StripGain { id: s.id, db: 0.0 })
+            up -= s.gain_db
+        }
+        if !s.mute && s.kind != .Mic {
+            raise = std.f32.max(raise, up)
+            any_path = true
+        }
+    }
+    let bus_off = std.f32.abs(f.bus_gain_db) > GAIN_OFF_DB
+    stages.push(proto.LevelStage {
+        what: "Relay: ${f.bus_name}'s gain", value: if f.bus_mute { "Muted" } else { dsp.signed_db(f.bus_gain_db) }, ok: !f.bus_mute && !bus_off
+        advice: if f.bus_mute { "Muted in Relay. Fix unmutes it." } else if bus_off { "Far from 0 dB. Fix sets it to 0 dB and moves the difference to ${out_name}." } else { "" }
+    })
+    if f.bus_mute { fixes.push(.BusUnmute { id: f.bus }) }
+    let common: f32 = if bus_off { 0.0 - f.bus_gain_db } else { 0.0 }
+    if bus_off { fixes.push(.BusGain { id: f.bus, db: 0.0 }) }
+    let louder = (if any_path { raise } else { 0.0 }) + common
+    // How much louder it ends up after Fix, when the end can't make up for all of it.
+    let net = louder
+    match f.device {
+        .Some(d) => {
+            let v = d.volume
+            let silent = v.muted || v.scalar < 0.05
+            stages.push(proto.LevelStage { what: "Windows' volume for ${d.name}", value: if v.muted { "Muted" } else { percent(v.scalar) }, ok: !silent, advice: if v.muted { "Muted in Windows. Fix unmutes it." } else if silent { "Almost off. Fix sets it to 25 %." } else { "This is where to set how loud you hear it." } })
+            if v.muted { fixes.push(.DeviceUnmute { key: d.key.clone() }) }
+            if silent && !v.muted {
+                fixes.push(.DeviceScalar { key: d.key.clone(), scalar: 0.25 })
+                net = 0.0
+            } else if std.f32.abs(louder) >= 0.5 {
+                // Keeps it as loud as before: what got louder on the way is taken off at the end.
+                let can = std.f32.clamp(v.db - louder, v.min_db, v.max_db)
+                fixes.push(.DeviceDb { key: d.key.clone(), db: can })
+                net = louder + can - v.db
+            } else {
+                net = 0.0
+            }
+        }
+        .None => stages.push(proto.LevelStage { what: "What happens next", value: "", ok: true, advice: "The program that listens to ${f.bus_name} sets its own level." })
+    }
+    let n: u64 = 0
+    for s in stages { if !s.ok { n += 1 } }
+    let summary = if fixes.is_empty() {
+        "Everything on the way passes sound at full level. Set how loud it is with ${out_name}'s volume."
+    } else {
+        let what = if n == 1 { "1 thing is" } else { "${n} things are" }
+        let after = if net > 1.0 {
+            " After Fix it will be about ${std.text.fmt_f32_fixed(net, 0)} dB louder than now: ${out_name} can't go lower."
+        } else if net < -1.0 {
+            " After Fix it will be about ${std.text.fmt_f32_fixed(0.0 - net, 0)} dB quieter: ${out_name} is already at full volume."
+        } else { "" }
+        "${what} off on the way to ${out_name}.${after}"
+    }
+    (stages, fixes, summary)
+}

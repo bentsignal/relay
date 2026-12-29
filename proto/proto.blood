@@ -301,6 +301,8 @@ pub struct EngineState {
     pub video: Video = Video {}
     pub update: Update = Update {}
     pub engine: EngineHealth = EngineHealth {}
+    pub mic_setup: MicSetup = MicSetup {}
+    pub levels: LevelCheck = LevelCheck {}
 }
 
 @derive(Copy, Eq, std.Json)
@@ -369,6 +371,41 @@ pub enum Command {
     SetChannel { channel: Channel }
     CheckForUpdates
     ApplyUpdate
+
+    /// Starts the guided setup of a microphone strip, or starts it over.
+    StartMicSetup { strip: u32 }
+    /// Listens to the strip's microphone for `seconds`, as it arrives, before Relay changes anything.
+    MicListen { take: Take, seconds: f32 }
+    /// Sets Windows' level for the microphone, the strip's gain and its effects from the three takes.
+    MicApply
+    /// Records `seconds` from the microphone, then plays it back as others will hear it.
+    MicRecord { seconds: f32 }
+    MicReplay
+    /// How the playback sounded. Too quiet or too loud moves the gain and plays it again.
+    MicAnswer { answer: Answer }
+    /// Puts back everything the setup changed.
+    MicUndo
+    /// Closes the setup, keeping what it set.
+    EndMicSetup
+
+    /// Shows every volume a sound passes on its way to output `bus`, and what is off.
+    CheckLevels { bus: u32 }
+    /// Sets what the check found off to the recommended values, keeping the loudness the same.
+    FixLevels { bus: u32 }
+    /// Plays a short test sound through output `bus`.
+    PlayTestSound { bus: u32 }
+    /// Too quiet or too loud: moves the volume of the device the output plays on, and plays again.
+    LevelAnswer { bus: u32, answer: Answer }
+    /// Puts back what the level check changed.
+    UndoLevels
+    EndLevelCheck
+    /// Sets Windows' volume for a device, from 0 to 100.
+    SetDeviceVolume { key: str, percent: f32 }
+    /// Plays a WAV file through output `bus`.
+    PlayFile { bus: u32, path: str }
+    /// Sets a strip's or bus's EQ to a preset, by name: "Flat", "Voice clarity", "Cut rumble",
+    /// "Warmer", "Brighter", "Less harsh", "Music: fuller", "Bass boost".
+    SetEqPreset { part: Part, preset: str }
 
     /// Stops the engine: Relay quits, and its virtual devices go away.
     Quit

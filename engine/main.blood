@@ -260,7 +260,7 @@ priv fn messages(s: Shared, hwnd: u64) needs { video.Os, std.Unsafe } {
 }
 
 /// The engine's work: the connected windows, the mixer's settings, devices and chores.
-priv fn serve(s: Shared, token: str, file: str, data: str, cfg: Config, jobs: std.sync.Channel<Job>, virt_jobs: std.sync.Channel<VirtJob>, virt: std.sync.Shared<std.sync.Mutex<VirtShared>>, chores: std.sync.Channel<Chore>, done: std.sync.Channel<ChoreDone>, graphs: std.sync.Channel<mixer.Graph<mixer.NoProcessor>>, svc: net.Service, net_jobs: std.sync.Channel<NetAudioJob>, video_jobs: std.sync.Channel<VideoJob>) needs { video.Os, win.Opened, std.Unsafe, std.sys.Net, std.sys.Fs, std.sys.Clock, std.Log } {
+priv fn serve(s: Shared, token: str, file: str, data: str, cfg: Config, jobs: std.sync.Channel<Job>, virt_jobs: std.sync.Channel<VirtJob>, virt: std.sync.Shared<std.sync.Mutex<VirtShared>>, chores: std.sync.Channel<Chore>, done: std.sync.Channel<ChoreDone>, graphs: std.sync.Channel<mixer.Graph<mixer.NoProcessor>>, svc: net.Service, net_jobs: std.sync.Channel<NetAudioJob>, video_jobs: std.sync.Channel<VideoJob>) needs { video.Os, win.Opened, std.Unsafe, std.sys.Net, std.sys.Fs, std.sys.Clock, std.Log, codec.Native } {
     let opened: Option<Clients> = try { .Some(Clients.open(VERSION, token, file)?) } catch { std.sys.IoError { .. } => .None }
     let .Some(clients) = move opened else {
         std.Log.log(.Error, "engine", "couldn't listen for windows")
@@ -318,6 +318,7 @@ priv fn serve(s: Shared, token: str, file: str, data: str, cfg: Config, jobs: st
             }
         }
         e.windows = clients.count()
+        e.tune_poll()
         if now - last_tick >= 5_000_000 {
             last_tick = now
             e.tick()

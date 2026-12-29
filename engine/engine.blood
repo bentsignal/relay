@@ -88,6 +88,8 @@ pub linear struct Engine {
     pub quit: bool = false
     /// Windows connected; some scans only matter while one is open.
     pub windows: u64 = 0
+    /// The microphone setup and the level check (`tune.blood`).
+    pub tuner: Tuner = Tuner {}
 }
 
 /// Nanoseconds on the performance counter.
@@ -117,7 +119,8 @@ pub fn Engine.new(move cfg: Config, data: str, move graph: mixer.GraphHandle<mix
 /// Stops every stream and lets go of the graph. The mixer task closes the graph itself.
 pub fn Engine.close(move e: Engine) needs { video.Os, std.Unsafe } {
     e.end_video()
-    let Engine { graph, strips, buses, watcher, jobs, virt_jobs, virt, chores, net_jobs, video_jobs, sending, receiving, .. } = e
+    let Engine { graph, strips, buses, watcher, jobs, virt_jobs, virt, chores, net_jobs, video_jobs, sending, receiving, tuner, .. } = e
+    tuner.close()
     sending.drain_with { move s => { let VideoOut { ctl, .. } = s; release_send(move ctl) } }
     receiving.drain_with { move r => { let VideoIn { ctl, .. } = r; release_view(move ctl) } }
     video_jobs.release()
@@ -335,7 +338,7 @@ priv fn Engine.build_strip(mut e: Engine, id: u32) needs { video.Os, win.Opened,
     let rebuilding = old.is_some()
     let slot = match move old {
         .Some(p) => { let PortRt { slot, live, .. } = p; e.release(move live); slot }
-        .None => match free_slot(e.strips, mixer.MAX_STRIPS) {
+        .None => match free_slot(e.strips, TUNE_SLOT) {
             .Some(s) => s
             .None => return
         }
@@ -583,7 +586,7 @@ pub fn Engine.handle(mut e: Engine, cmd: proto.Command) needs { video.Os, win.Op
         }
         // Connecting, pairing and the service's settings are seen to by `serve`, which has the service.
         // The viewer's own button makes it the Relay Camera.
-        _ => {}
+        _ => e.tune_command(cmd)
     }
 }
 
@@ -874,6 +877,8 @@ pub fn Engine.state(e: Engine) -> proto.EngineState needs { video.Os } {
             overruns: late
             uptime_s: (now_ns() - e.started) / 1_000_000_000
         }
+        mic_setup: e.tuner.mic.clone()
+        levels: e.tuner.levels.clone()
     }
 }
 
