@@ -14,7 +14,7 @@ pub fn speaker_name(s: State, index: u8) -> str { windows_name(s, .Speaker, inde
 pub fn mic_name(s: State, index: u8) -> str { windows_name(s, .Mic, index) }
 
 priv fn windows_name(s: State, kind: proto.VirtualKind, index: u8) -> str {
-    let .Some(v) = virtual_device(s, kind, index) else { return "" }
+    let .Some(v) = virtual_device(s, kind, index) else { return if kind == .Speaker { "Removed virtual speaker" } else { "Removed virtual mic" } }
     let list = if kind == .Speaker { s.engine.devices.outputs.view_of() } else { s.engine.devices.inputs.view_of() }
     for d in list { if d.key == v.key && v.key.len() > 0 { return d.name.clone() } }
     if kind == .Speaker { "Speakers (${v.name})" } else { "Microphone (${v.name})" }
@@ -24,6 +24,12 @@ priv fn windows_name(s: State, kind: proto.VirtualKind, index: u8) -> str {
 pub fn virtual_device(s: State, kind: proto.VirtualKind, index: u8) -> Option<proto.VirtualDevice> {
     for v in s.engine.virtual_audio.devices { if v.kind == kind && v.index == index { return .Some(v.clone()) } }
     .None
+}
+
+/// Relay's first virtual speaker or microphone: the one "Use Relay as the Windows sound device" means.
+pub fn first_virtual(s: State, kind: proto.VirtualKind) -> u8 {
+    let all = virtual_indexes(s, kind)
+    if all.is_empty() { 0 } else { all[0] }
 }
 
 /// The indexes of the virtual devices of `kind`, in order.

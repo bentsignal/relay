@@ -12,7 +12,7 @@ pub fn settings_page(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
     v.scroll("settings", ui.Box { h: .Fixed(h), gap: 6.0, style: v.style(ui.Style { pad: ui.Insets { left: side, top: 8.0, right: side, bottom: 32.0 } }) }) { mut v =>
         settings_heading(mut v, "sound", "Sound", t)
         let relay_default = e.virtual_audio.is_default
-        row(mut v, "default", "Use Relay as the Windows sound device", "Apps play to ${speaker_name(s, 0)} and hear ${mic_name(s, 0)} as the microphone, unless you choose otherwise in them.", t) { mut v =>
+        row(mut v, "default", "Use Relay as the Windows sound device", "Apps play to ${speaker_name(s, first_virtual(s, .Speaker))} and hear ${mic_name(s, first_virtual(s, .Mic))} as the microphone, unless you choose otherwise in them.", t) { mut v =>
             toggle(mut v, "on", "Use Relay as the Windows sound device", relay_default, t, .Cmd { command: .MakeRelayDefault { on: !relay_default } })
         }
         settings_heading(mut v, "network", "Other computers", t)
