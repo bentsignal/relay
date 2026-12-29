@@ -1,0 +1,238 @@
+/// Stereo reverb: a pre-delay, early reflections tapped after it, and a late tail from a feedback
+/// delay network of eight lines with damping in the loop. Buffers are made once, in `Reverb.new`.
+namespace dsp
+
+/// Room for 500 ms of pre-delay, at any rate up to 48 kHz, plus a little.
+priv const PRE_SIZE: u64 = 32768
+priv const ER_SIZE: u64 = 8192
+priv const LINES: u64 = 8
+priv const LINE_SIZE: u64 = 4096
+priv const AP_SIZE: u64 = 1024
+priv const ER_TAPS: u64 = 12
+/// How long a change of level or the switch on and off takes, in samples.
+priv const REVERB_FADE: f32 = 960.0
+
+/// The late lines at 48 kHz: lengths with no common factor, 30 to 58 ms, so their echoes don't line up.
+priv fn line_len(i: u64) -> f32 {
+    match i { 0 => 1447.0, 1 => 1621.0, 2 => 1867.0, 3 => 2053.0, 4 => 2251.0, 5 => 2399.0, 6 => 2621.0, _ => 2797.0 }
+}
+
+/// The diffusers in front of the tail, at 48 kHz.
+priv fn ap_len(i: u64) -> f32 { match i { 0 => 211.0, 1 => 157.0, 2 => 563.0, _ => 409.0 } }
+
+/// Early reflections: when (ms), how loud, and which side; even ones left, odd ones right.
+priv fn tap(i: u64) -> (f32, f32) {
+    match i {
+        0 => (4.3, 0.84), 1 => (6.1, 0.80), 2 => (11.7, 0.66), 3 => (14.2, 0.62)
+        4 => (19.1, 0.55), 5 => (22.8, 0.51), 6 => (27.6, 0.43), 7 => (31.4, 0.40)
+        8 => (36.3, 0.34), 9 => (41.7, 0.31), 10 => (47.9, 0.26), _ => (53.2, 0.23)
+    }
+}
+
+pub struct Reverb {
+    priv params: ReverbParams
+    priv rate: f32
+    priv pre: Vec<f32>
+    priv er: Vec<f32>
+    priv lines: Vec<f32>
+    priv aps: Vec<f32>
+    /// Starts far from 0, so reading behind it never goes below.
+    priv pos: u64 = 1048576
+    priv len: [u64; 8]
+    priv ap: [u64; 4]
+    priv taps: [u64; 12]
+    priv tap_gain: [f32; 12]
+    priv fb: [f32; 8]
+    priv damp_state: [f32; 8]
+    priv damp: f32 = 0.0
+    priv lp_a: f32 = 0.0
+    priv hp_a: f32 = 0.0
+    /// What `fb`, `damp`, `lp_a` and `hp_a` glide to, so turning a knob doesn't click.
+    priv fb_t: [f32; 8]
+    priv damp_t: f32 = 0.0
+    priv lp_t: f32 = 0.0
+    priv hp_t: f32 = 0.0
+    priv lp_s: f32 = 0.0
+    priv hp_s: f32 = 0.0
+    priv hp_x: f32 = 0.0
+    /// The pre-delay, in samples. A change fades from the old one (`pd_old`) to the new over
+    /// `REVERB_FADE`, so it doesn't click; `pd_fade` goes from 0 to 1 while it does.
+    priv pd: u64 = 0
+    priv pd_old: u64 = 0
+    priv pd_fade: f32 = 1.0
+    priv pd_target: u64 = 0
+    priv g_dry: f32 = 1.0
+    priv g_early: f32 = 0.0
+    priv g_late: f32 = 0.0
+    /// 0 off, 1 on; it fades between them.
+    priv on: f32 = 0.0
+}
+
+/// A reverb with its buffers, ready for the audio thread.
+pub fn Reverb.new(rate: f32) -> Reverb {
+    let r = Reverb.empty(rate)
+    r.pre = Vec.filled(PRE_SIZE, 0.0)
+    r.er = Vec.filled(ER_SIZE, 0.0)
+    r.lines = Vec.filled(LINES * LINE_SIZE, 0.0)
+    r.aps = Vec.filled(4 * AP_SIZE, 0.0)
+    r
+}
+
+/// A reverb without buffers, for a slot nothing uses: it passes sound through.
+pub fn Reverb.empty(rate: f32) -> Reverb {
+    let k = rate / 48000.0
+    let r = Reverb { params: ReverbParams {}, rate, pre: [], er: [], lines: [], aps: [], len: [0; 8], ap: [0; 4], taps: [0; 12], tap_gain: [0.0; 12], fb: [0.0; 8], fb_t: [0.0; 8], damp_state: [0.0; 8] }
+    for i in 0..LINES { r.len[i] = std.num.min((line_len(i) * k).to_u64(), LINE_SIZE - 1) }
+    for i in 0..4 { r.ap[i] = std.num.min((ap_len(i) * k).to_u64(), AP_SIZE - 1) }
+    for i in 0..ER_TAPS {
+        let (ms, g) = tap(i)
+        r.taps[i] = (ms * 0.001 * rate).to_u64()
+        r.tap_gain[i] = g * 0.5
+    }
+    r.set_params(ReverbParams {})
+    r.settle()
+    r
+}
+
+pub fn Reverb.set_params(mut r: Reverb, p: ReverbParams) {
+    r.params = p
+    let decay = std.f32.clamp(p.decay_s, 0.05, 30.0)
+    // Each line loses 60 dB over the decay time.
+    for i in 0..LINES { r.fb_t[i] = std.f32.pow(10.0, -3.0 * r.len[i].to_f32() / (decay * r.rate)) }
+    let hi = std.f32.clamp(p.high_cut_hz, 200.0, r.rate * 0.45)
+    let lo = std.f32.clamp(p.low_cut_hz, 10.0, 2000.0)
+    r.lp_t = std.f32.exp(-2.0 * std.f32.PI * hi / r.rate)
+    r.hp_t = std.f32.exp(-2.0 * std.f32.PI * lo / r.rate)
+    // In the loop the highs fade a little faster each time round.
+    r.damp_t = std.f32.exp(-2.0 * std.f32.PI * std.f32.min(hi * 1.5, r.rate * 0.45) / r.rate)
+    r.pd_target = (std.f32.clamp(p.predelay_ms, 0.0, 500.0) * 0.001 * r.rate).to_u64()
+}
+
+/// Whether it does anything now: on, or still fading out.
+pub fn Reverb.is_active(r: Reverb) -> bool { r.params.enabled || r.on > 0.0 }
+
+priv fn Reverb.clear(mut r: Reverb) {
+    for x in mut r.pre { x = 0.0 }
+    for x in mut r.er { x = 0.0 }
+    for x in mut r.lines { x = 0.0 }
+    for x in mut r.aps { x = 0.0 }
+    r.damp_state = [0.0; 8]
+    r.lp_s = 0.0
+    r.hp_s = 0.0
+    r.hp_x = 0.0
+    r.pd = r.pd_target
+    r.pd_fade = 1.0
+    r.settle()
+}
+
+/// Jumps the gliding settings to where they are going, while nothing is heard.
+priv fn Reverb.settle(mut r: Reverb) {
+    r.fb = r.fb_t
+    r.damp = r.damp_t
+    r.lp_a = r.lp_t
+    r.hp_a = r.hp_t
+}
+
+
+pub fn Reverb.process(mut r: Reverb, mut left: [f32], mut right: [f32]) {
+    if r.pre.len() == 0 { return }
+    if !r.params.enabled && r.on <= 0.0 { return }
+    if r.params.enabled && r.on <= 0.0 { r.clear() }
+    let p = r.params
+    let n = left.len()
+    let dry_t = level_gain(p.dry_db)
+    let early_t = level_gain(p.early_db)
+    let late_t = level_gain(p.reverb_db) * 0.35
+    let on_t: f32 = if p.enabled { 1.0 } else { 0.0 }
+    let step = 1.0 / REVERB_FADE
+    let pm = PRE_SIZE - 1
+    let em = ER_SIZE - 1
+    let lm = LINE_SIZE - 1
+    let am = AP_SIZE - 1
+    for i in 0..n {
+        let xl = left[i]
+        let xr = right[i]
+        r.g_dry += std.f32.clamp(dry_t - r.g_dry, 0.0 - step, step)
+        r.g_early += std.f32.clamp(early_t - r.g_early, 0.0 - step, step)
+        r.g_late += std.f32.clamp(late_t - r.g_late, 0.0 - step, step)
+        r.on += std.f32.clamp(on_t - r.on, 0.0 - step, step)
+        r.lp_a += (r.lp_t - r.lp_a) * 0.002
+        r.hp_a += (r.hp_t - r.hp_a) * 0.002
+        r.damp += (r.damp_t - r.damp) * 0.002
+        if r.pd_fade >= 1.0 && r.pd != r.pd_target {
+            r.pd_old = r.pd
+            r.pd = r.pd_target
+            r.pd_fade = 0.0
+        }
+        let pos = r.pos
+        r.pre[pos & pm] = 0.5 * (xl + xr) * r.on
+        let x = r.pre[(pos - r.pd) & pm]
+        if r.pd_fade < 1.0 {
+            let old = r.pre[(pos - r.pd_old) & pm]
+            x = old + r.pd_fade * (x - old)
+            r.pd_fade = std.f32.min(r.pd_fade + step, 1.0)
+        }
+        // Low and high cut.
+        r.lp_s = x + r.lp_a * (r.lp_s - x)
+        let hp = r.hp_a * (r.hp_s + r.lp_s - r.hp_x)
+        r.hp_x = r.lp_s
+        r.hp_s = flush(hp)
+        let xf = hp
+        r.er[pos & em] = xf
+        // Early reflections.
+        let el: f32 = 0.0
+        let er: f32 = 0.0
+        for t in 0..ER_TAPS {
+            let v = r.er[(pos - r.taps[t]) & em] * r.tap_gain[t]
+            if t % 2 == 0 { el += v } else { er += v }
+        }
+        // Diffusion, then the network.
+        let d = xf
+        for j in 0..4 {
+            let base = j * AP_SIZE
+            let g: f32 = if j < 2 { 0.75 } else { 0.625 }
+            let delayed = r.aps[base + ((pos - r.ap[j]) & am)]
+            let w = d + g * delayed
+            r.aps[base + (pos & am)] = flush(w)
+            d = delayed - g * w
+        }
+        let o: [f32; 8] = [0.0; 8]
+        for j in 0..LINES {
+            r.fb[j] += (r.fb_t[j] - r.fb[j]) * 0.002
+            let v = r.lines[j * LINE_SIZE + ((pos - r.len[j]) & lm)]
+            r.damp_state[j] = flush(v + r.damp * (r.damp_state[j] - v))
+            o[j] = r.damp_state[j]
+        }
+        // An 8-point Hadamard mix keeps the energy and spreads every line into every other.
+        let s0 = o[0] + o[1]
+        let s1 = o[0] - o[1]
+        let s2 = o[2] + o[3]
+        let s3 = o[2] - o[3]
+        let s4 = o[4] + o[5]
+        let s5 = o[4] - o[5]
+        let s6 = o[6] + o[7]
+        let s7 = o[6] - o[7]
+        let t0 = s0 + s2
+        let t1 = s1 + s3
+        let t2 = s0 - s2
+        let t3 = s1 - s3
+        let t4 = s4 + s6
+        let t5 = s5 + s7
+        let t6 = s4 - s6
+        let t7 = s5 - s7
+        let h: [f32; 8] = [t0 + t4, t1 + t5, t2 + t6, t3 + t7, t0 - t4, t1 - t5, t2 - t6, t3 - t7]
+        let scale: f32 = 0.35355339
+        for j in 0..LINES {
+            let input = if j % 2 == 0 { d } else { 0.0 - d }
+            r.lines[j * LINE_SIZE + (pos & lm)] = h[j] * scale * r.fb[j] + input
+        }
+        let ll = o[0] - o[1] + o[2] - o[3] + o[4] - o[5] + o[6] - o[7]
+        let lr = o[0] + o[1] - o[2] - o[3] + o[4] + o[5] - o[6] - o[7]
+        // The sound going in fades with the switch too, so the echoes start smoothly.
+        let wet_l = r.g_dry * xl + r.g_early * el + r.g_late * ll
+        let wet_r = r.g_dry * xr + r.g_early * er + r.g_late * lr
+        left[i] = xl + r.on * (wet_l - xl)
+        right[i] = xr + r.on * (wet_r - xr)
+        r.pos = pos + 1
+    }
+}

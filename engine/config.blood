@@ -23,6 +23,8 @@ pub struct Config {
     /// Relay's virtual speakers and microphones. Settings from before there could be several have
     /// none here and get one of each (`Config.settle_virtuals`).
     pub virtual_devices: Option<Vec<proto.VirtualDevice>> = .None
+    /// The user's own effect presets.
+    pub presets: Vec<proto.Preset> = []
 }
 
 pub fn config_file(data: str) -> str { std.path.join(data, "config.json") }

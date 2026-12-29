@@ -54,3 +54,54 @@ pub struct LimiterParams {
     pub ceiling_db: f32 = -1.0
     pub release_ms: f32 = 60.0
 }
+
+/// Dry and wet levels at or under this are silent.
+pub const LEVEL_FLOOR_DB: f32 = -60.0
+
+/// A level for the reverb's and distortion's dry and wet parts: `LEVEL_FLOOR_DB` and under is silence.
+pub fn level_gain(db: f32) -> f32 { if db <= LEVEL_FLOOR_DB { 0.0 } else { db_to_gain(db) } }
+
+@derive(Copy, Eq, std.Json)
+pub struct ReverbParams {
+    pub enabled: bool = false
+    /// The sound itself.
+    pub dry_db: f32 = 0.0
+    /// The tail.
+    pub reverb_db: f32 = -12.0
+    /// The first echoes off nearby walls.
+    pub early_db: f32 = -14.0
+    /// How long the tail takes to fall 60 dB.
+    pub decay_s: f32 = 1.6
+    /// The gap before the first echo.
+    pub predelay_ms: f32 = 20.0
+    /// The echoes have nothing under this.
+    pub low_cut_hz: f32 = 120.0
+    /// Nor over this, and the highs die out sooner.
+    pub high_cut_hz: f32 = 7000.0
+}
+
+/// How the pitch shifter trades smoothness for delay.
+@derive(Copy, Eq, std.Json) pub enum Accuracy { Low, Medium, High }
+
+@derive(Copy, Eq, std.Json)
+pub struct PitchParams {
+    pub enabled: bool = false
+    pub semitones: f32 = 0.0
+    pub cents: f32 = 0.0
+    pub accuracy: Accuracy = .Medium
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct DistortionParams {
+    pub enabled: bool = false
+    /// How hard the sound is pushed into the curve.
+    pub drive_db: f32 = 18.0
+    /// The curve: 0 rounds off gently, 1 cuts flat.
+    pub shape: f32 = 0.3
+    /// Pushes one side of the curve harder than the other, for a warmer, buzzier sound.
+    pub bias: f32 = 0.0
+    /// Highs over this are softened after the curve.
+    pub tone_hz: f32 = 8000.0
+    pub dry_db: f32 = -60.0
+    pub wet_db: f32 = 0.0
+}

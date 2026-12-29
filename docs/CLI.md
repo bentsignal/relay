@@ -17,7 +17,8 @@ engine, and a dev build's `relayctl` finds a dev build's engine.
   (which apps such as Discord record from), or another computer.
 - **Routes** connect them: an input is heard on every output it is routed to.
 - Each input and output has a gain (-60 to +12 dB), a mute, and effects: noise suppression (inputs only), a
-  gate, an EQ and a compressor before the gain, and a limiter after it.
+  gate, an EQ, a compressor, pitch, distortion and reverb before the gain, and a limiter after it. A **preset**
+  sets the EQ, pitch, distortion and reverb at once.
 
 An input or output is named by its id (`3` or `#3`) or its name, in any case, or part of its name when only one
 has it. Devices, programs and computers on the network are found the same way. A name that matches nothing,
@@ -92,11 +93,14 @@ The same for inputs and outputs:
 ```sh
 relayctl input effects Mic                       # the effects as JSON
 relayctl input effects Mic set eq.2.gain_db=3 eq.2.freq=2500 compressor.ratio=4
-relayctl input effects Mic enable denoise        # or disable; eq, gate, compressor, limiter, eq.N
-relayctl input effects Mic reset eq              # or denoise, gate, compressor, limiter, all
+relayctl input effects Mic enable reverb         # or disable; eq, denoise, gate, compressor, limiter,
+                                                 # pitch, distortion, reverb, eq.N
+relayctl input effects Mic reset eq              # or any of those, or all
 relayctl input effects Mic load fx.json          # all of them from a file
-relayctl input effects Mic preset                # the EQ presets and what they do
-relayctl input effects Mic preset Voice clarity  # sets one; Flat turns the EQ's bands back
+relayctl input effects Mic preset                # the presets, and the EQ presets
+relayctl input effects Mic preset Cave           # puts a preset on (see Presets)
+relayctl input effects Mic save-preset My voice  # saves its EQ, pitch, distortion and reverb as a preset
+relayctl input effects Mic eq-preset Warmer      # sets only the EQ; Flat turns its bands back
 ```
 
 The names to `set` are paths in the JSON. EQ bands are numbered from 0. A band has `enabled`, `kind` (`Peak`,
@@ -108,9 +112,34 @@ when `eq_enabled` is on; every other part has its own `enabled`. Units may be le
 - compressor: `threshold_db`, `ratio`, `knee_db`, `attack_ms`, `release_ms`, `makeup_db`
 - limiter: `ceiling_db`, `release_ms`
 - `denoise`: on or off
+- pitch: `semitones`, `cents`, `accuracy` (`Low`, `Medium`, `High`: smoother, but the voice comes out later:
+  about 10, 18 and 30 ms)
+- distortion: `drive_db`, `shape` (0 rounds the sound off, 1 cuts it flat), `bias` (0 to 1: one side harder,
+  buzzier), `tone_hz`, `dry_db`, `wet_db`
+- reverb: `dry_db`, `reverb_db` (the tail), `early_db` (the first echoes), `decay_s`, `predelay_ms`,
+  `low_cut_hz`, `high_cut_hz`
 
-A file for `load` has the same shape. Fields it leaves out take their defaults. After every change relayctl
-prints the effects as they now are.
+Levels of -60 dB and under are silent. A file for `load` has the same shape. Fields it leaves out take their
+defaults. After every change relayctl prints the effects as they now are.
+
+## Presets
+
+A preset is a named set of the EQ, pitch, distortion and reverb, to put on any input or output: the
+microphone, Computer sound, an output. Noise suppression, the gate, the compressor and the limiter stay as they
+are, so a preset never undoes what "Set up my mic" set. Relay has its own (Clean voice, Deep voice, Chipmunk,
+Monster, Radio, Small room, Hall, Cave), and saving adds yours.
+
+```sh
+relayctl preset                                  # the presets, and what is on which (--json for JSON)
+relayctl preset apply input Mic Cave             # puts one on an input or output
+relayctl preset apply output Speakers Hall
+relayctl preset save input Mic My voice          # saves the input's as yours; one of that name is replaced
+relayctl preset rename My voice --to Radio host  # yours only
+relayctl preset delete Radio host                # what was on it keeps its effects
+```
+
+`relayctl inputs` and the window show the preset an input or output is on, with "(edited)" once its effects
+were changed after.
 
 ## Setting up a microphone
 

@@ -1,0 +1,41 @@
+namespace proto
+
+test "a preset put on effects matches them, and a change shows" {
+    for p in builtin_presets() {
+        let fx = p.put_on(Effects { denoise: true, gate: dsp.GateParams { enabled: true } })
+        assert fx.denoise && fx.gate.enabled
+        assert p.matches(fx)
+        assert preset_label([], fx) == p.name
+        let changed = fx.clone()
+        changed.reverb.enabled = !changed.reverb.enabled
+        assert !p.matches(changed)
+        assert preset_label([], changed) == "${p.name} (edited)"
+    }
+}
+
+test "an effect that is off matches whatever its settings" {
+    let p = Preset { name: "Mine" }
+    let fx = p.put_on(Effects {})
+    fx.pitch.semitones = 5.0
+    fx.reverb.decay_s = 9.0
+    assert p.matches(fx)
+}
+
+test "presets are found by name in any case, Relay's first" {
+    let own = [Preset { name: "My robot", pitch: dsp.PitchParams { enabled: true, semitones: 2.0 } }]
+    assert find_preset(own, "my ROBOT") is .Some(_)
+    assert find_preset(own, "hall") is .Some(_)
+    assert find_preset(own, "nothing").is_none()
+    assert is_builtin_preset("Cave") && !is_builtin_preset("My robot")
+    for p in builtin_presets() { assert !preset_about(p.name).is_empty() }
+}
+
+test "effects from before the new effects load with them off" {
+    let old = "{\"eq\":[],\"eq_enabled\":true,\"denoise\":true}"
+    let fx = std.json.decode<Effects>(old)?
+    assert fx.denoise && fx.eq_enabled
+    assert !fx.reverb.enabled && !fx.pitch.enabled && !fx.distortion.enabled
+    assert fx.preset.is_empty()
+    let p = Preset.of("Saved", fx)
+    assert std.json.decode<Preset>(std.json.encode(p))? == p
+}

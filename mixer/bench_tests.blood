@@ -1,0 +1,82 @@
+namespace mixer
+
+/// Prints a line, in release builds too.
+priv fn say(text: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.write_out("${text}\n")?; true } catch { std.sys.IoError { .. } => false } }
+
+/// Every effect on: what a busy strip or bus costs.
+priv fn everything_on() -> proto.Effects {
+    let fx = proto.Effects { eq_enabled: true, denoise: false }
+    for b in mut fx.eq { b.enabled = true; b.gain_db = 3.0 }
+    fx.gate = dsp.GateParams { enabled: true, threshold_db: -60.0 }
+    fx.compressor = dsp.CompressorParams { enabled: true }
+    fx.limiter = dsp.LimiterParams { enabled: true }
+    fx.pitch = dsp.PitchParams { enabled: true, semitones: -5.0, accuracy: .High }
+    fx.distortion = dsp.DistortionParams { enabled: true }
+    fx.reverb = dsp.ReverbParams { enabled: true, decay_s: 3.0 }
+    fx
+}
+
+/// Two seconds of a voice-like sound: a buzz with a moving pitch.
+priv fn voiceish() -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(96000 * 2)
+    let ph: f32 = 0.0
+    for i in 0..96000u64 {
+        let f = 140.0 + 40.0 * std.f32.sin(i.to_f32() / 9000.0)
+        ph += f / 48000.0
+        ph = ph - std.f32.floor(ph)
+        let x = 0.3 * (std.f32.sin(2.0 * std.f32.PI * ph) + 0.5 * std.f32.sin(4.0 * std.f32.PI * ph) + 0.25 * std.f32.sin(6.0 * std.f32.PI * ph))
+        v.push(x)
+        v.push(x)
+    }
+    v
+}
+
+/// How much of the mixer's time eight strips and four outputs take with every effect on. It only
+/// prints: `tools/test.sh` builds without optimizing, several times slower than Relay. Run it as
+/// Relay is built: blood test mixer --release --show-output -k bench
+test "bench: eight strips and four outputs with every effect on" {
+    let (h, g) = graph<NoProcessor>()
+    for b in 0..4u64 { assert h.send_or_drop(.AddBus(BusRt.new(b, .Discard, 0.0, false, EffectsRt.new(everything_on())))) }
+    for s in 0..8u64 { assert h.send_or_drop(.AddStrip(StripRt.new(s, Source.clip(voiceish()), 0.0, false, 15, EffectsRt.new(everything_on()), .None))) }
+    g.process()
+    let cycles: u64 = 400
+    provide { std.sys.Host } {
+        let t0 = std.sys.Clock.now()
+        for _ in 0..cycles { g.process() }
+        let spent = std.sys.Clock.now() - t0
+        let per_cycle_ms = spent.to_f64() / cycles.to_f64() / 1_000_000.0
+        let budget_ms = BLOCK.to_f64() / 48.0
+        say("all on: ${std.text.fmt_f64_fixed(per_cycle_ms, 3)} ms per ${std.text.fmt_f64_fixed(budget_ms, 0)} ms cycle")
+    }
+    h.close()
+    g.close()
+}
+
+/// What each effect costs alone, per block.
+test "bench: each effect" {
+    let sound = voiceish()
+    for which in 0..8u64 {
+        let fx = proto.Effects {}
+        if which == 1 { fx.eq_enabled = true; for b in mut fx.eq { b.enabled = true; b.gain_db = 3.0 } }
+        if which == 2 { fx.gate = dsp.GateParams { enabled: true, threshold_db: -60.0 } }
+        if which == 3 { fx.compressor = dsp.CompressorParams { enabled: true } }
+        if which == 4 { fx.limiter = dsp.LimiterParams { enabled: true } }
+        if which == 5 { fx.pitch = dsp.PitchParams { enabled: true, semitones: -5.0, accuracy: .High } }
+        if which == 6 { fx.distortion = dsp.DistortionParams { enabled: true } }
+        if which == 7 { fx.reverb = dsp.ReverbParams { enabled: true, decay_s: 3.0 } }
+        let rt = EffectsRt.new(fx)
+        let l: Vec<f32> = Vec.filled(BLOCK, 0.0)
+        let r: Vec<f32> = Vec.filled(BLOCK, 0.0)
+        provide { std.sys.Host } {
+            let t0 = std.sys.Clock.now()
+            for c in 0..400u64 {
+                for i in 0..BLOCK { l[i] = sound[((c * BLOCK + i) % 96000) * 2]; r[i] = l[i] }
+                rt.process(mut l, mut r)
+                rt.limit(mut l, mut r)
+            }
+            let spent = std.sys.Clock.now() - t0
+            let name = match which { 0 => "nothing", 1 => "EQ", 2 => "gate", 3 => "compressor", 4 => "limiter", 5 => "pitch", 6 => "distortion", _ => "reverb" }
+        say("${name}: ${std.text.fmt_f64_fixed(spent.to_f64() / 400.0 / 1000.0, 1)} us per block")
+        }
+    }
+}

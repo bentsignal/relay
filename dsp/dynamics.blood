@@ -140,9 +140,15 @@ pub struct Limiter {
     priv rel: f32 = 0.0
     priv delay_l: [f32; 48]
     priv delay_r: [f32; 48]
-    priv need: [f32; 48]
     priv pos: u64 = 0
     priv gain: f32 = 1.0
+    /// The smallest `need` of the last `LIMITER_LOOKAHEAD` samples, kept as a rising queue of
+    /// (value, sample number), so finding it costs nothing per sample.
+    priv q_val: [f32; 64]
+    priv q_at: [u64; 64]
+    priv q_head: u64 = 0
+    priv q_len: u64 = 0
+    priv n: u64 = 0
 }
 
 pub fn Limiter.new(sample_rate: f32) -> Limiter {
@@ -151,7 +157,8 @@ pub fn Limiter.new(sample_rate: f32) -> Limiter {
         sample_rate
         delay_l: [0.0; 48]
         delay_r: [0.0; 48]
-        need: [1.0; 48]
+        q_val: [1.0; 64]
+        q_at: [0; 64]
     }
     l.set_params(LimiterParams {})
     l
@@ -161,8 +168,8 @@ pub fn Limiter.set_params(mut l: Limiter, p: LimiterParams) {
     if p.enabled != l.params.enabled {
         l.delay_l = [0.0; 48]
         l.delay_r = [0.0; 48]
-        l.need = [1.0; 48]
         l.gain = 1.0
+        l.q_len = 0
     }
     l.params = p
     l.rel = coef(p.release_ms, l.sample_rate)
@@ -182,9 +189,18 @@ pub fn Limiter.process(mut l: Limiter, mut left: [f32], mut right: [f32]) {
         let xl = left[i]
         let xr = right[i]
         let peak = std.f32.max(std.f32.abs(xl), std.f32.abs(xr))
-        l.need[l.pos] = if peak > ceil { ceil / peak } else { 1.0 }
-        let target: f32 = 1.0
-        for v in l.need { target = std.f32.min(target, v) }
+        let need = if peak > ceil { ceil / peak } else { 1.0 }
+        // Drop what is no smaller than the newcomer, and what has left the window.
+        while l.q_len > 0 && l.q_val[(l.q_head + l.q_len - 1) % 64] >= need { l.q_len -= 1 }
+        l.q_val[(l.q_head + l.q_len) % 64] = need
+        l.q_at[(l.q_head + l.q_len) % 64] = l.n
+        l.q_len += 1
+        while l.q_at[l.q_head] + LIMITER_LOOKAHEAD <= l.n {
+            l.q_head = (l.q_head + 1) % 64
+            l.q_len -= 1
+        }
+        l.n += 1
+        let target: f32 = l.q_val[l.q_head]
         let c = if target < l.gain { att } else { l.rel }
         l.gain = target + c * (l.gain - target)
         let dl = l.delay_l[l.pos]

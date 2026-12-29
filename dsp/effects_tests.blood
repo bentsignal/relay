@@ -1,0 +1,256 @@
+namespace dsp
+
+priv fn fx_sine(freq: f32, n: u64, amp: f32) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { v.push(amp * std.f32.sin(2.0 * std.f32.PI * freq * i.to_f32() / 48000.0)) }
+    v
+}
+
+
+/// The loudest frequency between `lo` and `hi` in `x[from..to]`, to a hertz.
+priv fn fx_peak(x: [f32], from: u64, to: u64, lo: f32, hi: f32) -> f32 {
+    let best: f32 = 0.0
+    let best_e: f32 = -1.0
+    let f = lo
+    while f <= hi {
+        // Goertzel.
+        let c = 2.0 * std.f32.cos(2.0 * std.f32.PI * f / 48000.0)
+        let s1: f32 = 0.0
+        let s2: f32 = 0.0
+        for i in from..to {
+            let s0 = x[i] + c * s1 - s2
+            s2 = s1
+            s1 = s0
+        }
+        let e = s1 * s1 + s2 * s2 - c * s1 * s2
+        if e > best_e { best_e = e; best = f }
+        f += 1.0
+    }
+    best
+}
+
+/// Runs `x` through a processor in blocks of 240, as the mixer does.
+priv fn fx_blocks(x: [f32], run: |mut [f32], mut [f32]| -> ()) -> (Vec<f32>, Vec<f32>) {
+    let l: Vec<f32> = x.to_vec()
+    let r: Vec<f32> = x.to_vec()
+    let out_l: Vec<f32> = Vec.with_capacity(x.len())
+    let out_r: Vec<f32> = Vec.with_capacity(x.len())
+    let at: u64 = 0
+    while at < x.len() {
+        let n = std.num.min(240, x.len() - at)
+        let bl: Vec<f32> = l[at..at + n].to_vec()
+        let br: Vec<f32> = r[at..at + n].to_vec()
+        run(mut bl, mut br)
+        for v in bl { out_l.push(v) }
+        for v in br { out_r.push(v) }
+        at += n
+    }
+    (out_l, out_r)
+}
+
+priv fn fx_step(x: [f32]) -> f32 {
+    let m: f32 = 0.0
+    for i in 1..x.len() { m = std.f32.max(m, std.f32.abs(x[i] - x[i - 1])) }
+    m
+}
+
+test "pitch shift moves a tone by the ratio its semitones and cents say" {
+    for (semi, cents, acc) in [(12.0f32, 0.0f32, Accuracy.Medium), (-5.0, 0.0, Accuracy.High), (7.0, 50.0, Accuracy.Low), (-12.0, -30.0, Accuracy.Medium)] {
+        let p = PitchShifter.new(48000.0)
+        p.set_params(PitchParams { enabled: true, semitones: semi, cents, accuracy: acc })
+        // The short window of Low smears a low tone's spectrum; a voice's partials are higher.
+        let f: f32 = if acc == .Low { 900.0 } else { 220.0 }
+        let x = fx_sine(f, 48000, 0.5)
+        let (l, _) = fx_blocks(x, { mut a, mut b => p.process(mut a, mut b) })
+        let want = f * pitch_ratio(semi, cents)
+        let got = fx_peak(l, 9600, 48000, want * 0.8, want * 1.2)
+        assert std.f32.abs(got / want - 1.0) < 0.005
+    }
+}
+
+test "the pitch shifter keeps a tone's level" {
+    let p = PitchShifter.new(48000.0)
+    p.set_params(PitchParams { enabled: true, semitones: 4.0 })
+    let x = fx_sine(300.0, 48000, 0.5)
+    let (l, _) = fx_blocks(x, { mut a, mut b => p.process(mut a, mut b) })
+    let sum: f32 = 0.0
+    for i in 9600..48000u64 { sum += l[i] * l[i] }
+    let rms = std.f32.sqrt(sum / 38400.0)
+    // A sine at 0.5 has an RMS of 0.354; the heads' crossfades may cost a little.
+    assert rms > 0.27 && rms < 0.40
+}
+
+test "pitch switches on and off without a click" {
+    let p = PitchShifter.new(48000.0)
+    let x = fx_sine(200.0, 24000, 0.5)
+    let natural = fx_step(x)
+    let n: u64 = 0
+    let (l, _) = fx_blocks(x, { mut a, mut b =>
+        if n == 20 { p.set_params(PitchParams { enabled: true, semitones: 5.0 }) }
+        if n == 60 { p.set_params(PitchParams { enabled: false, semitones: 5.0 }) }
+        p.process(mut a, mut b)
+        n += 1
+    })
+    assert fx_step(l) < natural * 2.0
+}
+
+/// The energy of each 10 ms of `x`, in dB.
+priv fn fx_env(x: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let at: u64 = 0
+    while at + 480 <= x.len() {
+        let e: f32 = 0.0
+        for i in at..at + 480 { e += x[i] * x[i] }
+        out.push(10.0 * std.f32.log10(std.f32.max(e / 480.0, 1e-30)))
+        at += 480
+    }
+    out
+}
+
+test "the reverb's tail lasts as long as its decay time says" {
+    for decay in [0.8f32, 2.0, 4.0] {
+        let r = Reverb.new(48000.0)
+        r.set_params(ReverbParams { enabled: true, dry_db: -60.0, early_db: -60.0, reverb_db: 0.0, decay_s: decay, predelay_ms: 0.0, low_cut_hz: 20.0, high_cut_hz: 20000.0 })
+        let x: Vec<f32> = Vec.filled((48000.0 * (decay + 1.0)).to_u64(), 0.0)
+        // A short burst of noise once the reverb has faded in.
+        let seed: u64 = 12345
+        for i in 2400..2880u64 {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            x[i] = (seed >> 15).to_f32() / 32768.0 - 1.0
+        }
+        let (l, _) = fx_blocks(x, { mut a, mut b => r.process(mut a, mut b) })
+        let env = fx_env(l)
+        // Where it falls through -5 dB and -25 dB under its loudest, the slope gives the time for 60 dB.
+        let top: f32 = -1000.0
+        let top_at: u64 = 0
+        for i in 0..env.len() { if env[i] > top { top = env[i]; top_at = i } }
+        let a: u64 = 0
+        let b: u64 = 0
+        for i in top_at..env.len() {
+            if a == 0 && env[i] < top - 5.0 { a = i }
+            if b == 0 && env[i] < top - 25.0 { b = i }
+        }
+        assert a > 0 && b > a
+        let t60 = (b - a).to_f32() * 0.01 * 3.0
+        assert std.f32.abs(t60 / decay - 1.0) < 0.3
+    }
+}
+
+test "the reverb waits its pre-delay" {
+    let r = Reverb.new(48000.0)
+    r.set_params(ReverbParams { enabled: true, dry_db: -60.0, early_db: 0.0, reverb_db: 0.0, predelay_ms: 100.0 })
+    let x: Vec<f32> = Vec.filled(19200, 0.0)
+    x[4800] = 1.0
+    let (l, _) = fx_blocks(x, { mut a, mut b => r.process(mut a, mut b) })
+    let first: u64 = 0
+    for i in 0..l.len() { if first == 0 && std.f32.abs(l[i]) > 1e-4 { first = i } }
+    // 100 ms after the click, plus the first echo's 4 ms.
+    assert first >= 4800 + 4800 && first < 4800 + 4800 + 480
+}
+
+test "the reverb is stereo and its low cut removes bass" {
+    let r = Reverb.new(48000.0)
+    r.set_params(ReverbParams { enabled: true, dry_db: -60.0, low_cut_hz: 400.0 })
+    let x = fx_sine(60.0, 48000, 0.5)
+    let (l, rr) = fx_blocks(x, { mut a, mut b => r.process(mut a, mut b) })
+    let e: f32 = 0.0
+    for i in 24000..48000u64 { e += l[i] * l[i] }
+    let r2 = Reverb.new(48000.0)
+    r2.set_params(ReverbParams { enabled: true, dry_db: -60.0, low_cut_hz: 20.0 })
+    let (l2, _) = fx_blocks(x, { mut a, mut b => r2.process(mut a, mut b) })
+    let e2: f32 = 0.0
+    for i in 24000..48000u64 { e2 += l2[i] * l2[i] }
+    assert e < e2 * 0.1
+    let differs = false
+    for i in 24000..48000u64 { if std.f32.abs(l2[i] - rr[i]) > 1e-3 { differs = true } }
+    assert differs
+}
+
+test "a reverb that is off, or empty, changes nothing" {
+    let r = Reverb.new(48000.0)
+    let e = Reverb.empty(48000.0)
+    e.set_params(ReverbParams { enabled: true })
+    let x = fx_sine(440.0, 4800, 0.5)
+    let (l, _) = fx_blocks(x, { mut a, mut b => r.process(mut a, mut b) })
+    let (l2, _) = fx_blocks(x, { mut a, mut b => e.process(mut a, mut b) })
+    for i in 0..x.len() { assert l[i] == x[i] && l2[i] == x[i] }
+}
+
+/// The largest second difference in `x[from..to]`: a click shows as a jump in it.
+priv fn fx_bend(x: [f32], from: u64, to: u64) -> f32 {
+    let m: f32 = 0.0
+    for i in from + 2..to { m = std.f32.max(m, std.f32.abs(x[i] - 2.0 * x[i - 1] + x[i - 2])) }
+    m
+}
+
+test "reverb switches and changes pre-delay without a click" {
+    let r = Reverb.new(48000.0)
+    let x = fx_sine(200.0, 48000, 0.5)
+    let n: u64 = 0
+    let (l, _) = fx_blocks(x, { mut a, mut b =>
+        if n == 20 { r.set_params(ReverbParams { enabled: true, dry_db: -6.0, reverb_db: 0.0, predelay_ms: 10.0, low_cut_hz: 20.0, high_cut_hz: 2000.0 }) }
+        if n == 80 { r.set_params(ReverbParams { enabled: true, dry_db: -6.0, reverb_db: 0.0, predelay_ms: 200.0, low_cut_hz: 20.0, high_cut_hz: 2000.0 }) }
+        if n == 140 { r.set_params(ReverbParams { enabled: false }) }
+        r.process(mut a, mut b)
+        n += 1
+    })
+    // Its own sound, settled, against the moments it switches and the pre-delay moves.
+    let steady = fx_bend(l, 60 * 240, 80 * 240)
+    let dry = fx_bend(x, 0, 4800)
+    assert fx_bend(l, 15 * 240, 30 * 240) < std.f32.max(steady, dry) * 2.0
+    assert fx_bend(l, 80 * 240, 100 * 240) < steady * 2.0
+    assert fx_bend(l, 138 * 240, 150 * 240) < std.f32.max(steady, dry) * 2.0
+}
+
+test "distortion adds harmonics and keeps a voice's level" {
+    let d = Distortion.new(48000.0)
+    d.set_params(DistortionParams { enabled: true, drive_db: 24.0, shape: 0.5, tone_hz: 20000.0 })
+    let x = fx_sine(500.0, 48000, 0.3)
+    let (l, _) = fx_blocks(x, { mut a, mut b => d.process(mut a, mut b) })
+    // How much of it is the third harmonic, by correlation.
+    let h1: f32 = 0.0
+    let h3: f32 = 0.0
+    let e: f32 = 0.0
+    for i in 4800..48000u64 {
+        let t = 2.0 * std.f32.PI * 500.0 * i.to_f32() / 48000.0
+        h1 += l[i] * std.f32.sin(t)
+        h3 += l[i] * std.f32.sin(3.0 * t)
+        e += l[i] * l[i]
+    }
+    assert std.f32.abs(h3) > std.f32.abs(h1) * 0.1
+    let rms = std.f32.sqrt(e / 43200.0)
+    assert rms > 0.15 && rms < 0.4
+    for v in l { assert std.f32.abs(v) < 1.0 }
+}
+
+test "the distortion curve is smooth and odd without bias" {
+    let p = DistortionParams { enabled: true, drive_db: 12.0, shape: 0.0 }
+    assert std.f32.abs(distortion_curve(p, 0.0)) < 1e-6
+    assert std.f32.abs(distortion_curve(p, 0.5) + distortion_curve(p, -0.5)) < 1e-5
+    let prev: f32 = -10.0
+    for i in 0..101u64 {
+        let y = distortion_curve(p, i.to_f32() / 50.0 - 1.0)
+        assert y >= prev
+        prev = y
+    }
+    let biased = DistortionParams { enabled: true, drive_db: 12.0, bias: 1.0 }
+    assert std.f32.abs(distortion_curve(biased, 0.5) + distortion_curve(biased, -0.5)) > 0.01
+}
+
+test "distortion switches on without a click, and dry and wet mix" {
+    let d = Distortion.new(48000.0)
+    let x = fx_sine(200.0, 24000, 0.3)
+    let natural = fx_step(x)
+    let n: u64 = 0
+    let (l, _) = fx_blocks(x, { mut a, mut b =>
+        if n == 20 { d.set_params(DistortionParams { enabled: true, drive_db: 6.0, shape: 0.0, dry_db: -60.0, wet_db: 0.0 }) }
+        d.process(mut a, mut b)
+        n += 1
+    })
+    assert fx_step(l) < natural * 2.0
+    let off = Distortion.new(48000.0)
+    off.set_params(DistortionParams { enabled: true, dry_db: 0.0, wet_db: -60.0 })
+    let (l2, _) = fx_blocks(x, { mut a, mut b => off.process(mut a, mut b) })
+    // Fully dry, once faded in: the sound itself.
+    for i in 4800..24000u64 { assert std.f32.abs(l2[i] - x[i]) < 1e-6 }
+}

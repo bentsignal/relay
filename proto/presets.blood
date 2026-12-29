@@ -1,0 +1,129 @@
+/// Presets: named sets of the effects that shape a sound, put on any input or output. Relay has
+/// its own, and the user saves more. A preset carries the EQ, pitch, distortion and reverb;
+/// noise suppression, the gate, the compressor and the limiter belong to the input or output, so
+/// switching presets never undoes "Set up my mic".
+namespace proto
+
+@derive(Eq, std.Json)
+pub struct Preset {
+    pub name: str
+    pub eq: Vec<dsp.EqBand> = dsp.EqBand.default_layout()
+    pub eq_enabled: bool = false
+    pub pitch: dsp.PitchParams = dsp.PitchParams {}
+    pub distortion: dsp.DistortionParams = dsp.DistortionParams {}
+    pub reverb: dsp.ReverbParams = dsp.ReverbParams {}
+}
+
+/// What `fx` would be saved as, called `name`.
+pub fn Preset.of(name: str, fx: Effects) -> Preset {
+    Preset { name: name.clone(), eq: fx.eq.clone(), eq_enabled: fx.eq_enabled, pitch: fx.pitch, distortion: fx.distortion, reverb: fx.reverb }
+}
+
+/// `fx` with this preset on it.
+pub fn Preset.put_on(p: Preset, fx: Effects) -> Effects {
+    let f = fx.clone()
+    f.eq = p.eq.clone()
+    f.eq_enabled = p.eq_enabled
+    f.pitch = p.pitch
+    f.distortion = p.distortion
+    f.reverb = p.reverb
+    f.preset = p.name.clone()
+    f
+}
+
+/// Whether `fx` sounds as this preset does: an effect that is off in both matches whatever its settings.
+pub fn Preset.matches(p: Preset, fx: Effects) -> bool {
+    let eq = if !p.eq_enabled && !fx.eq_enabled { true } else { p.eq_enabled == fx.eq_enabled && p.eq == fx.eq }
+    let pitch = if !p.pitch.enabled && !fx.pitch.enabled { true } else { p.pitch == fx.pitch }
+    let dist = if !p.distortion.enabled && !fx.distortion.enabled { true } else { p.distortion == fx.distortion }
+    let verb = if !p.reverb.enabled && !fx.reverb.enabled { true } else { p.reverb == fx.reverb }
+    eq && pitch && dist && verb
+}
+
+/// Relay's own presets, in the order they are offered.
+pub fn builtin_presets() -> Vec<Preset> {
+    let voice = dsp.eq_preset("Voice clarity") ?? dsp.EqBand.default_layout()
+    let warm = dsp.eq_preset("Warmer") ?? dsp.EqBand.default_layout()
+    [
+        Preset { name: "Clean voice", eq: voice.clone(), eq_enabled: true }
+        Preset { name: "Deep voice", eq: warm.clone(), eq_enabled: true, pitch: dsp.PitchParams { enabled: true, semitones: -4.0, accuracy: .High } }
+        Preset {
+            name: "Chipmunk"
+            eq: voice.clone(), eq_enabled: true
+            pitch: dsp.PitchParams { enabled: true, semitones: 7.0, accuracy: .Medium }
+        }
+        Preset {
+            name: "Monster"
+            eq: warm.clone(), eq_enabled: true
+            pitch: dsp.PitchParams { enabled: true, semitones: -7.0, cents: -20.0, accuracy: .High }
+            distortion: dsp.DistortionParams { enabled: true, drive_db: 12.0, shape: 0.1, bias: 0.3, tone_hz: 3500.0, dry_db: -6.0, wet_db: -3.0 }
+            reverb: dsp.ReverbParams { enabled: true, dry_db: 0.0, reverb_db: -16.0, early_db: -12.0, decay_s: 0.9, predelay_ms: 8.0, low_cut_hz: 100.0, high_cut_hz: 4000.0 }
+        }
+        Preset {
+            name: "Radio"
+            eq: [
+                dsp.EqBand { kind: .HighPass, freq: 400.0, q: 0.9 }
+                dsp.EqBand { kind: .LowShelf, freq: 500.0, q: 0.707, gain_db: -2.0 }
+                dsp.EqBand { freq: 1200.0, q: 0.8, gain_db: 4.0 }
+                dsp.EqBand { freq: 2600.0, q: 1.2, gain_db: 3.0 }
+                dsp.EqBand { kind: .LowPass, freq: 3600.0, q: 0.9 }
+            ]
+            eq_enabled: true
+            distortion: dsp.DistortionParams { enabled: true, drive_db: 16.0, shape: 0.6, bias: 0.2, tone_hz: 4500.0, dry_db: -60.0, wet_db: -2.0 }
+        }
+        Preset {
+            name: "Small room"
+            reverb: dsp.ReverbParams { enabled: true, dry_db: 0.0, reverb_db: -18.0, early_db: -10.0, decay_s: 0.6, predelay_ms: 4.0, low_cut_hz: 150.0, high_cut_hz: 7000.0 }
+        }
+        Preset {
+            name: "Hall"
+            reverb: dsp.ReverbParams { enabled: true, dry_db: 0.0, reverb_db: -10.0, early_db: -15.0, decay_s: 2.4, predelay_ms: 28.0, low_cut_hz: 150.0, high_cut_hz: 6000.0 }
+        }
+        Preset {
+            name: "Cave"
+            eq: warm.clone(), eq_enabled: true
+            reverb: dsp.ReverbParams { enabled: true, dry_db: -2.0, reverb_db: -5.0, early_db: -9.0, decay_s: 4.5, predelay_ms: 70.0, low_cut_hz: 80.0, high_cut_hz: 3200.0 }
+        }
+    ]
+}
+
+/// One line on what a preset of Relay's does, for its tooltip; "" for the user's own.
+pub fn preset_about(name: str) -> str {
+    if name == "Clean voice" { "A clearer voice: less rumble and mud, more of the words." }
+    else if name == "Deep voice" { "Your voice, four semitones lower and warmer." }
+    else if name == "Chipmunk" { "Seven semitones higher." }
+    else if name == "Monster" { "Much lower, rough and growling." }
+    else if name == "Radio" { "Thin and a little crunchy, like an old radio." }
+    else if name == "Small room" { "A little space around the sound." }
+    else if name == "Hall" { "A big room with a long tail." }
+    else if name == "Cave" { "Dark, distant echoes that ring for seconds." }
+    else { "" }
+}
+
+pub fn is_builtin_preset(name: str) -> bool {
+    for p in builtin_presets() { if p.name == name { return true } }
+    false
+}
+
+/// Relay's presets, then the user's.
+pub fn all_presets(own: [Preset]) -> Vec<Preset> {
+    let all = builtin_presets()
+    for p in own { all.push(p.clone()) }
+    all
+}
+
+/// The preset called `name`, any case.
+pub fn find_preset(own: [Preset], name: str) -> Option<Preset> {
+    let want = std.text.ascii_lower_str(name.trim())
+    for p in all_presets(own) { if std.text.ascii_lower_str(p.name) == want { return .Some(p.clone()) } }
+    .None
+}
+
+/// What the effects are on: the preset's name, with " (edited)" when they were changed since, or "".
+pub fn preset_label(own: [Preset], fx: Effects) -> str {
+    if fx.preset.is_empty() { return "" }
+    match find_preset(own, fx.preset) {
+        .Some(p) => if p.matches(fx) { p.name.clone() } else { "${p.name} (edited)" }
+        .None => ""
+    }
+}

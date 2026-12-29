@@ -49,3 +49,17 @@ test "settings from a version with update channels keep loading" {
         assert !Config.load("data", "Host").offer_builds
     }
 }
+
+test "settings from before presets keep their effects, and presets are kept" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("data")?
+        std.sys.write_text("data/config.json", "{\"mixer\": {\"strips\": [{\"id\": 1, \"name\": \"Mic\", \"source\": \"None\", \"effects\": {\"eq_enabled\": true, \"denoise\": true}}]}}")?
+        let c = Config.load("data", "Host")
+        let fx = c.mixer.strips[0].effects
+        assert fx.eq_enabled && fx.denoise && !fx.reverb.enabled && fx.preset.is_empty()
+        assert c.presets.is_empty()
+        c.presets.push(proto.Preset { name: "Mine", reverb: dsp.ReverbParams { enabled: true, decay_s: 3.0 } })
+        c.save("data")?
+        assert Config.load("data", "Host").presets == c.presets
+    }
+}
