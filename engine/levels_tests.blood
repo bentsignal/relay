@@ -59,3 +59,13 @@ test "an output to Relay Mic ends with the program that listens" {
     assert stages[0].what == "Windows' level for USB mic" && stages[0].value == "60 %"
     assert stages[stages.len() - 1].what == "What happens next"
 }
+
+test "missing Relay speakers are called out" {
+    let s = desktop(0.0, relay_speakers(1.0, 0.0))
+    s.device = .None
+    let f = LevelFacts { bus: 7, bus_name: "Speakers", bus_gain_db: 0.0, bus_mute: false, strips: [s], device: .Some(speakers(0.5, -12.0)) }
+    let (stages, fixes, summary) = check_levels(f)
+    assert !stages[0].ok && stages[0].value == "Not found"
+    assert fixes.is_empty()
+    assert summary.starts_with("Something")
+}

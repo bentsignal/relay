@@ -268,7 +268,9 @@ pub fn Engine.tune_poll(mut e: Engine) needs { video.Os, std.Unsafe, std.sys.Fs,
     }
     if e.tuner.playing != .Nothing {
         let total = std.num.max(e.tuner.play_end - e.tuner.play_start, 1)
-        let done = std.f32.clamp((now - e.tuner.play_start).to_f32() / total.to_f32(), 0.0, 1.0)
+        // Playing may have started after `now` was read.
+        let gone = if now > e.tuner.play_start { now - e.tuner.play_start } else { 0 }
+        let done = std.f32.clamp(gone.to_f32() / total.to_f32(), 0.0, 1.0)
         if e.tuner.playing == .Recording && news { e.tuner.mic.step = .Playing { done }; e.dirty = true }
         if now >= e.tuner.play_end {
             let what = e.tuner.playing
@@ -293,7 +295,8 @@ priv fn Engine.hear(mut e: Engine, move ear: Ear, now: u64, news: bool) needs { 
             if ear.take.is_none() { for x in buf[from..got] { ear.kept.push(x) } }
         }
     }
-    let elapsed = (now - ear.started).to_f32() / 1e9 - SETTLE_S
+    let since = if now > ear.started { now - ear.started } else { 0 }
+    let elapsed = since.to_f32() / 1e9 - SETTLE_S
     let done = std.f32.clamp(elapsed / ear.seconds, 0.0, 1.0)
     if news {
         e.tuner.mic.level_db = ear.analyzer.level_db()
@@ -431,14 +434,7 @@ priv fn Engine.mic_apply(mut e: Engine) needs { video.Os, win.Opened, std.Unsafe
     let plan = dsp.plan_mic(room, normal, loud, range)
     if !plan.problem.is_empty() { return e.mic_failed(plan.problem) }
     let s = e.cfg.mixer.strips[i].clone()
-    // What to put back: how it was before the first Apply.
-    if e.tuner.before.is_none() {
-        let (key, db): (str, Option<f32>) = match device {
-            .Some((k, v)) => (k.clone(), .Some(v.db))
-            .None => ("", .None)
-        }
-        e.tuner.before = .Some(MicBefore { strip, gain_db: s.gain_db, effects: s.effects.clone(), key, windows_db: db })
-    }
+    e.mic_remember(i)
     let changes: Vec<str> = []
     match device {
         .Some((key, v)) => if plan.windows_change_db != 0.0 {
@@ -468,6 +464,17 @@ priv fn Engine.mic_apply(mut e: Engine) needs { video.Os, win.Opened, std.Unsafe
     e.tuner.mic.step = .Applied
 }
 
+/// Keeps how strip `i` is now, to put back, unless the setup already has.
+priv fn Engine.mic_remember(mut e: Engine, i: u64) needs { video.Os, win.Opened, std.Unsafe } {
+    if e.tuner.before.is_some() { return }
+    let s = e.cfg.mixer.strips[i].clone()
+    let (key, db): (str, Option<f32>) = match e.mic_device(s.id) {
+        .Some((k, v)) => (k.clone(), .Some(v.db))
+        .None => ("", .None)
+    }
+    e.tuner.before = .Some(MicBefore { strip: s.id, gain_db: s.gain_db, effects: s.effects.clone(), key, windows_db: db })
+}
+
 priv fn Engine.mic_answer(mut e: Engine, answer: proto.Answer) needs { video.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
     let strip = e.tuner.mic.strip
     let .Some(i) = e.strip_at(strip) else { return e.mic_failed("The input went away.") }
@@ -481,26 +488,35 @@ priv fn Engine.mic_answer(mut e: Engine, answer: proto.Answer) needs { video.Os,
             return
         }
     }
-    let gain = s.gain_db + step
-    if gain > dsp.MAX_GAIN_DB && s.effects.compressor.enabled {
-        // The gain is at its top: the compressor's makeup gives the rest.
-        let fx = s.effects.clone()
-        fx.compressor.makeup_db = std.f32.min(fx.compressor.makeup_db + step, 12.0)
-        let makeup = fx.compressor.makeup_db
-        e.handle(.SetStripEffects { id: strip, effects: fx })
-        e.tuner.mic.changes.push("Compressor makeup ${dsp.signed_db(makeup)}: it was still too quiet.")
-    } else {
-        let g = std.f32.clamp(gain, -60.0, dsp.MAX_GAIN_DB)
+    e.mic_remember(i)
+    let fx = s.effects.clone()
+    let makeup = if fx.compressor.enabled { fx.compressor.makeup_db } else { 0.0 }
+    // Turning down takes the compressor's makeup away first; turning up uses the gain first.
+    let want = s.gain_db + makeup + step
+    let g = std.f32.clamp(want, -60.0, dsp.MAX_GAIN_DB)
+    let m = if fx.compressor.enabled { std.f32.clamp(want - g, 0.0, 12.0) } else { 0.0 }
+    let word = if step > 0.0 { "quiet" } else { "loud" }
+    if g != s.gain_db {
         e.handle(.SetStripGain { id: strip, gain_db: g })
-        e.tuner.mic.changes.push("Gain ${dsp.signed_db(g)}: it was too ${if step > 0.0 { "quiet" } else { "loud" }}.")
+        e.tuner.mic.changes.push("Gain ${dsp.signed_db(g)}: it was too ${word}.")
     }
+    if fx.compressor.enabled && m != makeup {
+        fx.compressor.makeup_db = m
+        e.handle(.SetStripEffects { id: strip, effects: fx })
+        e.tuner.mic.changes.push("Compressor makeup ${dsp.signed_db(m)}: the gain is at its top.")
+    }
+    if g == s.gain_db && m == makeup { e.tuner.mic.changes.push(if step > 0.0 { "Relay can't make it any louder here. Raise the microphone's own level in Windows." } else { "Relay can't make it any quieter here." }) }
     e.tuner.mic.can_undo = true
     e.mic_play()
 }
 
 priv fn Engine.mic_undo(mut e: Engine) needs { video.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
     e.stop_playing()
-    let .Some(b) = e.tuner.before.clone() else { return }
+    let .Some(b) = e.tuner.before.clone() else {
+        e.tuner.mic.changes = ["Nothing was changed, so there is nothing to undo."]
+        e.tuner.mic.step = .Finished
+        return
+    }
     e.handle(.SetStripGain { id: b.strip, gain_db: b.gain_db })
     e.handle(.SetStripEffects { id: b.strip, effects: b.effects.clone() })
     match b.windows_db {
