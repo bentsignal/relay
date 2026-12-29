@@ -72,8 +72,7 @@ on `win`; what they need from the system comes through `std.sys` or an argument.
 - **The engine starts with Windows** through the `Run` key, set when Velopack installs or updates Relay
   and removed when it uninstalls.
 - **Signing**: every program and the installer are signed with the owner's Azure Artifact Signing
-  certificate by the script `git config relay.sign` names (on this machine,
-  `S:/dev/N-LOG/scripts/sign-files.ps1`).
+  certificate by the script `git config relay.sign` names.
 - **Settings start fresh.** The engine reads `config.json` when it can and starts from defaults when
   it can't, keeping the old file as `config.json.bak`.
 - Blood files stay under 1,000 lines. Comments are plain and short, saying what isn't obvious, like the
