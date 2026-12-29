@@ -1,0 +1,242 @@
+/// Settings chosen for people: EQ presets, and what the guided microphone setup sets from what it
+/// heard. Gate and compressor work on the sound as it comes in, before the strip's gain; the limiter
+/// works last, after it.
+namespace dsp
+
+/// Where a normal speaking voice should sit after the strip's gain: its average while speaking.
+pub const SPEECH_TARGET_DB: f32 = -20.0
+/// Loud speech at the source should peak no higher than this, so nothing is cut off.
+pub const SOURCE_PEAK_DB: f32 = -6.0
+/// Speech quieter than this at the source needs Windows' level raised: Relay's gain alone would
+/// raise the hiss with it.
+pub const QUIET_SOURCE_DB: f32 = -42.0
+/// Where raising Windows' level aims a normal voice.
+pub const SOURCE_SPEECH_DB: f32 = -28.0
+pub const MAX_GAIN_DB: f32 = 12.0
+pub const MIN_GAIN_DB: f32 = -24.0
+/// Noise louder than this after the gain is heard in a call.
+pub const AUDIBLE_NOISE_DB: f32 = -60.0
+
+// ---- EQ presets ----------------------------------------------------------------------------------
+
+/// The presets, in the order the editor offers them.
+pub fn eq_preset_names() -> Vec<str> { ["Flat", "Voice clarity", "Cut rumble", "Warmer", "Brighter", "Less harsh", "Music: fuller", "Bass boost"] }
+
+/// One line about a preset.
+pub fn eq_preset_about(name: str) -> str {
+    if name == "Flat" { "No change to the sound." }
+    else if name == "Voice clarity" { "Cuts rumble and mud, lifts the part of a voice that carries words." }
+    else if name == "Cut rumble" { "Only removes low rumble: desk bumps, fans, traffic." }
+    else if name == "Warmer" { "A fuller, softer voice with less edge." }
+    else if name == "Brighter" { "More detail and air for a dull microphone." }
+    else if name == "Less harsh" { "Tames sharp S sounds and a piercing top end." }
+    else if name == "Music: fuller" { "More bass and sparkle for music at low volume." }
+    else if name == "Bass boost" { "More low end." }
+    else { "" }
+}
+
+/// The bands of a preset, in the five places every strip has: high-pass, low shelf, two peaks and a
+/// high shelf.
+pub fn eq_preset(name: str) -> Option<Vec<EqBand>> {
+    let (hp, hp_f, ls, p1, p1_f, p2, p2_f, hs, hs_f): (bool, f32, f32, f32, f32, f32, f32, f32, f32) =
+        if name == "Flat" { (false, 80.0, 0.0, 0.0, 500.0, 0.0, 3000.0, 0.0, 8000.0) }
+        else if name == "Voice clarity" { (true, 90.0, -2.0, -2.5, 300.0, 3.0, 3200.0, 1.5, 10000.0) }
+        else if name == "Cut rumble" { (true, 100.0, 0.0, 0.0, 500.0, 0.0, 3000.0, 0.0, 8000.0) }
+        else if name == "Warmer" { (true, 70.0, 2.5, 0.0, 500.0, -2.0, 3500.0, -2.5, 8000.0) }
+        else if name == "Brighter" { (true, 80.0, -1.0, 0.0, 500.0, 2.5, 3000.0, 4.0, 9000.0) }
+        else if name == "Less harsh" { (true, 80.0, 0.0, 0.0, 500.0, -4.0, 6500.0, -2.0, 10000.0) }
+        else if name == "Music: fuller" { (false, 30.0, 4.0, -1.0, 500.0, 0.0, 3000.0, 3.0, 10000.0) }
+        else if name == "Bass boost" { (false, 30.0, 6.0, 0.0, 500.0, 0.0, 3000.0, 0.0, 8000.0) }
+        else { return .None }
+    .Some(five_bands(hp, hp_f, ls, p1, p1_f, p2, p2_f, hs, hs_f))
+}
+
+priv fn five_bands(hp: bool, hp_f: f32, ls: f32, p1: f32, p1_f: f32, p2: f32, p2_f: f32, hs: f32, hs_f: f32) -> Vec<EqBand> {
+    [
+        EqBand { enabled: hp, kind: .HighPass, freq: hp_f, q: 0.707 }
+        EqBand { kind: .LowShelf, freq: 120.0, q: 0.707, gain_db: ls }
+        EqBand { freq: p1_f, q: 1.0, gain_db: p1 }
+        EqBand { freq: p2_f, q: if p2_f > 5000.0 { 2.0 } else { 1.0 }, gain_db: p2 }
+        EqBand { kind: .HighShelf, freq: hs_f, q: 0.707, gain_db: hs }
+    ]
+}
+
+/// The preset `bands` match, or "" when they match none.
+pub fn eq_preset_of(bands: [EqBand]) -> str {
+    for name in eq_preset_names() {
+        if eq_preset(name) is .Some(p) {
+            if same_bands(p, bands) { return name.clone() }
+        }
+    }
+    ""
+}
+
+priv fn same_bands(a: [EqBand], b: [EqBand]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a[i]
+        let y = b[i]
+        if x.enabled != y.enabled || x.kind != y.kind { return false }
+        if !x.enabled && x.kind == .HighPass { continue }
+        if std.f32.abs(x.freq - y.freq) > 0.5 || std.f32.abs(x.q - y.q) > 0.01 || std.f32.abs(x.gain_db - y.gain_db) > 0.05 { return false }
+    }
+    true
+}
+
+// ---- The guided microphone setup -----------------------------------------------------------------
+
+/// Windows' level control for a device: where it is and how far it goes, in dB.
+@derive(Copy, Eq, std.Json)
+pub struct LevelRange { pub now_db: f32 = 0.0, pub min_db: f32 = -60.0, pub max_db: f32 = 0.0 }
+
+/// What the setup sets, and why.
+@derive(Eq, std.Json)
+pub struct MicPlan {
+    /// How far to move Windows' level for the microphone, in dB; 0 leaves it.
+    pub windows_change_db: f32 = 0.0
+    pub gain_db: f32 = 0.0
+    pub denoise: bool = false
+    pub gate: GateParams = GateParams {}
+    pub eq: Vec<EqBand> = EqBand.default_layout()
+    pub eq_enabled: bool = false
+    pub compressor: CompressorParams = CompressorParams {}
+    pub limiter: LimiterParams = LimiterParams {}
+    /// What was found, in plain sentences, one per thing set.
+    pub notes: Vec<str> = []
+    /// Why nothing could be set, when that is so.
+    pub problem: str = ""
+}
+
+priv fn db1(x: f32) -> str {
+    let s = std.text.fmt_f32_fixed(x, 0)
+    if s == "-0" { "0" } else { s }
+}
+
+/// What to set for a microphone from three takes: the room alone, a normal voice and a loud one.
+/// `windows` is the microphone's level control, when Windows has one.
+pub fn plan_mic(noise: Measure, normal: Measure, loud: Measure, windows: Option<LevelRange>) -> MicPlan {
+    let plan = MicPlan {}
+    if normal.active_db < -75.0 || normal.active_db - noise.floor_db < 8.0 {
+        plan.problem = "Relay didn't hear your voice over the room. Check that this is the microphone you speak into and that it isn't muted, then try again."
+        return plan
+    }
+    if noise.rms_db > normal.active_db - 3.0 {
+        plan.problem = "The room was about as loud as your voice. Stay quiet during the first step, then try again."
+        return plan
+    }
+    // Windows' level: down when loud speech was cut off, up when a normal voice is very quiet.
+    let change: f32 = 0.0
+    let loud_peak = std.f32.max(loud.peak_db, normal.peak_db)
+    let clipped = loud.clips() || normal.clips()
+    if clipped || loud_peak > -1.0 {
+        // A cut-off peak was louder than it shows.
+        change = SOURCE_PEAK_DB - loud_peak - (if clipped { 4.0 } else { 0.0 })
+    } else if normal.active_db < QUIET_SOURCE_DB {
+        change = std.f32.min(SOURCE_SPEECH_DB - normal.active_db, SOURCE_PEAK_DB - loud_peak)
+        change = std.f32.max(change, 0.0)
+    }
+    match windows {
+        .Some(r) => {
+            change = std.f32.clamp(change, r.min_db - r.now_db, r.max_db - r.now_db)
+            if std.f32.abs(change) < 1.0 { change = 0.0 }
+        }
+        .None => change = 0.0
+    }
+    plan.windows_change_db = change
+    if clipped && windows.is_none() {
+        plan.notes.push("Your loud voice was cut off before it reached Relay, and Windows has no level for this microphone: turn down the gain on the microphone or its interface.")
+    }
+    // The levels once Windows' level has moved.
+    let speech = normal.active_db + change
+    let floor = noise.floor_db + change
+    let noise_high = noise.high_db + change
+    let swing = std.f32.max(loud.active_db - normal.active_db, 0.0)
+
+    // Gain: a normal voice lands at the target. What the gain can't reach, the compressor adds.
+    let want = SPEECH_TARGET_DB - speech
+    plan.gain_db = std.f32.round(std.f32.clamp(want, MIN_GAIN_DB, MAX_GAIN_DB) * 2.0) / 2.0
+    let makeup = std.f32.clamp(want - plan.gain_db, 0.0, 12.0)
+    plan.notes.push("Gain ${signed_db(plan.gain_db)}: your normal voice sits near ${db1(SPEECH_TARGET_DB)} dB, with room above it for loud moments.")
+    let after = plan.gain_db + makeup
+
+    // Noise: suppression when the room would be heard, a gate when there is a clear gap.
+    let floor_after = floor + after
+    plan.denoise = floor_after > AUDIBLE_NOISE_DB
+    if plan.denoise {
+        plan.notes.push("Noise suppression on: the room (${db1(floor_after)} dB after the gain) would be heard behind your voice.")
+    }
+    let gap = speech - floor
+    let threshold = std.f32.min(std.f32.max(noise_high + 4.0, floor + 8.0), speech - 14.0)
+    if gap >= 18.0 && floor_after > -78.0 && threshold > noise_high {
+        plan.gate = GateParams { enabled: true, threshold_db: std.f32.round(threshold), range_db: if plan.denoise { 24.0 } else { 36.0 }, attack_ms: 2.0, hold_ms: 150.0, release_ms: 200.0 }
+        plan.notes.push("Gate: turns the room down while you're silent; it opens above ${db1(plan.gate.threshold_db)} dB, between the room (${db1(floor)}) and your voice (${db1(speech)}).")
+    } else if gap < 18.0 {
+        plan.notes.push("No gate: the room is too close to your voice for one to tell them apart.")
+    }
+
+    // Loud speech is evened out, then nothing passes the ceiling.
+    let ratio: f32 = if swing > 10.0 { 4.0 } else if swing > 5.0 { 3.0 } else { 2.0 }
+    plan.compressor = CompressorParams { enabled: true, threshold_db: std.f32.round(speech + 4.0), ratio, knee_db: 6.0, attack_ms: 8.0, release_ms: 150.0, makeup_db: std.f32.round(makeup * 2.0) / 2.0 }
+    plan.notes.push("Compressor ${db1(ratio)}:1 above ${db1(plan.compressor.threshold_db)} dB: loud moments come out only a little louder than normal ones.")
+    plan.limiter = LimiterParams { enabled: true, ceiling_db: -1.0, release_ms: 60.0 }
+    plan.notes.push("Limiter at -1 dB: nothing goes over, however loud you get.")
+
+    let (eq, eq_notes) = voice_eq(normal, noise)
+    plan.eq = eq
+    plan.eq_enabled = true
+    plan.notes.push("EQ: ${std.text.join(eq_notes, ", ")}.")
+    plan
+}
+
+/// "+6.0 dB"
+pub fn signed_db(x: f32) -> str {
+    let s = std.text.fmt_f32_fixed(x, 1)
+    if s.starts_with("-") { "${s} dB" } else if s == "0.0" { "0.0 dB" } else { "+${s} dB" }
+}
+
+/// How each band of a typical voice compares with its voice band, close to a microphone.
+pub fn typical_voice(i: u64) -> f32 {
+    match i { 0 => -24.0, 1 => -8.0, 2 => -2.0, 3 => 0.0, 4 => -9.0, _ => -17.0 }
+}
+
+/// A gentle EQ from how this voice differs from a typical one: never more than a few dB, and only
+/// where it is clearly off.
+pub fn voice_eq(voice: Measure, room: Measure) -> (Vec<EqBand>, Vec<str>) {
+    let notes: Vec<str> = []
+    let dev: Vec<f32> = []
+    for i in 0..BANDS { dev.push(voice.band_vs_voice(i) - typical_voice(i)) }
+    let rumble = voice.bands.len() >= BANDS && room.bands.len() >= BANDS && room.bands[0] > voice.bands[0] - 12.0
+    let hp_f: f32 = if rumble || dev[0] > 6.0 { 100.0 } else { 80.0 }
+    notes.push("rumble below ${db1(hp_f)} Hz removed")
+    let ls: f32 = 0.0
+    if dev[1] > 4.0 {
+        ls = 0.0 - std.f32.min(dev[1] - 2.0, 5.0)
+        notes.push("less boom")
+    }
+    let p1: f32 = 0.0
+    if dev[2] > 4.0 {
+        p1 = 0.0 - std.f32.min(dev[2] - 2.0, 4.0)
+        notes.push("less mud")
+    }
+    let p2: f32 = 0.0
+    if dev[4] < -5.0 {
+        p2 = std.f32.min(0.0 - dev[4] - 2.0, 4.0)
+        notes.push("clearer words")
+    } else if dev[4] > 6.0 {
+        p2 = 0.0 - std.f32.min(dev[4] - 3.0, 3.0)
+        notes.push("less edge")
+    }
+    let hs: f32 = 0.0
+    if dev[5] < -8.0 {
+        hs = std.f32.min(0.0 - dev[5] - 5.0, 3.0)
+        notes.push("a little more air")
+    } else if dev[5] > 6.0 {
+        hs = 0.0 - std.f32.min(dev[5] - 3.0, 3.0)
+        notes.push("softer S sounds")
+    }
+    if notes.len() == 1 { notes.push("your voice is balanced, so nothing else") }
+    (five_bands(true, hp_f, half(ls), half(p1), 300.0, half(p2), 3500.0, half(hs), 9000.0), notes)
+}
+
+/// Rounded to half a dB.
+priv fn half(x: f32) -> f32 { std.f32.round(x * 2.0) / 2.0 }

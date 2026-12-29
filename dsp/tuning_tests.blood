@@ -1,0 +1,99 @@
+namespace dsp
+
+/// A take with the given levels and a typical voice's spectrum, shifted by `tilt` dB per band above
+/// the voice band.
+priv fn take(floor: f32, active: f32, high: f32, peak: f32, clipped: u32) -> Measure {
+    let bands: Vec<f32> = []
+    for i in 0..BANDS { bands.push(active + typical_voice(i)) }
+    Measure { seconds: 5.0, peak_db: peak, rms_db: active - 3.0, floor_db: floor, active_db: active, high_db: high, clipped, bands }
+}
+
+priv fn room(floor: f32) -> Measure {
+    let bands: Vec<f32> = []
+    for _ in 0..BANDS { bands.push(floor - 30.0) }
+    Measure { seconds: 4.0, peak_db: floor + 14.0, rms_db: floor + 1.0, floor_db: floor, active_db: floor + 1.0, high_db: floor + 10.0, bands }
+}
+
+priv fn about(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.01 }
+
+test "every preset has five bands and is recognised" {
+    for name in eq_preset_names() {
+        let .Some(bands) = eq_preset(name) else { assert false; return }
+        assert bands.len() == 5 && eq_preset_about(name).len() > 0
+        assert eq_preset_of(bands) == name
+    }
+    assert eq_preset("Nonsense").is_none()
+    // A new strip's bands are flat.
+    assert eq_preset_of(EqBand.default_layout()) == "Flat"
+    let changed = EqBand.default_layout()
+    changed[2].gain_db = 1.0
+    assert eq_preset_of(changed) == ""
+}
+
+test "a typical microphone gets gain to the target and every effect" {
+    let p = plan_mic(room(-65.0), take(-62.0, -30.0, -16.0, -12.0, 0), take(-62.0, -22.0, -8.0, -6.0, 0), .Some(LevelRange { now_db: 0.0, min_db: -10.0, max_db: 30.0 }))
+    assert p.problem.is_empty()
+    assert p.windows_change_db == 0.0
+    assert about(p.gain_db, 10.0)
+    assert p.compressor.enabled && about(p.compressor.threshold_db, -26.0) && p.compressor.ratio == 3.0 && p.compressor.makeup_db == 0.0
+    assert p.limiter.enabled && p.limiter.ceiling_db == -1.0
+    // The room at -55 dB after the gain would be heard.
+    assert p.denoise
+    // Above the room's loud moments (-55), well under the voice (-30).
+    assert p.gate.enabled && about(p.gate.threshold_db, -51.0)
+    assert p.eq_enabled && p.eq[0].enabled && p.eq[0].kind == .HighPass
+    assert p.notes.len() >= 5
+}
+
+test "a microphone that clips is turned down in Windows" {
+    let p = plan_mic(room(-70.0), take(-66.0, -14.0, -2.0, -1.5, 0), take(-66.0, -6.0, 0.0, 0.0, 200), .Some(LevelRange { now_db: 10.0, min_db: -10.0, max_db: 30.0 }))
+    // To -6 dB from a peak at 0, and 4 more for what was cut off.
+    assert about(p.windows_change_db, -10.0)
+    assert about(p.gain_db, -20.0 - (-14.0 - 10.0))
+    // A quiet room stays untouched by noise suppression.
+    assert !p.denoise
+}
+
+test "a very quiet microphone is turned up in Windows as far as it goes" {
+    let p = plan_mic(room(-90.0), take(-88.0, -50.0, -36.0, -30.0, 0), take(-88.0, -44.0, -30.0, -26.0, 0), .Some(LevelRange { now_db: 20.0, min_db: -10.0, max_db: 30.0 }))
+    assert about(p.windows_change_db, 10.0)
+    // -40 dB after Windows: the gain stops at +12 and the compressor adds the rest.
+    assert about(p.gain_db, 12.0) && about(p.compressor.makeup_db, 8.0)
+}
+
+test "without a Windows level the setup says what to do about clipping" {
+    let p = plan_mic(room(-70.0), take(-66.0, -14.0, -2.0, -0.5, 10), take(-66.0, -6.0, 0.0, 0.0, 200), .None)
+    assert p.windows_change_db == 0.0
+    assert p.notes[0].contains("turn down the gain")
+}
+
+test "no voice heard is a problem, not a setting" {
+    let p = plan_mic(room(-60.0), take(-60.0, -57.0, -52.0, -50.0, 0), take(-60.0, -56.0, -50.0, -48.0, 0), .None)
+    assert p.problem.contains("didn't hear your voice")
+    let loud_room = plan_mic(take(-40.0, -20.0, -10.0, -8.0, 0), take(-40.0, -21.0, -10.0, -8.0, 0), take(-40.0, -15.0, -5.0, -3.0, 0), .None)
+    assert loud_room.problem.contains("room")
+}
+
+test "a noisy room gets no gate when it is close to the voice" {
+    let p = plan_mic(room(-45.0), take(-44.0, -30.0, -14.0, -12.0, 0), take(-44.0, -24.0, -8.0, -6.0, 0), .None)
+    assert !p.gate.enabled && p.denoise
+}
+
+test "the EQ fixes only what is clearly off" {
+    let flat = take(-60.0, -30.0, -16.0, -12.0, 0)
+    let (eq, notes) = voice_eq(flat, room(-70.0))
+    assert eq.len() == 5 && eq[0].enabled && eq[0].freq == 80.0
+    assert eq[1].gain_db == 0.0 && eq[2].gain_db == 0.0 && eq[3].gain_db == 0.0 && eq[4].gain_db == 0.0
+    assert notes.len() == 2
+    // Boomy and dull: less low end, more presence.
+    let boomy = take(-60.0, -30.0, -16.0, -12.0, 0)
+    boomy.bands[1] += 9.0
+    boomy.bands[4] -= 10.0
+    let (eq2, _) = voice_eq(boomy, room(-70.0))
+    assert about(eq2[1].gain_db, -5.0) && about(eq2[3].gain_db, 4.0)
+    // A room with rumble moves the high-pass up.
+    let rumbly = room(-50.0)
+    rumbly.bands[0] = boomy.bands[0]
+    let (eq3, _) = voice_eq(flat, rumbly)
+    assert eq3[0].freq == 100.0
+}
