@@ -53,6 +53,13 @@ This repository is public. Keep names, machine paths and keys out of it.
 Packages that aren't Windows-only (`dsp`, `mixer`, `proto`, `usbip`, `net`, `codec`) never depend on `win`;
 what they need from the system comes through `std.sys` or an argument.
 
+## How the window should look
+
+The mixer page is the model: controls first, few words. Show only what someone needs to do the thing in front of
+them; explanations go in tooltips, or appear at the moment they help (an empty state, a first run, an error), not
+as standing paragraphs. One clear thing to look at first on each page, then quieter detail. A control's label is
+one or two words; a sentence on screen needs a reason to be there.
+
 ## How it fits together
 
 - **Two programs.** The engine runs from login and sits in the tray: a click opens the window, the menu offers
