@@ -1,0 +1,183 @@
+/// How the mixer is grouped: inputs by where their sound comes from, outputs by who hears them.
+/// Each output goes by a short tag, as tracks do in other mixers: A1, A2… for what you hear, B1…
+/// for what apps hear as a microphone, N1… for other computers. Pure.
+namespace app
+
+@derive(Copy, Eq) pub enum Group { Mics, Computer, FromNet, YouHear, AppsHear, ToNet }
+
+/// The groups in the order they stand, inputs first.
+pub fn all_groups() -> Vec<Group> { [.Mics, .Computer, .FromNet, .YouHear, .AppsHear, .ToNet] }
+
+pub fn Group.is_input(g: Group) -> bool { g is .Mics | .Computer | .FromNet }
+
+/// The network groups show only while something is in them.
+pub fn Group.optional(g: Group) -> bool { g is .FromNet | .ToNet }
+
+pub fn strip_group(src: proto.Source) -> Group {
+    match src {
+        .Device { .. } | .None => .Mics
+        .Virtual { .. } | .App { .. } | .Loopback { .. } => .Computer
+        .Network { .. } => .FromNet
+    }
+}
+
+pub fn bus_group(sink: proto.Sink) -> Group {
+    match sink {
+        .Device { .. } | .None => .YouHear
+        .VirtualMic { .. } => .AppsHear
+        .Network { .. } => .ToNet
+    }
+}
+
+pub fn group_title(g: Group) -> str {
+    match g {
+        .Mics => "Microphones"
+        .Computer => "Computer sound"
+        .FromNet => "From other computers"
+        .YouHear => "You hear"
+        .AppsHear => "Apps hear"
+        .ToNet => "Other computers"
+    }
+}
+
+/// A group's key in the window, and its name in the demo's views.
+pub fn group_key(g: Group) -> str {
+    match g { .Mics => "mics", .Computer => "computer", .FromNet => "from-net", .YouHear => "you-hear", .AppsHear => "apps-hear", .ToNet => "to-net" }
+}
+
+/// The line under a group's title. `mic` is what Windows calls Relay's microphone.
+pub fn group_hint(g: Group, mic: str) -> str {
+    match g {
+        .Mics => "Your microphones"
+        .Computer => "Apps, games and videos"
+        .FromNet => "Sound they send you"
+        .YouHear => "Speakers and headphones"
+        .AppsHear => "Pick ${mic} as the mic in Discord or OBS"
+        .ToNet => "Sound you send them"
+    }
+}
+
+/// What the group's empty card offers.
+pub fn group_add_label(g: Group) -> str {
+    match g {
+        .Mics => "Add a microphone"
+        .Computer => "Add computer sound"
+        .FromNet => "Add a computer"
+        .YouHear => "Add speakers"
+        .AppsHear => "Add a virtual mic"
+        .ToNet => "Send to a computer"
+    }
+}
+
+/// The letter of an output group's tags.
+pub fn group_letter(g: Group) -> str { match g { .YouHear => "A", .AppsHear => "B", .ToNet => "N", _ => "" } }
+
+/// The tag of bus `id`: its group's letter and its place among the buses of that group.
+pub fn bus_tag(buses: [proto.Bus], id: u32) -> str {
+    for b in buses {
+        if b.id != id { continue }
+        let g = bus_group(b.sink)
+        let n: u64 = 0
+        for o in buses {
+            if bus_group(o.sink) == g { n += 1 }
+            if o.id == id { break }
+        }
+        return "${group_letter(g)}${n}"
+    }
+    ""
+}
+
+/// The strips or buses of a group, in the mixer's order.
+pub fn group_members(m: proto.MixerConfig, g: Group) -> Vec<Target> {
+    let out: Vec<Target> = []
+    if g.is_input() {
+        for x in m.strips { if strip_group(x.source) == g { out.push(.Strip { id: x.id }) } }
+    } else {
+        for b in m.buses { if bus_group(b.sink) == g { out.push(.Bus { id: b.id }) } }
+    }
+    out
+}
+
+/// A group as the mixer shows it: the cards in it. An empty group still takes one card's room,
+/// for the card that offers to add something.
+pub struct Lane { pub group: Group, pub cards: Vec<Target> }
+
+pub fn Lane.slots(l: Lane) -> u64 { if l.cards.is_empty() { 1 } else { l.cards.len() } }
+
+/// The groups shown, in order. The network ones only while something is in them.
+pub fn lanes(m: proto.MixerConfig) -> Vec<Lane> {
+    let out: Vec<Lane> = []
+    for g in all_groups() {
+        let cards = group_members(m, g)
+        if g.optional() && cards.is_empty() { continue }
+        out.push(Lane { group: g, cards })
+    }
+    out
+}
+
+/// What sending strip `from` to a bus does, in words, for the text shown over its button.
+/// `to` is the bus's name and `on` whether the sound goes there now.
+pub fn route_hint(from: str, to: str, g: Group, on: bool) -> str {
+    let who = match g {
+        .AppsHear => if on { "apps using ${to} as their microphone hear it" } else { "apps using ${to} as their microphone will hear it" }
+        .ToNet => if on { "the other computer hears it" } else { "the other computer will hear it" }
+        _ => if on { "you hear it" } else { "you will hear it" }
+    }
+    if on { "${from} → ${to}: ${who}. Click to stop." } else { "${from} → ${to}: ${who}" }
+}
+
+/// The effects that are on, in a few words each.
+pub fn effects_on(fx: proto.Effects) -> Vec<str> {
+    let out: Vec<str> = []
+    if fx.denoise { out.push("noise suppression") }
+    if fx.gate.enabled { out.push("gate") }
+    if fx.eq_enabled { out.push("EQ") }
+    if fx.compressor.enabled { out.push("compressor") }
+    if fx.limiter.enabled { out.push("limiter") }
+    out
+}
+
+/// The text over a strip's or bus's FX button.
+pub fn fx_hint(fx: proto.Effects, editing: bool) -> str {
+    if editing { return "Editing these effects below. Click to close the editor." }
+    let on = effects_on(fx)
+    if on.is_empty() { "No effects are on. Click to open the effects editor." } else { "On: ${std.text.join(on, ", ")}. Click to edit." }
+}
+
+test "inputs are grouped by where they come from, outputs by who hears them" {
+    assert strip_group(.Device { key: "k", name: "Mic" }) == .Mics && strip_group(.None) == .Mics
+    assert strip_group(.Virtual { index: 0 }) == .Computer && strip_group(.App { process: "a.exe" }) == .Computer
+    assert strip_group(.Loopback { key: "k", name: "S" }) == .Computer && strip_group(.Network { peer: "p", stream: 1 }) == .FromNet
+    assert bus_group(.Device { key: "k", name: "H" }) == .YouHear && bus_group(.VirtualMic { index: 0 }) == .AppsHear
+    assert bus_group(.Network { peer: "p" }) == .ToNet
+}
+
+test "outputs are tagged by group and place" {
+    let buses = [
+        proto.Bus { id: 4, name: "Headphones", sink: .Device { key: "a", name: "H" } }
+        proto.Bus { id: 7, name: "Relay Mic", sink: .VirtualMic { index: 0 } }
+        proto.Bus { id: 9, name: "Speakers", sink: .Device { key: "b", name: "S" } }
+        proto.Bus { id: 2, name: "To Laptop", sink: .Network { peer: "p" } }
+    ]
+    assert bus_tag(buses, 4) == "A1" && bus_tag(buses, 9) == "A2" && bus_tag(buses, 7) == "B1" && bus_tag(buses, 2) == "N1"
+    assert bus_tag(buses, 99) == ""
+}
+
+test "the network groups show only when used" {
+    let m = proto.MixerConfig {
+        strips: [proto.Strip { id: 1, name: "Mic", source: .None }]
+        buses: [proto.Bus { id: 2, name: "Relay Mic", sink: .VirtualMic { index: 0 } }]
+    }
+    let l = lanes(m)
+    assert l.len() == 4 && l[0].group == .Mics && l[1].group == .Computer && l[1].cards.is_empty() && l[1].slots() == 1
+    assert l[3].group == .AppsHear && l[3].cards == [Target.Bus { id: 2 }]
+    m.buses.push(proto.Bus { id: 3, name: "To Laptop", sink: .Network { peer: "p" } })
+    assert lanes(m).len() == 5
+}
+
+test "hover texts say who will hear it" {
+    assert route_hint("Mic", "S2719DGF", .YouHear, false) == "Mic → S2719DGF: you will hear it"
+    assert route_hint("Mic", "Relay Mic", .AppsHear, true) == "Mic → Relay Mic: apps using Relay Mic as their microphone hear it. Click to stop."
+    assert fx_hint(proto.Effects {}, false) == "No effects are on. Click to open the effects editor."
+    assert fx_hint(proto.Effects { eq_enabled: true, denoise: true }, false) == "On: noise suppression, EQ. Click to edit."
+}
