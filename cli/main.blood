@@ -362,6 +362,11 @@ priv fn network(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Clock, std
     } else if what == "forget" {
         s.command(.ForgetPeer { peer: id.clone() })
         let _ = s.wait_for(3000, { n => !peer_paired(n, id) })
+    } else if what == "share" || what == "unshare" {
+        let on = if what == "unshare" { false } else { on_off(a.word(3), true)? }
+        s.change(.ShareSound { peer: id.clone(), on }, "sharing sound changed", { n => proto.shares_sound(n.mixer, id) == on })?
+        out_line(if on { "Sharing sound with \"${p.name}\": this computer's sound goes there, and its sound plays here." } else { "Stopped sharing sound with \"${p.name}\"." })
+        return
     } else {
         fail Failed { why: "relayctl network doesn't know \"${what}\". See relayctl help network.", code: 2 }
     }

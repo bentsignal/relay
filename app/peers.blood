@@ -90,7 +90,7 @@ priv fn peer_row(s: State, p: proto.Peer, mut v: ui.View<Msg>) {
 }
 
 /// A button a peer row offers.
-priv struct Action { key: str, label: str, primary: bool = false, msg: Msg }
+priv struct Action { key: str, label: str, primary: bool = false, msg: Msg, tip: str = "" }
 
 /// The buttons for what can be done with a peer in its state, wrapped onto more lines as needed.
 priv fn actions(s: State, p: proto.Peer, mut v: ui.View<Msg>) {
@@ -104,7 +104,11 @@ priv fn actions(s: State, p: proto.Peer, mut v: ui.View<Msg>) {
             list.push(Action { key: "deny", label: "Decline", msg: .Cmd { command: .RejectPeer { peer: id.clone() } } })
         }
         .Live | .Degraded { .. } => {
-            if !sending_audio(s, id) { list.push(Action { key: "send", label: "Send sound", msg: .Cmd { command: .AddBus { sink: .Network { peer: id.clone() } } } }) }
+            if proto.shares_sound(s.engine.mixer, id) {
+                list.push(Action { key: "unshare", label: "Stop sound", msg: .Cmd { command: .ShareSound { peer: id.clone(), on: false } }, tip: "Stop sending sound to ${p.name} and mute its sound here" })
+            } else {
+                list.push(Action { key: "share", label: "Share sound", primary: true, msg: .Cmd { command: .ShareSound { peer: id.clone(), on: true } }, tip: "Send this computer's sound to ${p.name} and play its sound here" })
+            }
             // Sound it sends that no input plays yet.
             for st in p.incoming {
                 if st.kind != .Audio { continue }
@@ -163,6 +167,7 @@ priv fn actions(s: State, p: proto.Peer, mut v: ui.View<Msg>) {
                 for i in lines[l] {
                     let a = list[i]
                     if a.primary { primary_button(mut v, a.key, a.label, t, a.msg.clone()) } else { button(mut v, a.key, a.label, t, a.msg.clone()) }
+                    if !a.tip.is_empty() { hover_tip(mut v, a.tip) }
                 }
                 if more_too && l == more_line { more(mut v, id, t) }
             }
@@ -182,11 +187,6 @@ priv fn more(mut v: ui.View<Msg>, peer: str, t: Theme) {
             _ => .Pass
         }
     })
-}
-
-priv fn sending_audio(s: State, peer: str) -> bool {
-    for b in s.engine.mixer.buses { if b.sink is .Network { peer: to } && to == peer { return true } }
-    false
 }
 
 /// Video going either way, and streams that can be opened again.
