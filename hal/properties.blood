@@ -1,34 +1,48 @@
 /// What the driver's objects are and what Core Audio reads from them.
 ///
-/// Two devices share one timeline:
+/// All devices share one timeline:
 ///
-/// * **Relay** (visible): apps play to its output and record its input.
-/// * **Relay Engine** (hidden): the engine records what apps played to Relay from its input, and
-///   feeds Relay's microphone through its output.
+/// * **Relay's speakers and microphones** (visible), up to `MOST` of each, in the engine's slots:
+///   speakers 0 to 3, microphones 4 to 7. Apps play to a speaker and record a microphone. Each is
+///   listed only while the engine runs and has given it a name.
+/// * **Relay Engine** (hidden), with 8 channels each way: the engine records what apps played to
+///   speaker k from input channels 2k and 2k+1, and feeds microphone k through the same output
+///   channels. The engine names the devices through its custom property `NAMES`.
 ///
-/// Relay is only listed while the engine is doing IO on Relay Engine, so when the engine quits the
-/// device goes away and macOS falls back to the Mac's own speakers and microphone.
+/// When the engine quits the devices go away and macOS falls back to the Mac's own.
 namespace hal
 
 pub const RATE: f64 = 48_000.0
 pub const CHANNELS: u32 = 2
+/// Speakers, and microphones, there may be.
+pub const MOST: u32 = 4
+pub const SLOTS: u32 = 8
+/// The engine's side carries every slot's pair of channels.
+pub const ENGINE_CHANNELS: u32 = CHANNELS * MOST
 /// Frames between zero timestamps.
 pub const ZERO_TIME_PERIOD: u32 = 16_384
 
 pub const PLUGIN: u32 = 1
-pub const MAIN: u32 = 2
-pub const MAIN_IN: u32 = 3
-pub const MAIN_OUT: u32 = 4
-pub const ENGINE: u32 = 5
-pub const ENGINE_IN: u32 = 6
-pub const ENGINE_OUT: u32 = 7
-/// The output volume and mute of Relay, so the keyboard's volume keys work.
-pub const VOLUME: u32 = 8
-pub const MUTE: u32 = 9
+pub const ENGINE: u32 = 2
+pub const ENGINE_IN: u32 = 3
+pub const ENGINE_OUT: u32 = 4
+/// Slot s's device, its stream, and for speakers its volume and mute, so the keyboard's keys work.
+priv const SLOT_BASE: u32 = 16
+pub fn slot_device(s: u32) -> u32 { SLOT_BASE + s * 4 }
+pub fn slot_stream(s: u32) -> u32 { SLOT_BASE + s * 4 + 1 }
+pub fn slot_volume(s: u32) -> u32 { SLOT_BASE + s * 4 + 2 }
+pub fn slot_mute(s: u32) -> u32 { SLOT_BASE + s * 4 + 3 }
+pub fn is_speaker(s: u32) -> bool { s < MOST }
 pub const MIN_DB: f32 = -64.0
 
-pub const MAIN_UID: str = "relay.device.main"
 pub const ENGINE_UID: str = "relay.device.engine"
+/// Relay's devices' UIDs begin so.
+pub const UID_PREFIX: str = "relay.device."
+pub fn slot_uid(s: u32) -> str { if is_speaker(s) { "relay.device.speaker.${s}" } else { "relay.device.mic.${s - MOST}" } }
+/// The engine's custom property: every slot's name, one line each, empty for none.
+pub const NAMES: u32 = 0x726e_616d
+priv const CUSTOM_INFO: u32 = 0x6375_7374
+priv const CUSTOM_CFSTRING: u32 = 0x6366_7374
 priv const MAKER: str = "Relay"
 priv const MODEL: str = "relay.model.virtual"
 
@@ -106,39 +120,55 @@ pub const UNSUPPORTED: i32 = 1970171760
 pub const BAD_FORMAT: i32 = 560226676
 priv const UNSPECIFIED: i32 = 2003329396
 
+
 /// Why a property can't be read or set: a Core Audio status.
 pub struct Status { pub code: i32 }
 
-/// One of the two devices.
+/// The engine's device, or a slot's.
 pub struct Device {
-    pub id: u32, pub input: u32, pub output: u32
-    pub name: str, pub uid: str
+    pub id: u32
+    /// The slot, or `SLOTS` for the engine's device.
+    pub slot: u32
+    /// Its streams, 0 for none on that side.
+    pub input: u32, pub output: u32
+    pub channels: u32
     pub hidden: bool
-    pub input_terminal: u32, pub output_terminal: u32
-}
-
-pub fn main_device() -> Device {
-    Device {
-        id: MAIN, input: MAIN_IN, output: MAIN_OUT, name: "Relay", uid: MAIN_UID, hidden: false
-        input_terminal: TERMINAL_MIC, output_terminal: TERMINAL_SPEAKER
-    }
+    pub terminal: u32
 }
 
 pub fn engine_device() -> Device {
+    Device { id: ENGINE, slot: SLOTS, input: ENGINE_IN, output: ENGINE_OUT, channels: ENGINE_CHANNELS, hidden: true, terminal: TERMINAL_LINE }
+}
+
+pub fn slot_of(s: u32) -> Device {
+    let speaker = is_speaker(s)
     Device {
-        id: ENGINE, input: ENGINE_IN, output: ENGINE_OUT, name: "Relay Engine", uid: ENGINE_UID, hidden: true
-        input_terminal: TERMINAL_LINE, output_terminal: TERMINAL_LINE
+        id: slot_device(s), slot: s, input: if speaker { 0 } else { slot_stream(s) }, output: if speaker { slot_stream(s) } else { 0 }
+        channels: CHANNELS, hidden: false, terminal: if speaker { TERMINAL_SPEAKER } else { TERMINAL_MIC }
     }
 }
 
-/// The device with object `id`.
+/// The device with object `id`, listed or not.
 pub fn device(id: u32) -> Option<Device> {
-    if id == MAIN { .Some(main_device()) } else if id == ENGINE { .Some(engine_device()) } else { .None }
+    if id == ENGINE { return .Some(engine_device()) }
+    if id >= SLOT_BASE && id < slot_device(SLOTS) && (id - SLOT_BASE) % 4 == 0 { return .Some(slot_of((id - SLOT_BASE) / 4)) }
+    .None
 }
 
-/// The device a stream belongs to, for streams.
+/// The device a stream belongs to.
 pub fn stream_device(id: u32) -> Option<Device> {
-    if id == MAIN_IN || id == MAIN_OUT { .Some(main_device()) } else if id == ENGINE_IN || id == ENGINE_OUT { .Some(engine_device()) } else { .None }
+    if id == ENGINE_IN || id == ENGINE_OUT { return .Some(engine_device()) }
+    if id >= SLOT_BASE && id < slot_device(SLOTS) && (id - SLOT_BASE) % 4 == 1 { return .Some(slot_of((id - SLOT_BASE) / 4)) }
+    .None
+}
+
+/// The speaker slot a volume or mute control belongs to, and whether it is the volume.
+pub fn control_slot(id: u32) -> Option<(u32, bool)> {
+    if id < SLOT_BASE || id >= slot_device(SLOTS) { return .None }
+    let s = (id - SLOT_BASE) / 4
+    let k = (id - SLOT_BASE) % 4
+    if !is_speaker(s) || k < 2 { return .None }
+    .Some((s, k == 2))
 }
 
 /// Volume follows a square law: gain = scalar², so dB = 40·log10(scalar), no lower than `MIN_DB`.
@@ -160,12 +190,14 @@ pub enum Value {
     /// A CFString, made when written.
     Text(str)
     U32s(Vec<u32>)
-    /// Our one AudioStreamBasicDescription.
-    Format
+    /// Our AudioStreamBasicDescription, with this many channels.
+    Format(u32)
     /// Our one AudioStreamRangedDescription.
-    Formats
+    Formats(u32)
     /// One AudioValueRange.
     Range(f64, f64)
+    /// The engine's custom properties: `NAMES`, a CFString.
+    Custom
 }
 
 /// The whole value's size in bytes; lists may be cut short to fit the caller's room.
@@ -174,9 +206,10 @@ pub fn Value.size(v: Value) -> u32 {
         .U32(_) | .F32(_) => 4
         .F64(_) | .Text(_) => 8
         .U32s(ids) => ids.len().to_u32() * 4
-        .Format => 40
-        .Formats => 56
+        .Format(_) => 40
+        .Formats(_) => 56
         .Range(_, _) => 16
+        .Custom => 12
     }
 }
 
@@ -201,9 +234,9 @@ pub fn Value.write(v: Value, out: u64, room: u32) -> u32 needs { Sys, std.Unsafe
             if cf == 0 { fail Status { code: UNSPECIFIED } }
             wr64(out, cf)
         }
-        .Format => write_format(out)
-        .Formats => {
-            write_format(out)
+        .Format(c) => write_format(out, c)
+        .Formats(c) => {
+            write_format(out, c)
             wrf64(out + 40, RATE)
             wrf64(out + 48, RATE)
         }
@@ -211,39 +244,57 @@ pub fn Value.write(v: Value, out: u64, room: u32) -> u32 needs { Sys, std.Unsafe
             wrf64(out, low)
             wrf64(out + 8, high)
         }
+        .Custom => {
+            wr32(out, NAMES)
+            wr32(out + 4, CUSTOM_CFSTRING)
+            wr32(out + 8, 0)
+        }
         .U32s(_) => {}
     }
     size
 }
 
-priv fn write_format(out: u64) needs { std.Unsafe } {
+priv fn write_format(out: u64, channels: u32) needs { std.Unsafe } {
     wrf64(out, RATE)
     wr32(out + 8, LPCM)
     wr32(out + 12, FLOAT_PACKED)
-    wr32(out + 16, 4 * CHANNELS)
+    wr32(out + 16, 4 * channels)
     wr32(out + 20, 1)
-    wr32(out + 24, 4 * CHANNELS)
-    wr32(out + 28, CHANNELS)
+    wr32(out + 24, 4 * channels)
+    wr32(out + 28, channels)
     wr32(out + 32, 32)
     wr32(out + 36, 0)
 }
 
-/// Whether an AudioStreamBasicDescription at `at` is our format.
-pub fn format_ok(at: u64) -> bool needs { std.Unsafe } {
-    rdf64(at) == RATE && rd32(at + 8) == LPCM && rd32(at + 28) == CHANNELS && rd32(at + 32) == 32 && rd32(at + 12) & 1 != 0
+/// Whether an AudioStreamBasicDescription at `at` is our format with `channels`.
+pub fn format_ok(at: u64, channels: u32) -> bool needs { std.Unsafe } {
+    rdf64(at) == RATE && rd32(at + 8) == LPCM && rd32(at + 28) == channels && rd32(at + 32) == 32 && rd32(at + 12) & 1 != 0
 }
 
 /// What the driver's state says, for answering properties.
 pub struct Facts {
-    pub published: bool
-    pub main_running: bool
-    pub engine_running: bool
-    pub volume: f32
-    pub muted: bool
+    /// Bit s: slot s is listed.
+    pub published: u32 = 0
+    pub engine_running: bool = false
+    /// Bit s: a client runs slot s.
+    pub running: u32 = 0
+    /// Every slot's name, empty for none.
+    pub names: Vec<str> = []
+    /// Each speaker's volume, 0 to 1, and bit s: muted.
+    pub volumes: Vec<f32> = []
+    pub muted: u32 = 0
 }
 
-/// The objects the plug-in has now: Relay only while the engine runs.
-pub fn devices(f: Facts) -> Vec<u32> { if f.published { [MAIN, ENGINE] } else { [ENGINE] } }
+pub fn Facts.listed(f: Facts, s: u32) -> bool { s < SLOTS && f.published >> s & 1 == 1 }
+pub fn Facts.name(f: Facts, s: u32) -> str { f.names.get_cloned(s.to_u64()) ?? "" }
+pub fn Facts.volume(f: Facts, s: u32) -> f32 { f.volumes.get_cloned(s.to_u64()) ?? 1.0 }
+
+/// The devices the plug-in has now: the engine's, and the listed slots'.
+pub fn devices(f: Facts) -> Vec<u32> {
+    let out: Vec<u32> = [ENGINE]
+    for s in 0..SLOTS { if f.listed(s) { out.push(slot_device(s)) } }
+    out
+}
 
 /// Reads property `sel` in `scope` of object `obj`. `uid` is the qualifier of a UID lookup.
 pub fn property(f: Facts, obj: u32, sel: u32, scope: u32, uid: str) -> Value fails { Status } {
@@ -255,8 +306,9 @@ pub fn property(f: Facts, obj: u32, sel: u32, scope: u32, uid: str) -> Value fai
         if sel == MANUFACTURER { return .Text(MAKER) }
         if sel == OWNED_OBJECTS || sel == DEVICE_LIST { return .U32s(devices(f)) }
         if sel == UID_TO_DEVICE {
-            if uid == MAIN_UID && f.published { return .U32(MAIN) }
-            return .U32(if uid == ENGINE_UID { ENGINE } else { 0 })
+            if uid == ENGINE_UID { return .U32(ENGINE) }
+            for s in 0..SLOTS { if f.listed(s) && uid == slot_uid(s) { return .U32(slot_device(s)) } }
+            return .U32(0)
         }
         if sel == RESOURCE_BUNDLE { return .Text("") }
         fail unknown
@@ -270,29 +322,29 @@ pub fn property(f: Facts, obj: u32, sel: u32, scope: u32, uid: str) -> Value fai
         if sel == OWNED_OBJECTS { return .U32s([]) }
         if sel == STREAM_ACTIVE { return .U32(1) }
         if sel == DIRECTION { return .U32(if input { 1 } else { 0 }) }
-        if sel == TERMINAL { return .U32(if input { d.input_terminal } else { d.output_terminal }) }
+        if sel == TERMINAL { return .U32(d.terminal) }
         if sel == STARTING_CHANNEL { return .U32(1) }
         if sel == LATENCY { return .U32(0) }
-        if sel == VIRTUAL_FORMAT || sel == PHYSICAL_FORMAT { return .Format }
-        if sel == VIRTUAL_FORMATS || sel == PHYSICAL_FORMATS { return .Formats }
+        if sel == VIRTUAL_FORMAT || sel == PHYSICAL_FORMAT { return .Format(d.channels) }
+        if sel == VIRTUAL_FORMATS || sel == PHYSICAL_FORMATS { return .Formats(d.channels) }
         fail unknown
     }
-    if obj == VOLUME || obj == MUTE {
-        let volume = obj == VOLUME
+    if control_slot(obj) is .Some(c) {
+        let (s, volume) = c
         if sel == BASE_CLASS { return .U32(if volume { CLASS_LEVEL } else { CLASS_BOOLEAN }) }
         if sel == CLASS { return .U32(if volume { CLASS_VOLUME } else { CLASS_MUTE }) }
-        if sel == OWNER { return .U32(MAIN) }
+        if sel == OWNER { return .U32(slot_device(s)) }
         if sel == OWNED_OBJECTS { return .U32s([]) }
         if sel == CONTROL_SCOPE { return .U32(SCOPE_OUTPUT) }
         if sel == CONTROL_ELEMENT { return .U32(0) }
         if volume {
-            if sel == SCALAR { return .F32(f.volume) }
-            if sel == DECIBELS { return .F32(scalar_to_db(f.volume)) }
+            if sel == SCALAR { return .F32(f.volume(s)) }
+            if sel == DECIBELS { return .F32(scalar_to_db(f.volume(s))) }
             if sel == DECIBEL_RANGE { return .Range(MIN_DB.to_f64(), 0.0) }
             // The value to convert comes in the caller's buffer (`get_property`).
             if sel == SCALAR_TO_DB || sel == DB_TO_SCALAR { return .F32(0.0) }
         } else if sel == BOOLEAN_VALUE {
-            return .U32(if f.muted { 1 } else { 0 })
+            return .U32(f.muted >> s & 1)
         }
         fail unknown
     }
@@ -300,29 +352,31 @@ pub fn property(f: Facts, obj: u32, sel: u32, scope: u32, uid: str) -> Value fai
 }
 
 priv fn device_property(f: Facts, d: Device, sel: u32, scope: u32) -> Value fails { Status } {
-    let main = d.id == MAIN
-    let streams: Vec<u32> = if scope == SCOPE_INPUT { [d.input] } else if scope == SCOPE_OUTPUT { [d.output] } else { [d.input, d.output] }
-    let controls: Vec<u32> = if main && scope != SCOPE_INPUT { [VOLUME, MUTE] } else { [] }
+    let engine = d.slot == SLOTS
+    let streams: Vec<u32> = []
+    if d.input != 0 && scope != SCOPE_OUTPUT { streams.push(d.input) }
+    if d.output != 0 && scope != SCOPE_INPUT { streams.push(d.output) }
+    let controls: Vec<u32> = if !engine && is_speaker(d.slot) { [slot_volume(d.slot), slot_mute(d.slot)] } else { [] }
     if sel == BASE_CLASS { return .U32(CLASS_OBJECT) }
     if sel == CLASS { return .U32(CLASS_DEVICE) }
     if sel == OWNER { return .U32(PLUGIN) }
-    if sel == NAME { return .Text(d.name.clone()) }
+    if sel == NAME { return .Text(if engine { "Relay Engine" } else { f.name(d.slot) }) }
     if sel == MANUFACTURER { return .Text(MAKER) }
     if sel == STREAMS { return .U32s(streams) }
     if sel == OWNED_OBJECTS {
         let all = streams
-        for c in controls { all.push(c) }
+        if scope != SCOPE_INPUT { for c in controls { all.push(c) } }
         return .U32s(all)
     }
-    if sel == CONTROL_LIST { return .U32s(if main { [VOLUME, MUTE] } else { [] }) }
-    if sel == DEVICE_UID { return .Text(d.uid.clone()) }
+    if sel == CONTROL_LIST { return .U32s(controls) }
+    if sel == DEVICE_UID { return .Text(if engine { ENGINE_UID } else { slot_uid(d.slot) }) }
     if sel == MODEL_UID { return .Text(MODEL) }
     if sel == TRANSPORT { return .U32(VIRTUAL) }
     if sel == RELATED { return .U32s([d.id]) }
     if sel == CLOCK_DOMAIN { return .U32(CLOCK_RELAY) }
-    if sel == IS_ALIVE { return .U32(if !main || f.published { 1 } else { 0 }) }
-    if sel == IS_RUNNING { return .U32(if (if main { f.main_running } else { f.engine_running }) { 1 } else { 0 }) }
-    if sel == CAN_BE_DEFAULT || sel == CAN_BE_SYSTEM_DEFAULT { return .U32(if main { 1 } else { 0 }) }
+    if sel == IS_ALIVE { return .U32(if engine || f.listed(d.slot) { 1 } else { 0 }) }
+    if sel == IS_RUNNING { return .U32(if (if engine { f.engine_running } else { f.running >> d.slot & 1 == 1 }) { 1 } else { 0 }) }
+    if sel == CAN_BE_DEFAULT || sel == CAN_BE_SYSTEM_DEFAULT { return .U32(if engine { 0 } else { 1 }) }
     if sel == LATENCY || sel == SAFETY_OFFSET { return .U32(0) }
     if sel == NOMINAL_RATE { return .F64(RATE) }
     if sel == RATES { return .Range(RATE, RATE) }
@@ -330,12 +384,33 @@ priv fn device_property(f: Facts, d: Device, sel: u32, scope: u32) -> Value fail
     if sel == STEREO_CHANNELS { return .U32s([1, 2]) }
     if sel == ZERO_PERIOD { return .U32(ZERO_TIME_PERIOD) }
     if sel == CLOCK_STABLE { return .U32(1) }
+    if engine && sel == CUSTOM_INFO { return .Custom }
+    if engine && sel == NAMES { return .Text(std.text.join(f.names, "\n")) }
     fail Status { code: NO_PROPERTY }
 }
 
 /// Whether property `sel` of `obj` can be set.
 pub fn settable(obj: u32, sel: u32) -> bool {
-    obj == VOLUME && (sel == SCALAR || sel == DECIBELS) || obj == MUTE && sel == BOOLEAN_VALUE
+    control_slot(obj) is .Some(c) && (if c.1 { sel == SCALAR || sel == DECIBELS } else { sel == BOOLEAN_VALUE })
         || device(obj).is_some() && sel == NOMINAL_RATE
+        || obj == ENGINE && sel == NAMES
         || stream_device(obj).is_some() && (sel == VIRTUAL_FORMAT || sel == PHYSICAL_FORMAT)
+}
+
+/// The names in a `NAMES` value: one line per slot, missing ones empty, each cut to `MOST_NAME`.
+pub fn parse_names(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") { if out.len() < SLOTS.to_u64() { out.push(cut_name(line.trim())) } }
+    while out.len() < SLOTS.to_u64() { out.push("") }
+    out
+}
+
+/// Bytes of a name the driver keeps.
+pub const MOST_NAME: u64 = 63
+
+priv fn cut_name(s: str) -> str {
+    if s.len() <= MOST_NAME { return s.clone() }
+    let cut = MOST_NAME
+    while cut > 0 && s.byte(cut) & 0xC0 == 0x80 { cut -= 1 }
+    s[0..cut].clone()
 }

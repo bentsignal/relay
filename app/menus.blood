@@ -17,6 +17,7 @@ priv fn windows_name(s: State, kind: proto.VirtualKind, index: u8) -> str {
     let .Some(v) = virtual_device(s, kind, index) else { return if kind == .Speaker { "Removed virtual speaker" } else { "Removed virtual mic" } }
     let list = if kind == .Speaker { s.engine.devices.outputs.view_of() } else { s.engine.devices.inputs.view_of() }
     for d in list { if d.key == v.key && v.key.len() > 0 { return d.name.clone() } }
+    if std.os.target() is .MacOs { return v.name.clone() }
     if kind == .Speaker { "Speakers (${v.name})" } else { "Microphone (${v.name})" }
 }
 

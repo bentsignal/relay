@@ -12,7 +12,7 @@ test "a chain at full level needs nothing" {
     assert fixes.is_empty()
     assert stages.len() == 4
     for s in stages { assert s.ok }
-    assert stages[0].what == "Windows' volume for Relay's speakers" && stages[0].value == "100 %"
+    assert stages[0].what == "${proto.os_owner_cap()} volume for Relay's speakers" && stages[0].value == "100 %"
     assert stages[1].value == "0.0 dB" && stages[3].value == "50 %"
     assert summary.starts_with("Everything")
 }
@@ -42,7 +42,7 @@ test "programs turned down and mutes are called out" {
     s.apps = [AppFacts { process: "game.exe", name: "Game", scalar: 0.25, muted: false }, AppFacts { process: "chat.exe", name: "Chat", scalar: 0.8, muted: false }]
     let f = LevelFacts { bus: 7, bus_name: "Speakers", bus_gain_db: 0.0, bus_mute: true, strips: [s], device: .Some(speakers(0.5, -12.0)) }
     let (stages, fixes, _) = check_levels(f)
-    assert stages[0].what == "Game's volume in Windows" && !stages[0].ok
+    assert stages[0].what == "Game's volume in ${proto.os_name()}" && !stages[0].ok
     assert stages[1].ok
     assert fixes.contains(.App { key: "relay", process: "game.exe", scalar: 1.0 })
     assert fixes.contains(.BusUnmute { id: 7 })
@@ -56,7 +56,7 @@ test "an output to Relay Mic ends with the program that listens" {
     let (stages, fixes, summary) = check_levels(f)
     // A mic's gain is the setup's to choose.
     assert fixes.is_empty() && summary.starts_with("Everything")
-    assert stages[0].what == "Windows' level for USB mic" && stages[0].value == "60 %"
+    assert stages[0].what == "${proto.os_owner_cap()} level for USB mic" && stages[0].value == "60 %"
     assert stages[stages.len() - 1].what == "What happens next"
 }
 

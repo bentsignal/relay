@@ -3,8 +3,10 @@
 /// prerelease called `dev`, which copies that look for updates never see.
 namespace engine
 
-/// The list `tools/dev.sh` keeps.
+/// The list `tools/dev.sh` keeps, of builds for Windows; a Mac's are in their own.
 pub const DEV_LIST: str = "/download/dev/dev.json"
+pub const MAC_DEV_LIST: str = "/download/dev/dev.osx.json"
+pub fn dev_list_path() -> str { if std.os.target() is .MacOs { MAC_DEV_LIST } else { DEV_LIST } }
 
 /// A build to try, and where to get it.
 pub struct Listed { pub info: proto.Build, pub release: Release }
@@ -30,10 +32,10 @@ pub fn builds_in(text: str) -> Vec<Listed> fails { std.json.Bad } {
 /// The newest release, if anything is released, and the builds to try. Fails with what went wrong.
 pub fn list_builds() -> (Option<Release>, Vec<Listed>) needs { win.Os } fails { Trouble } {
     let released: Option<Release> = .None
-    if text_or_missing(FEED, "the list of releases")? is .Some(feed) {
+    if text_or_missing(feed_path(), "the list of releases")? is .Some(feed) {
         released = try { newest(feed, "0")? } catch { std.json.Bad { .. } => fail Trouble { why: "GitHub's list of releases couldn't be read" } }
     }
-    let .Some(dev) = text_or_missing(DEV_LIST, "the list of builds")? else { return (released, []) }
+    let .Some(dev) = text_or_missing(dev_list_path(), "the list of builds")? else { return (released, []) }
     let builds = try { builds_in(dev)? } catch { std.json.Bad { .. } => fail Trouble { why: "GitHub's list of builds to try couldn't be read" } }
     (released, builds)
 }

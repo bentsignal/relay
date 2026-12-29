@@ -16,7 +16,7 @@ Download the latest build from [Releases](https://github.com/bentsignal/relay/re
 
 **Windows 10 and 11:** run `Relay-Setup.exe`. Relay installs for your user, adds itself to the Start menu and starts with Windows. It lives in the tray: click the icon to open the window, and closing the window leaves Relay running. The first time, it asks once for administrator rights to install its audio driver and firewall rule.
 
-**macOS 15 and later, Apple silicon:** no download yet; build `Relay.app` yourself (below). Relay lives in the menu bar. The first time, macOS asks whether Relay may use the microphone and the local network; allow both. Sending a screen or a camera asks for Screen Recording or Camera access the first time. *Install* in the window installs the audio driver that makes the Relay devices, which needs an administrator's password once.
+**macOS 15 and later, Apple silicon:** run `Relay-Setup.pkg` from a release that has one, or build `Relay.app` yourself (below). Relay lives in the menu bar. The first time, macOS asks whether Relay may use the microphone and the local network; allow both. Sending a screen or a camera asks for Screen Recording or Camera access the first time. *Install* in the window installs the audio driver that makes the Relay devices, which needs an administrator's password once.
 
 ## How it works
 

@@ -67,7 +67,7 @@ priv const TUNING: str = "Setting up a microphone, step by step as in the window
   relayctl mic <input> [--json]             what it heard and changed
 Why is it quiet or loud? Every volume on the way to an output, and what is off:
   relayctl levels <output> [--json]         checks; then fix | test | answer quiet|good|loud | undo | end
-  relayctl volume <device> <0-100>          Windows' volume for a sound device
+  relayctl volume <device> <0-100>          a sound device's own volume (Windows', the Mac's)
   relayctl play <output> <file.wav>         plays a WAV file there
 "
 

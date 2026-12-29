@@ -81,7 +81,7 @@ test "menus offer new virtual devices, and renaming and removing the one a strip
     assert computer.contains("New virtual speaker")
     // Two mics already, the most there may be.
     assert !labels_of(menu_items(s, .AddTo { group: .AppsHear })).contains("New virtual mic")
-    assert speaker_name(s, 0) == "Speakers (Relay Speakers)" && mic_name(s, 1) == "Microphone (Chat)"
+    assert speaker_name(s, 0) == "Speakers (Relay Speakers)" && mic_name(s, 1) == (if std.os.target() is .MacOs { "Chat" } else { "Microphone (Chat)" })
     let strip = menu_items(s, .StripSource { id: 1 })
     let found = false
     for it in strip {

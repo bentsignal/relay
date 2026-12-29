@@ -185,3 +185,19 @@ pub fn cf_from(s: str) -> u64 needs { Os } {
     if b.is_empty() { b.push(0); return Api.cf_string(0, b.view_of(), 0, UTF8, 0) }
     Api.cf_string(0, b.view_of(), b.len().to_i64(), UTF8, 0)
 }
+
+/// Relay's driver's custom property on its engine device: every slot's name, a line each.
+priv const RELAY_NAMES: u32 = 0x726e_616d
+
+/// Tells Relay's driver which devices to show and what they are called. False when it isn't there or
+/// refused.
+pub fn set_relay_names(engine_uid: str, names: Vec<str>) -> bool needs { Os } {
+    let id = device_by_uid(engine_uid)
+    if id == 0 { return false }
+    let cf = cf_from(std.text.join(names, "\n"))
+    if cf == 0 { return false }
+    let v: Vec<u64> = [cf]
+    let ok = Api.set_property_u64s(id, Address { selector: RELAY_NAMES }, 0, 0, 8, v.view_of()) == 0
+    Api.cf_release(cf)
+    ok
+}

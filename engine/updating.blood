@@ -53,7 +53,7 @@ priv fn Engine.list_builds(mut e: Engine) {
 /// Downloads a build and installs it in place of this one, older or newer. `.None` is the released Relay.
 priv fn Engine.switch_build(mut e: Engine, pr: Option<u64>) needs { std.sys.Fs } {
     if !e.installed {
-        e.notice("This copy of Relay wasn't installed with Relay-Setup.exe, so it can't change to another build.", true)
+        e.notice("This copy of Relay wasn't installed with ${proto.installer_name()}, so it can't change to another build.", true)
         return
     }
     if !e.update.fetching.is_empty() {

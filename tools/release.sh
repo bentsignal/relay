@@ -5,6 +5,9 @@
 #   bash tools/release.sh                    the next version, published on GitHub
 #   bash tools/release.sh --pack VERSION     only packs into dist/VERSION, for trying out
 #
+# A release is made on Windows. Then, on a Mac with the release's tag checked out (git checkout vVERSION),
+# the same command packs the Mac's files and adds them to it; until then Macs find no update in it.
+#
 # Needs gh, and what pack.sh needs.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -15,6 +18,17 @@ if [[ "${1:-}" == --pack ]]; then
 fi
 
 [[ -z "$(git status --porcelain)" ]] || { echo "Commit everything first." >&2; exit 1; }
+if [[ "$(uname)" == Darwin ]]; then
+  git fetch --quiet --tags --force origin
+  tag="$(git describe --exact-match --tags --match 'v0.2.*' HEAD 2>/dev/null)" ||
+    { echo "Release on Windows first, then check its tag out here: git checkout vVERSION" >&2; exit 1; }
+  gh release view "$tag" >/dev/null || { echo "GitHub has no release $tag." >&2; exit 1; }
+  version="${tag#v}"
+  bash tools/test.sh
+  bash pack.sh "$version" "dist/$version"
+  gh release upload "$tag" "dist/$version/release"/*
+  exit 0
+fi
 [[ "$(git branch --show-current)" == main ]] || { echo "Releases come from main." >&2; exit 1; }
 git fetch --quiet --tags --force origin
 git merge-base --is-ancestor origin/main HEAD || { echo "origin/main has commits that are not here. Pull first." >&2; exit 1; }

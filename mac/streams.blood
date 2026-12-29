@@ -9,9 +9,11 @@ pub struct Stream {
     pub input: bool
     pub uid: str
     pub device: u32
-    /// The device's frames per second and channels on this side. The ring is always stereo.
+    /// The device's frames per second and channels on this side.
     pub rate: u32
     pub channels: u16
+    /// Channels per frame that `take` and `give` move: 2, or more for `open_wide`.
+    pub width: u16 = 2
     io: u64
     stopping: std.sync.Atomic<bool>
     failure: std.sync.Atomic<u32>
@@ -34,8 +36,11 @@ pub const CYCLE_FRAMES: u32 = 256
 /// `failure` when the device went away or changed its rate.
 pub const DEVICE_CHANGED: u32 = 1
 
-/// Opens the device `uid` to record (`input`) or play.
-pub fn Stream.open(uid: str, input: bool, low_latency: bool) -> Stream needs { Os } fails { Error } {
+/// Opens the device `uid` to record (`input`) or play, in stereo.
+pub fn Stream.open(uid: str, input: bool, low_latency: bool) -> Stream needs { Os } fails { Error } { Stream.open_wide(uid, input, low_latency, 2)? }
+
+/// Opens the device `uid` with `width` channels a frame in its ring, for `take` and `give`.
+pub fn Stream.open_wide(uid: str, input: bool, low_latency: bool, width: u16) -> Stream needs { Os } fails { Error } {
     let id = device_by_uid(uid)
     if id == 0 { fail Error { what: "find the sound device", status: 0x2177_6865 } }
     let d = device(id)
@@ -51,9 +56,9 @@ pub fn Stream.open(uid: str, input: bool, low_latency: bool) -> Stream needs { O
     }
     if low_latency { set_buffer_frames(id, CYCLE_FRAMES) }
     let status: i32 = 0
-    let io = Api.io_open(id, if input { 1 } else { 0 }, d.rate.to_u64() / RING_SECONDS_DIV, mut status)
+    let io = Api.io_open(id, if input { 1 } else { 0 }, d.rate.to_u64() / RING_SECONDS_DIV, width.to_u32(), mut status)
     if io == 0 { fail Error { what: "open the sound device", status } }
-    Stream { input, uid: uid.clone(), device: id, rate: d.rate, channels: channels.to_u16(), io, stopping: std.sync.Atomic.new(false), failure: std.sync.Atomic.new(0u32), moved: std.sync.Atomic.new(0u64) }
+    Stream { input, uid: uid.clone(), device: id, rate: d.rate, channels: channels.to_u16(), width, io, stopping: std.sync.Atomic.new(false), failure: std.sync.Atomic.new(0u32), moved: std.sync.Atomic.new(0u64) }
 }
 
 /// Records until `stop` or a failure, handing each piece to `heard` as interleaved stereo. Blocks, so
@@ -137,11 +142,12 @@ pub fn Stream.start(s: Stream) -> i32 needs { Os } { Api.io_start(s.io) }
 
 pub fn Stream.halt(s: Stream) needs { Os } { Api.io_stop(s.io) }
 
-/// Takes recorded stereo frames into `out`, as many as there are and fit; returns how many.
-pub fn Stream.take(s: Stream, mut out: [f32]) -> u64 needs { Os } { Api.io_read(s.io, mut out, out.len() / 2) }
+/// Takes recorded frames, `width` channels each, into `out`, as many as there are and fit; returns
+/// how many.
+pub fn Stream.take(s: Stream, mut out: [f32]) -> u64 needs { Os } { Api.io_read(s.io, mut out, out.len() / s.width.to_u64()) }
 
-/// Queues stereo frames to play; returns how many fit.
-pub fn Stream.give(s: Stream, samples: [f32]) -> u64 needs { Os } { Api.io_write(s.io, samples, samples.len() / 2) }
+/// Queues frames of `width` channels to play; returns how many fit.
+pub fn Stream.give(s: Stream, samples: [f32]) -> u64 needs { Os } { Api.io_write(s.io, samples, samples.len() / s.width.to_u64()) }
 
 /// Frames waiting in the ring: recorded and not taken, or queued and not played.
 pub fn Stream.queued(s: Stream) -> u64 needs { Os } { Api.io_fill(s.io) }

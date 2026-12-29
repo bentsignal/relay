@@ -81,3 +81,47 @@ test "a stream records the default input" {
         Stream.close(move s)
     }
 }
+
+/// Reads each device's volume and sets it to what it already is, so nothing changes.
+test "a device's volume reads and sets in place" {
+    provide { Api } {
+        let seen: u32 = 0
+        for d in devices() {
+            for input in [false, true] {
+                if (input && d.inputs == 0) || (!input && d.outputs == 0) { continue }
+                let .Some(v) = volume_of(d.uid, input) else { assert false; return }
+                dbg("${d.name} ${if input { "in" } else { "out" }}: ${v.scalar} ${v.db} dB (${v.min_db} to ${v.max_db}) muted ${v.muted} control ${v.control}")
+                assert v.scalar >= 0.0 && v.scalar <= 1.0
+                if v.control {
+                    assert v.min_db <= v.db && v.db <= v.max_db
+                    assert set_volume_scalar(d.uid, input, v.scalar)
+                    assert set_mute(d.uid, input, v.muted)
+                    let after = volume_of(d.uid, input) ?? Volume {}
+                    assert std.f32.abs(after.scalar - v.scalar) < 0.01 && after.muted == v.muted
+                    seen += 1
+                }
+            }
+        }
+        assert volume_of("no such device", false) is .None
+        let _ = dbg("${seen} with a control")
+    }
+}
+
+/// A ring wider than the device, as the engine opens Relay Engine: it plays silence and drains.
+test "a wide stream gives frames of its width to a stereo output" {
+    provide { Api, std.sys.Clock.Live } {
+        let uid = ""
+        for d in devices() { if d.outputs > 0 && d.inputs == 0 && !d.hidden && uid.is_empty() { uid = d.uid.clone() } }
+        if uid.is_empty() { return }
+        let s = try { Stream.open_wide(uid, false, true, 8)? } catch { Error { what, status } => { let _ = dbg("${what} ${status}"); return } }
+        assert s.width == 8
+        let silence = Vec.filled(1024 * 8, 0.0f32)
+        assert s.give(silence.view_of()) == 1024
+        assert s.queued() == 1024
+        assert s.start() == 0
+        std.sys.Clock.sleep(std.time.millis(100))
+        assert s.queued() < 1024
+        s.halt()
+        Stream.close(move s)
+    }
+}

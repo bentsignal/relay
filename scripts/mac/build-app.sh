@@ -85,20 +85,7 @@ plutil -lint "$app/Contents/Info.plist" >/dev/null
 # Inside out: the driver was signed by build-driver.sh, then the programs, then the bundle. With
 # the hardened runtime a signed app needs entitlements for the microphone and camera.
 if [[ -n "${RELAY_SIGN:-}" ]]; then
-    entitlements="$out/relay.entitlements"
-    cat > "$entitlements" <<ENT
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>com.apple.security.device.audio-input</key>
-    <true/>
-    <key>com.apple.security.device.camera</key>
-    <true/>
-</dict>
-</plist>
-ENT
-    sign=(codesign --force --options runtime --timestamp --entitlements "$entitlements" --sign "$RELAY_SIGN")
+    sign=(codesign --force --options runtime --timestamp --entitlements scripts/mac/relay.entitlements --sign "$RELAY_SIGN")
 else
     sign=(codesign --force --sign - --timestamp=none)
 fi

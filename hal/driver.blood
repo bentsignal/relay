@@ -3,34 +3,41 @@
 /// table; every call gets that pointer back, so it is how the functions find the state.
 ///
 /// Several of the server's threads call in at once, the realtime IO thread among them. Counters
-/// change with libSystem's atomic adds; single words are written whole, behind fences.
+/// change with libSystem's atomic adds; single words are written whole, behind fences. The names,
+/// which the IO thread never reads, are behind a spin lock.
 namespace hal
 
 // Where things are in the driver's memory.
 priv const TABLE: u64 = 0
 priv const HOST: u64 = 8
 priv const REFS: u64 = 16
-priv const MAIN_IO: u64 = 20
-priv const ENGINE_IO: u64 = 24
-priv const PUBLISHED: u64 = 28
-priv const WATCHING: u64 = 32
-priv const VOLUME_BITS: u64 = 36
-priv const MUTED: u64 = 40
-priv const STOP: u64 = 44
-priv const LAST_ENGINE_IO: u64 = 48
-priv const ANCHOR: u64 = 56
-priv const TICKS_PER_SEC: u64 = 64
-priv const TICKS_PER_FRAME: u64 = 72
-/// Relay's output, read by Relay Engine's input.
-priv const TO_ENGINE: u64 = 80
-/// Relay Engine's output, read by Relay's input.
-priv const TO_MAIN: u64 = 88
-priv const THREAD: u64 = 96
-priv const MAGIC: u64 = 120
-priv const SIZE: u64 = 128
+priv const ENGINE_IO: u64 = 20
+/// Bit s: slot s is listed.
+priv const PUBLISHED: u64 = 24
+priv const WATCHING: u64 = 28
+priv const STOP: u64 = 32
+priv const LOCK: u64 = 36
+priv const LAST_ENGINE_IO: u64 = 40
+priv const ANCHOR: u64 = 48
+priv const TICKS_PER_SEC: u64 = 56
+priv const TICKS_PER_FRAME: u64 = 64
+priv const THREAD: u64 = 72
+priv const MAGIC: u64 = 80
+/// Bit s: speaker s is muted.
+priv const MUTED: u64 = 88
+/// A ring per slot: speaker k's carries what apps play to it to the engine, microphone k's what the
+/// engine plays to it.
+priv const RINGS: u64 = 96
+/// Per slot: how many clients run it (i32), a speaker's volume (f32 bits), its name's length.
+priv const SLOT_IO: u64 = 160
+priv const VOLUME_BITS: u64 = 192
+priv const NAME_LEN: u64 = 224
+priv const NAME_BYTES: u64 = 256
+priv const NAME_ROOM: u64 = 64
+priv const SIZE: u64 = 768
 priv const MAGIC_WORD: u64 = 0x4148_5f59_414c_4552
 
-/// How long engine IO may stop before Relay is withdrawn, and how often that is checked.
+/// How long engine IO may stop before the devices are withdrawn, and how often that is checked.
 priv const ENGINE_TIMEOUT_SECS: f64 = 1.0
 priv const WATCH_US: u32 = 100_000
 
@@ -47,9 +54,13 @@ priv const NO_INTERFACE: i32 = -2147483644
 pub fn driver_new() -> u64 needs { Sys, Entries, std.Unsafe } {
     let table = Sys.calloc(23, 8)
     let me = Sys.calloc(1, SIZE)
-    let to_engine = ring_new()
-    let to_main = ring_new()
-    if table == 0 || me == 0 || to_engine == 0 || to_main == 0 { return 0 }
+    if table == 0 || me == 0 { return 0 }
+    for s in 0..SLOTS.to_u64() {
+        let r = ring_new()
+        if r == 0 { return 0 }
+        wr64(me + RINGS + s * 8, r)
+        wr32(me + VOLUME_BITS + s * 4, std.f32.to_bits(1.0))
+    }
     let fns: Vec<u64> = [
         0
         Entries.query_interface().raw()
@@ -82,12 +93,9 @@ pub fn driver_new() -> u64 needs { Sys, Entries, std.Unsafe } {
     let ok = Sys.timebase(mut info) == 0 && info[0] != 0
     let per_sec = if ok { 1e9 * info[1].to_f64() / info[0].to_f64() } else { 1e9 }
     wr64(me + TABLE, table)
-    wr32(me + VOLUME_BITS, std.f32.to_bits(1.0))
     wr64(me + ANCHOR, Sys.mach_time())
     wrf64(me + TICKS_PER_SEC, per_sec)
     wrf64(me + TICKS_PER_FRAME, per_sec / RATE)
-    wr64(me + TO_ENGINE, to_engine)
-    wr64(me + TO_MAIN, to_main)
     wr64(me + MAGIC, MAGIC_WORD)
     me
 }
@@ -95,22 +103,67 @@ pub fn driver_new() -> u64 needs { Sys, Entries, std.Unsafe } {
 /// Whether `d` is a driver this made.
 priv fn ours(d: u64) -> bool needs { std.Unsafe } { d != 0 && rd64(d + MAGIC) == MAGIC_WORD }
 
-priv fn volume(me: u64) -> f32 needs { std.Unsafe } { std.f32.from_bits(rd32(me + VOLUME_BITS)) }
+priv fn ring_of(me: u64, s: u32) -> u64 needs { std.Unsafe } { rd64(me + RINGS + s.to_u64() * 8) }
 
-/// The gain on what apps play to Relay.
-pub fn output_gain(me: u64) -> f32 needs { std.Unsafe } {
-    if rd32(me + MUTED) != 0 { return 0.0 }
-    let s = volume(me)
-    if s <= 0.0 { 0.0 } else { s * s }
+priv fn volume(me: u64, s: u32) -> f32 needs { std.Unsafe } { std.f32.from_bits(rd32(me + VOLUME_BITS + s.to_u64() * 4)) }
+
+/// The gain on what apps play to speaker `s`.
+pub fn output_gain(me: u64, s: u32) -> f32 needs { std.Unsafe } {
+    if rd32(me + MUTED) >> s & 1 != 0 { return 0.0 }
+    let v = volume(me, s)
+    if v <= 0.0 { 0.0 } else { v * v }
 }
 
-pub fn facts(me: u64) -> Facts needs { std.Unsafe } {
+priv fn lock(me: u64) needs { Sys, std.Unsafe } { while Sys.swap32_if(0, 1, me + LOCK) == 0 { let _ = Sys.usleep(10) } }
+priv fn unlock(me: u64) needs { std.Unsafe } { std.sync.fence(.SeqCst); wr32(me + LOCK, 0) }
+
+/// Every slot's name, empty for none.
+pub fn names(me: u64) -> Vec<str> needs { Sys, std.Unsafe } {
+    let out: Vec<str> = []
+    lock(me)
+    for s in 0..SLOTS.to_u64() {
+        let n = std.num.min(rd32(me + NAME_LEN + s * 4).to_u64(), NAME_ROOM)
+        let b: Vec<u8> = []
+        for i in 0..n { b.push(std.ffi.Ptr<u8>.from_raw(me + NAME_BYTES + s * NAME_ROOM + i).read()) }
+        out.push(std.text.from_utf8_lossy(b))
+    }
+    unlock(me)
+    out
+}
+
+/// Sets the names; returns the slots whose name changed, as bits.
+pub fn set_names(me: u64, wanted: [str]) -> u32 needs { Sys, std.Unsafe } {
+    let changed: u32 = 0
+    let before = names(me)
+    lock(me)
+    for s in 0..SLOTS.to_u64() {
+        let n = if s < wanted.len() { wanted[s].clone() } else { "" }
+        if n != before[s] {
+            changed = changed | 1u32 << s.to_u32()
+            let b = std.bytes.of_str(n)
+            let len = std.num.min(b.len(), NAME_ROOM)
+            for i in 0..len { wr8(me + NAME_BYTES + s * NAME_ROOM + i, b[i]) }
+            wr32(me + NAME_LEN + s * 4, len.to_u32())
+        }
+    }
+    unlock(me)
+    changed
+}
+
+pub fn facts(me: u64) -> Facts needs { Sys, std.Unsafe } {
+    let running: u32 = 0
+    let volumes: Vec<f32> = []
+    for s in 0..SLOTS {
+        if std.ffi.Ptr<i32>.from_raw(me + SLOT_IO + s.to_u64() * 4).read() > 0 { running = running | 1u32 << s }
+        volumes.push(volume(me, s))
+    }
     Facts {
-        published: rd32(me + PUBLISHED) != 0
-        main_running: rd32(me + MAIN_IO) != 0
+        published: rd32(me + PUBLISHED)
         engine_running: rd32(me + ENGINE_IO) != 0
-        volume: volume(me)
-        muted: rd32(me + MUTED) != 0
+        running
+        names: names(me)
+        volumes
+        muted: rd32(me + MUTED)
     }
 }
 
@@ -131,16 +184,21 @@ pub fn engine_alive(me: u64, now: u64) -> bool needs { std.Unsafe } {
     since < ENGINE_TIMEOUT_SECS * rdf64(me + TICKS_PER_SEC)
 }
 
-/// Lists or withdraws Relay to match the engine. True when that changed.
+/// Lists the named slots while the engine runs, and withdraws them when it doesn't. True when that
+/// changed.
 pub fn sync_published(me: u64) -> bool needs { Os, std.Unsafe } {
-    let want: i32 = if engine_alive(me, Sys.mach_time()) { 1 } else { 0 }
-    let had: i32 = if want == 1 { 0 } else { 1 }
-    if Sys.swap32_if(had, want, me + PUBLISHED) == 0 { return false }
+    let want: u32 = 0
+    if engine_alive(me, Sys.mach_time()) {
+        let n = names(me)
+        for s in 0..SLOTS { if !n[s.to_u64()].is_empty() { want = want | 1u32 << s } }
+    }
+    let had = rd32(me + PUBLISHED)
+    if had == want || Sys.swap32_if(had.cast_signed(), want.cast_signed(), me + PUBLISHED) == 0 { return false }
     notify(me, PLUGIN, [DEVICE_LIST, OWNED_OBJECTS])
     true
 }
 
-/// The latest zero timestamp at or before host time `now`, the same for both devices: its sample
+/// The latest zero timestamp at or before host time `now`, the same for every device: its sample
 /// time and host time.
 pub fn zero_time(me: u64, now: u64) -> (f64, u64) needs { std.Unsafe } {
     let anchor = rd64(me + ANCHOR)
@@ -149,42 +207,54 @@ pub fn zero_time(me: u64, now: u64) -> (f64, u64) needs { std.Unsafe } {
     (n * ZERO_TIME_PERIOD.to_f64(), anchor + (n * period).to_u64())
 }
 
-/// Moves one IO cycle's sound: what is played into a ring, what is recorded out of the other one.
+/// Moves one IO cycle's sound between a slot's device and its ring, or for the engine's device
+/// between every ring and its pair of channels.
 pub fn move_sound(me: u64, dev: u32, op: u32, frames: u32, info: u64, buf: u64) -> i32 needs { Sys, std.Unsafe } {
-    let to_engine = rd64(me + TO_ENGINE)
-    let to_main = rd64(me + TO_MAIN)
-    let (from, to) = if dev == MAIN { (to_main, to_engine) } else if dev == ENGINE { (to_engine, to_main) } else { return BAD_DEVICE }
+    let .Some(d) = device(dev) else { return BAD_DEVICE }
     if dev == ENGINE { wr64(me + LAST_ENGINE_IO, Sys.mach_time()) }
     if buf == 0 || frames == 0 { return 0 }
-    if op == OP_READ {
-        // The input time's sample time, in the cycle info.
-        let _ = ring_read(from, std.f64.round(rdf64(info + 80)).to_i64(), buf, frames.to_u64())
-    } else if op == OP_WRITE {
-        let gain = if dev == MAIN { output_gain(me) } else { 1.0 }
-        ring_write(to, std.f64.round(rdf64(info + 144)).to_i64(), buf, frames.to_u64(), gain)
+    let n = frames.to_u64()
+    // The input and output times' sample times, in the cycle info.
+    let read_at = std.f64.round(rdf64(info + 80)).to_i64()
+    let write_at = std.f64.round(rdf64(info + 144)).to_i64()
+    if dev == ENGINE {
+        let stride = ENGINE_CHANNELS.to_u64() * 4
+        for k in 0..MOST {
+            let pair = buf + k.to_u64() * 8
+            if op == OP_READ { let _ = ring_read(ring_of(me, k), read_at, pair, n, stride) }
+            else if op == OP_WRITE { ring_write(ring_of(me, MOST + k), write_at, pair, n, stride, 1.0) }
+        }
+        return 0
     }
+    let s = d.slot
+    if op == OP_READ && !is_speaker(s) { let _ = ring_read(ring_of(me, s), read_at, buf, n, 8) }
+    else if op == OP_WRITE && is_speaker(s) { ring_write(ring_of(me, s), write_at, buf, n, 8, output_gain(me, s)) }
     0
 }
 
 priv const OP_READ: u32 = 0x7265_6164
 priv const OP_WRITE: u32 = 0x7269_7465
 
-/// The UID a UID lookup asks about: a CFString in the qualifier.
-priv fn qualifier_uid(size: u32, q: u64) -> str needs { Sys, std.Unsafe } {
-    if size < 8 || q == 0 { return "" }
-    let s = rd64(q)
+/// The text in the CFString at `s`, up to `room` bytes.
+priv fn cf_text(s: u64, room: u64) -> str needs { Sys, std.Unsafe } {
     if s == 0 || Sys.cf_type(s) != Sys.cf_string_type() { return "" }
-    let buf = Vec.filled(256, 0u8)
-    if Sys.cf_utf8(s, mut buf.view_of_mut(), 256, 0x0800_0100) == 0 { return "" }
+    let buf = Vec.filled(room, 0u8)
+    if Sys.cf_utf8(s, mut buf.view_of_mut(), room.to_i64(), 0x0800_0100) == 0 { return "" }
     let n: u64 = 0
     while n < buf.len() && buf[n] != 0 { n += 1 }
     std.text.from_utf8_slice(buf.view_of()[0..n]) ?? ""
 }
 
+/// The UID a UID lookup asks about: a CFString in the qualifier.
+priv fn qualifier_uid(size: u32, q: u64) -> str needs { Sys, std.Unsafe } {
+    if size < 8 || q == 0 { return "" }
+    cf_text(rd64(q), 256)
+}
+
 /// GetPropertyData.
 pub fn get_property(me: u64, obj: u32, addr: u64, qsize: u32, q: u64, room: u32, size_out: u64, out: u64) -> i32 needs { Sys, std.Unsafe } {
     let sel = rd32(addr)
-    if obj == VOLUME && (sel == SCALAR_TO_DB || sel == DB_TO_SCALAR) {
+    if control_slot(obj) is .Some(c) && c.1 && (sel == SCALAR_TO_DB || sel == DB_TO_SCALAR) {
         if room < 4 { return BAD_SIZE }
         let v = rdf32(out)
         wrf32(out, if sel == SCALAR_TO_DB { scalar_to_db(v) } else { db_to_scalar(v) })
@@ -201,7 +271,7 @@ pub fn get_property(me: u64, obj: u32, addr: u64, qsize: u32, q: u64, room: u32,
 }
 
 /// GetPropertyDataSize.
-pub fn property_size(me: u64, obj: u32, addr: u64, size_out: u64) -> i32 needs { std.Unsafe } {
+pub fn property_size(me: u64, obj: u32, addr: u64, size_out: u64) -> i32 needs { Sys, std.Unsafe } {
     try {
         let v = property(facts(me), obj, rd32(addr), rd32(addr + 4), "")?
         wr32(size_out, v.size())
@@ -218,24 +288,38 @@ pub fn set_property(me: u64, obj: u32, addr: u64, size: u32, data: u64) -> i32 n
     if known != 0 { return known }
     if !settable(obj, sel) { return UNSUPPORTED }
     if data == 0 { return BAD_SIZE }
-    if sel == SCALAR || sel == DECIBELS {
-        if size < 4 { return BAD_SIZE }
-        let v = rdf32(data)
-        let scalar = if sel == SCALAR { std.f32.min(std.f32.max(v, 0.0), 1.0) } else { db_to_scalar(v) }
-        if scalar != scalar { return ILLEGAL }
-        let bits = std.f32.to_bits(scalar)
-        if rd32(me + VOLUME_BITS) != bits {
-            wr32(me + VOLUME_BITS, bits)
-            notify(me, VOLUME, [SCALAR, DECIBELS])
+    if obj == ENGINE && sel == NAMES {
+        if size < 8 { return BAD_SIZE }
+        let changed = set_names(me, parse_names(cf_text(rd64(data), SLOTS.to_u64() * (MOST_NAME + 1) * 4)))
+        if changed != 0 {
+            notify(me, ENGINE, [NAMES])
+            for s in 0..SLOTS { if changed >> s & 1 == 1 && rd32(me + PUBLISHED) >> s & 1 == 1 { notify(me, slot_device(s), [NAME]) } }
+            let _ = sync_published(me)
         }
         return 0
     }
-    if sel == BOOLEAN_VALUE {
+    if control_slot(obj) is .Some(c) {
+        let (s, is_volume) = c
         if size < 4 { return BAD_SIZE }
-        let on: u32 = if rd32(data) != 0 { 1 } else { 0 }
-        if rd32(me + MUTED) != on {
-            wr32(me + MUTED, on)
-            notify(me, MUTE, [BOOLEAN_VALUE])
+        if is_volume {
+            let v = rdf32(data)
+            let scalar = if sel == SCALAR { std.f32.min(std.f32.max(v, 0.0), 1.0) } else { db_to_scalar(v) }
+            if scalar != scalar { return ILLEGAL }
+            let bits = std.f32.to_bits(scalar)
+            let at = me + VOLUME_BITS + s.to_u64() * 4
+            if rd32(at) != bits {
+                wr32(at, bits)
+                notify(me, obj, [SCALAR, DECIBELS])
+            }
+        } else {
+            let bit = 1u32 << s
+            let was = rd32(me + MUTED)
+            let now = if rd32(data) != 0 { was | bit } else { was & (0xffff_ffff ^ bit) }
+            if now != was {
+                // Only the server's threads set controls, one at a time.
+                wr32(me + MUTED, now)
+                notify(me, obj, [BOOLEAN_VALUE])
+            }
         }
         return 0
     }
@@ -244,12 +328,14 @@ pub fn set_property(me: u64, obj: u32, addr: u64, size: u32, data: u64) -> i32 n
         return if rdf64(data) == RATE { 0 } else { ILLEGAL }
     }
     if size < 40 { return BAD_SIZE }
-    if format_ok(data) { 0 } else { BAD_FORMAT }
+    let channels = match stream_device(obj) { .Some(d) => d.channels, .None => CHANNELS }
+    if format_ok(data, channels) { 0 } else { BAD_FORMAT }
 }
 
 /// StartIO and StopIO: how many clients run each device.
 pub fn count_io(me: u64, dev: u32, start: bool) -> i32 needs { Sys, std.Unsafe } {
-    let at = if dev == MAIN { me + MAIN_IO } else if dev == ENGINE { me + ENGINE_IO } else { return BAD_DEVICE }
+    let .Some(d) = device(dev) else { return BAD_DEVICE }
+    let at = if dev == ENGINE { me + ENGINE_IO } else { me + SLOT_IO + d.slot.to_u64() * 4 }
     if start {
         if dev == ENGINE { wr64(me + LAST_ENGINE_IO, Sys.mach_time()) }
         let _ = Sys.add32(1, at)
@@ -262,7 +348,7 @@ pub fn count_io(me: u64, dev: u32, start: bool) -> i32 needs { Sys, std.Unsafe }
     0
 }
 
-/// Starts the thread that lists and withdraws Relay, once.
+/// Starts the thread that lists and withdraws the devices, once.
 priv fn start_watching(me: u64) needs { Sys, Entries, std.Unsafe } {
     if Sys.swap32_if(0, 1, me + WATCHING) == 0 { return }
     if Sys.thread(me + THREAD, 0, Entries.watch().raw(), me) != 0 {
@@ -340,14 +426,14 @@ pub fn stop_watching(me: u64) needs { std.Unsafe } { wr32(me + STOP, 1) }
 }
 
 @target(os: "macos") @c_fn("relay_hal_has_property") pub fn has_property(d: u64, obj: u32, _pid: i32, addr: u64) -> u8 {
-    provide { std.Unsafe } {
+    provide { std.Unsafe } { provide { Sys } {
         if !ours(d) || addr == 0 { return 0 }
         try { let _ = property(facts(d), obj, rd32(addr), rd32(addr + 4), "")?; 1 } catch { Status { .. } => 0 }
-    }
+    } }
 }
 
 @target(os: "macos") @c_fn("relay_hal_is_settable") pub fn is_settable(d: u64, obj: u32, _pid: i32, addr: u64, out: u64) -> i32 {
-    provide { std.Unsafe } {
+    provide { std.Unsafe } { provide { Sys } {
         if !ours(d) || addr == 0 || out == 0 { return BAD_OBJECT }
         let sel = rd32(addr)
         try {
@@ -357,14 +443,14 @@ pub fn stop_watching(me: u64) needs { std.Unsafe } { wr32(me + STOP, 1) }
         } catch {
             Status { code } => code
         }
-    }
+    } }
 }
 
 @target(os: "macos") @c_fn("relay_hal_property_size") pub fn get_property_size(d: u64, obj: u32, _pid: i32, addr: u64, _qsize: u32, _q: u64, size_out: u64) -> i32 {
-    provide { std.Unsafe } {
+    provide { std.Unsafe } { provide { Sys } {
         if !ours(d) || addr == 0 || size_out == 0 { return BAD_OBJECT }
         property_size(d, obj, addr, size_out)
-    }
+    } }
 }
 
 @target(os: "macos") @c_fn("relay_hal_property") pub fn get_property_data(d: u64, obj: u32, _pid: i32, addr: u64, qsize: u32, q: u64, room: u32, size_out: u64, out: u64) -> i32 {
@@ -422,7 +508,7 @@ pub fn stop_watching(me: u64) needs { std.Unsafe } { wr32(me + STOP, 1) }
     } }
 }
 
-/// The watching thread: every 100 ms, lists or withdraws Relay.
+/// The watching thread: every 100 ms, lists or withdraws the devices.
 @target(os: "macos") @c_fn("relay_hal_watch") pub fn watch(me: u64) -> u64 {
     provide { std.Unsafe } { provide { Sys, Host } {
         while rd32(me + STOP) == 0 {

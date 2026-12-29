@@ -15,6 +15,9 @@ pub fn mac_uid(key: str) -> (str, bool) {
     (key.clone(), false)
 }
 
+/// Relay's driver's devices: their UIDs begin so, whatever the user named them.
+pub const MAC_RELAY_UIDS: str = "relay.device."
+
 pub fn mac_endpoints(flow: Flow) -> Vec<Endpoint> needs { Os } {
     let input = flow == .Capture
     let default = mac.default_uid(input)
@@ -23,7 +26,7 @@ pub fn mac_endpoints(flow: Flow) -> Vec<Endpoint> needs { Os } {
         let channels = if input { d.inputs } else { d.outputs }
         if d.hidden || channels == 0 || d.uid.is_empty() { continue }
         let name = if d.name.is_empty() { d.uid.clone() } else { d.name.clone() }
-        found.push(Endpoint { key: mac_key(input, d.uid), is_relay: is_relay_name(name), name, flow, is_default: d.uid == default, rate: d.rate, channels: channels.to_u16() })
+        found.push(Endpoint { key: mac_key(input, d.uid), is_relay: d.uid.starts_with(MAC_RELAY_UIDS), name, flow, is_default: d.uid == default, rate: d.rate, channels: channels.to_u16() })
     }
     found
 }
@@ -47,6 +50,30 @@ pub fn mac_set_default(key: str) needs { Os } fails { Error } {
 pub fn mac_set_full_volume(key: str) needs { Os } {
     let (uid, input) = mac_uid(key)
     mac.set_full_volume(uid, input)
+}
+
+/// A device's own volume (`device_volume`). Many have none (audio interfaces, HDMI): then there is
+/// no level to read or set, as when Windows can't reach one.
+pub fn mac_device_volume(key: str) -> Volume needs { Os } fails { Error } {
+    let (uid, input) = mac_uid(key)
+    let .Some(v) = mac.volume_of(uid, input) else { fail Error { what: "find the device", hr: 0 } }
+    if !v.control { fail Error { what: "This device has no volume of its own", hr: 0 } }
+    Volume { scalar: v.scalar, db: v.db, min_db: v.min_db, max_db: v.max_db, muted: v.muted }
+}
+
+pub fn mac_set_volume_db(key: str, db: f32) needs { Os } fails { Error } {
+    let (uid, input) = mac_uid(key)
+    if !mac.set_volume_db(uid, input, db) { fail Error { what: "This device's volume can't be changed", hr: 0 } }
+}
+
+pub fn mac_set_volume_scalar(key: str, scalar: f32) needs { Os } fails { Error } {
+    let (uid, input) = mac_uid(key)
+    if !mac.set_volume_scalar(uid, input, scalar) { fail Error { what: "This device's volume can't be changed", hr: 0 } }
+}
+
+pub fn mac_set_muted(key: str, muted: bool) needs { Os } fails { Error } {
+    let (uid, input) = mac_uid(key)
+    if !mac.set_mute(uid, input, muted) { fail Error { what: "This device can't be muted", hr: 0 } }
 }
 
 /// `Watcher.changes` reads a count at `client + HEARD_COUNT`: Core Audio's listener keeps one too.
@@ -94,3 +121,23 @@ pub fn nap(ms: u32) needs { Os } { if std.os.target() is .MacOs { mac.sleep_ms(m
 
 /// This process's ID, on either system.
 pub fn process_id() -> u32 needs { Os } { if std.os.target() is .MacOs { mac.pid() } else { Api.process_id() } }
+
+/// `Download.open` on a Mac: the fetch is kept where Windows keeps its request. A failure to reach the
+/// server carries the NSURLError code, negative, in `hr`.
+pub fn mac_download(host: str, path: str) -> Download needs { Os } fails { Error } {
+    match mac.http_open("https://${host}${path}") {
+        .Unreachable { error } => fail Error { what: "reach ${host}", hr: error.cast_unsigned() }
+        .Answered { fetch, status } => {
+            if status != 200 { fetch.close(); fail Error { what: "get what it needs from ${host} (HTTP ${status})", hr: status } }
+            Download { session: 0, connect: 0, request: fetch.handle }
+        }
+    }
+}
+
+pub fn mac_download_read(handle: u64, mut into: Vec<u8>) -> u64 needs { Os } fails { Error } {
+    let f = mac.Fetch { handle }
+    match f.read(mut into) {
+        .Ok(n) => n
+        .Err(code) => fail Error { what: "finish a download", hr: code.cast_unsigned() }
+    }
+}

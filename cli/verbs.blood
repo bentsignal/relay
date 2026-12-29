@@ -120,7 +120,7 @@ pub fn updates(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Clock, std.
             let .Some(n) = number_in(typed) else { fail Failed { why: "Say released, main, or the pull request's number like #12.", code: 2 } }
             .Some(n)
         }
-        if !u.installed { fail Failed { why: "This copy of Relay wasn't installed with Relay-Setup.exe, so it can't change to another build." } }
+        if !u.installed { fail Failed { why: "This copy of Relay wasn't installed with ${proto.installer_name()}, so it can't change to another build." } }
         list_builds(mut s)?
         let errors = s.errors
         s.command(.SwitchBuild { pr })

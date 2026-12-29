@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Builds, signs and packs Relay for macOS: bash scripts/mac/pack.sh VERSION FOLDER [DEV_JSON]
+# (pack.sh hands over to this on a Mac.)
+#
+# What to publish ends up in FOLDER/release: Relay-Setup.pkg, the Velopack package and its feed,
+# releases.osx.json. With DEV_JSON, which says what build it is, it is a build to try: it goes beside
+# the programs as dev.json (ipc.dev_env).
+#
+# Needs what scripts/mac/build-app.sh needs, and vpk (dotnet tool install -g vpk). Signing, named once
+# per checkout, is optional: without it everything is signed ad hoc, which only runs where macOS lets
+# it (on the Mac that built it, or after right-clicking Open).
+#   git config relay.macSign "Developer ID Application: ..."   the identity, already in the keychain
+#   git config relay.macInstallerSign "Developer ID Installer: ..."
+#   git config relay.notaryProfile NAME                        a notarytool keychain profile
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+version="${1:?which version?}"
+work="${2:?into which folder?}"
+dev="${3:-}"
+
+command -v vpk >/dev/null || { echo "Needs vpk: dotnet tool install -g vpk" >&2; exit 1; }
+[[ ! -e "$work" ]] || { echo "$work is already there." >&2; exit 1; }
+mkdir -p "$work/packed"
+identity="$(git config --get relay.macSign || true)"
+installer="$(git config --get relay.macInstallerSign || true)"
+notary="$(git config --get relay.notaryProfile || true)"
+
+RELAY_VERSION="$version" RELAY_SIGN="$identity" bash scripts/mac/build-app.sh >/dev/null
+app="$work/Relay.app"
+cp -R out/mac/Relay.app "$app"
+[[ -z "$dev" ]] || cp -- "$dev" "$app/Contents/MacOS/dev.json"
+cp LICENSE THIRD-PARTY-NOTICES.md "$app/Contents/Resources/"
+
+# vpk puts its updater (UpdateMac) and sq.version into the bundle, so it signs the bundle again: with
+# the identity, or ad hoc ("-"), always with Relay's entitlements under the hardened runtime.
+sign=(--signAppIdentity "${identity:--}" --signEntitlements scripts/mac/relay.entitlements)
+[[ -z "$installer" ]] || sign+=(--signInstallIdentity "$installer")
+[[ -z "$notary" || -z "$identity" ]] || sign+=(--notaryProfile "$notary")
+vpk pack -u Relay -v "$version" -p "$app" -e Relay --packTitle Relay --packAuthors "Bent Signal" \
+  -o "$work/packed" --delta None --noPortable --skip-updates -x "${sign[@]}"
+
+out="$work/release"
+mkdir -p "$out"
+cp -- "$work/packed/Relay-osx-Setup.pkg" "$out/Relay-Setup.pkg"
+cp -- "$work/packed/Relay-$version-osx-full.nupkg" "$work/packed/releases.osx.json" "$out/"
+# What the package holds is what updates install: it must open, and be sealed.
+check="$work/check"
+mkdir -p "$check"
+unzip -q -o "$out/Relay-$version-osx-full.nupkg" -d "$check"
+mv "$check/lib/app" "$check/Relay.app"
+# Velopack stores links as files that say where they point.
+find "$check/Relay.app" -name '*.__symlink' | while read -r f; do ln -s "$(cat "$f")" "${f%.__symlink}"; rm "$f"; done
+codesign --verify --strict --deep "$check/Relay.app" || { echo "The packed Relay.app isn't sealed." >&2; exit 1; }
+for f in Relay relay-engine relayctl UpdateMac sq.version; do
+  [[ -e "$check/Relay.app/Contents/MacOS/$f" ]] || { echo "The package has no Contents/MacOS/$f." >&2; exit 1; }
+done
+[[ -n "$identity" ]] || echo "Signed ad hoc: say git config relay.macSign IDENTITY to sign for other Macs."
+ls -l "$out"

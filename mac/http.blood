@@ -1,0 +1,44 @@
+/// HTTPS downloads through macOS's own client (`native/http.m`), read in pieces as they arrive, and
+/// the other things updates need: programs started with arguments, and the caches folder.
+namespace mac
+
+/// A download under way; `http_close` it.
+pub struct Fetch { pub handle: u64 }
+
+/// How fetching went: the download when the server answered, its HTTP status, or the NSURLError code
+/// when it couldn't be reached.
+pub enum Fetched { Answered { fetch: Fetch, status: u32 }, Unreachable { error: i32 } }
+
+/// Starts fetching `url`, following redirects, and waits for the server's answer.
+pub fn http_open(url: str) -> Fetched needs { Os } {
+    let status: i32 = 0
+    let error: i32 = 0
+    let h = Api.http_open(cstr(url).view_of(), mut status, mut error)
+    if h == 0 { return .Unreachable { error: if error == 0 { -1 } else { error } } }
+    .Answered { fetch: Fetch { handle: h }, status: status.cast_unsigned() }
+}
+
+/// Reads up to `into.len()` bytes, waiting for them: how many, 0 at the end, or `.Err` with the
+/// NSURLError code when the download broke off.
+pub fn Fetch.read(f: Fetch, mut into: Vec<u8>) -> Result<u64, i32> needs { Os } {
+    let room = into.len().to_i64()
+    let n = Api.http_read(f.handle, mut into.view_of_mut(), room)
+    if n < 0 { .Err(Api.http_error(f.handle)) } else { .Ok(n.cast_unsigned()) }
+}
+
+pub fn Fetch.close(f: Fetch) needs { Os } { if f.handle != 0 { Api.http_close(f.handle) } }
+
+/// Starts `path` with `args` and doesn't wait: its process ID, or 0.
+pub fn spawn_args(path: str, args: [str]) -> u32 needs { Os } {
+    let lines: Vec<str> = []
+    for a in args { lines.push(a.clone()) }
+    Api.spawn_list(cstr(path).view_of(), cstr(std.text.join(lines, "\n")).view_of()).cast_unsigned()
+}
+
+/// `~/Library/Caches`, or empty.
+pub fn caches_dir() -> str needs { Os } {
+    let buf = Vec.filled(1024, 0u8)
+    let n = Api.caches_dir(mut buf.view_of_mut(), 1024)
+    if n <= 0 { return "" }
+    std.text.from_utf8_slice(buf.view_of()[0..n.cast_unsigned().to_u64()]) ?? ""
+}

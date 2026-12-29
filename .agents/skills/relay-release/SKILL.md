@@ -25,7 +25,10 @@ each release; shipped changes wait on `main` until then. Builds for the owner to
    takes up to half a minute to call it the latest.
 5. Clean up: `%LOCALAPPDATA%\Relay\Update.exe --silent uninstall`, and the settings the test made
    (`%APPDATA%\Relay`).
-6. Tell the owner the version number, so that they can see they have it (Settings, Updates), and what is new in
+6. If the owner has a Mac that packs (`vpk`, and `git config relay.macSign` for other Macs to open it), they
+   or an agent there run `git checkout vVERSION && bash tools/release.sh`: it adds `Relay-Setup.pkg`,
+   `Relay-0.2.N-osx-full.nupkg` and `releases.osx.json` to the same release. Until then Macs find no update.
+7. Tell the owner the version number, so that they can see they have it (Settings, Updates), and what is new in
    it, in their words. No installer and no link to one: their Relay offers the update.
 
 Every release has the same three files: `Relay-Setup.exe`, for people who get Relay for the first time,

@@ -5,6 +5,8 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 blood check --all-errors
-for p in dsp mixer proto ipc usbip net codec win video engine app cli; do
+packages=(dsp mixer proto ipc usbip net codec win video engine app cli)
+[[ "$(uname)" != Darwin ]] || packages+=(mac hal)
+for p in "${packages[@]}"; do
   blood --db ".blood/db-$p" test "$p"
 done

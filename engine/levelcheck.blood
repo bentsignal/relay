@@ -165,7 +165,7 @@ pub fn Engine.levels_answer(mut e: Engine, bus: u32, answer: proto.Answer) needs
                 if std.f32.abs(target - v.db) >= 0.5 {
                     if e.apply_fix(.DeviceDb { key: key.clone(), db: target }) {
                         let after = try { win.device_volume(key)? } catch { win.Error { .. } => v }
-                        e.tuner.levels.done = "${e.out_name(bus)}: ${percent_of(v.scalar)} → ${percent_of(after.scalar)} in Windows."
+                        e.tuner.levels.done = "${e.out_name(bus)}: ${percent_of(v.scalar)} → ${percent_of(after.scalar)} in ${proto.os_name()}."
                         moved = true
                     }
                 }
@@ -179,7 +179,7 @@ pub fn Engine.levels_answer(mut e: Engine, bus: u32, answer: proto.Answer) needs
         let g = std.f32.clamp(b.gain_db + step, -60.0, 6.0)
         if std.f32.abs(g - b.gain_db) >= 0.1 {
             let _ = e.apply_fix(.BusGain { id: bus, db: g })
-            e.tuner.levels.done = if step > 0.0 { "Windows' volume is already at the top, so Relay's output gain went up to ${dsp.signed_db(g)}." } else { "Relay's output gain went down to ${dsp.signed_db(g)}." }
+            e.tuner.levels.done = if step > 0.0 { "${proto.os_owner_cap()} volume is already at the top, so Relay's output gain went up to ${dsp.signed_db(g)}." } else { "Relay's output gain went down to ${dsp.signed_db(g)}." }
         } else {
             e.tuner.levels.done = if step > 0.0 { "It can't go any louder here. Turn up the speakers themselves, or the program playing." } else { "It can't go any quieter here." }
         }
