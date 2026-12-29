@@ -110,3 +110,21 @@ int32_t relay_exec_with_env(const char *name, const char *value) {
 
 // Whether `pid` is running.
 int32_t relay_pid_alive(int32_t pid) { return pid > 0 && kill(pid, 0) == 0 ? 1 : 0; }
+
+// Brings this program's windows to the front.
+void relay_activate_self(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{ [NSApp activateIgnoringOtherApps:YES]; });
+}
+
+// Brings another program forward. 0 when it isn't running.
+int32_t relay_activate_pid(int32_t pid) {
+    NSRunningApplication *a = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (!a) return 0;
+    return [a activateWithOptions:NSApplicationActivateAllWindows] ? 1 : 0;
+}
+
+// 1 when the Mac is set to dark appearance.
+int32_t relay_dark_mode(void) {
+    NSString *style = [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleInterfaceStyle"];
+    return [style caseInsensitiveCompare:@"Dark"] == NSOrderedSame ? 1 : 0;
+}

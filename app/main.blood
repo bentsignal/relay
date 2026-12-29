@@ -9,6 +9,7 @@ priv const WINDOW: ui.app.WindowSpec = ui.app.WindowSpec {
 
 pub fn main() -> u8 {
     provide { std.Unsafe } { provide { win.Api, win.Call, mac.Api, std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        if std.os.target() is .MacOs { return if mac_first_window() { run() } else { 0 } }
         // One window. The mutex lasts until the process ends.
         let _ = win.Api.create_mutex(0, 1, win.wide("Local\\RelayWindow-${ipc.ipc_name()}").view_of())
         if win.Api.last_error() == 183 {
@@ -36,6 +37,7 @@ priv fn bring_forward() needs { win.Os } {
 
 /// `relay-engine.exe`, beside this program.
 pub fn engine_path() -> str needs { win.Os } {
+    if std.os.target() is .MacOs { return mac_engine_path() }
     let me = win.program_path()
     let cut = me.len()
     while cut > 0 && me.byte(cut - 1) != 92 && me.byte(cut - 1) != 47 { cut -= 1 }
@@ -69,6 +71,7 @@ pub fn system_theme() -> Theme needs { win.Os, std.sys.Env } {
     let forced = std.sys.Env.var_non_empty("RELAY_THEME") ?? ""
     if forced == "light" { return Theme.light() }
     if forced == "dark" { return Theme.dark() }
+    if std.os.target() is .MacOs { return if mac.dark_mode() { Theme.dark() } else { Theme.light() } }
     let data: Vec<u16> = [0, 0]
     let bytes: u32 = 4
     let key = win.wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize")
@@ -80,6 +83,7 @@ pub fn system_theme() -> Theme needs { win.Os, std.sys.Env } {
 
 /// Gives the title bar the window's colours.
 priv fn paint_title(hwnd: u64, t: Theme) needs { win.Os } {
+    if std.os.target() is .MacOs { return }
     // DWMWA_USE_IMMERSIVE_DARK_MODE
     let dark: u32 = if t.light { 0 } else { 1 }
     let _ = win.Api.window_attribute(hwnd, 20, mut dark, 4)
@@ -103,7 +107,7 @@ priv fn window(p: Post, demo: str) -> u8 needs { win.Os, std.Unsafe, std.sys.Fs,
             if msg is .StartRename { what } { s.begin_rename(what); cmds.focus(name_field()) } else { s.messages.push(msg) }
         })
         if !on { break }
-        if s.hwnd == 0 {
+        if std.os.target() is .Windows && s.hwnd == 0 {
             s.hwnd = win.window_titled("BloodUiWindowClass", TITLE)
             if s.hwnd != 0 {
                 win.set_window_icon(s.hwnd)

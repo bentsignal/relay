@@ -31,7 +31,7 @@ pub fn carry(p: Post, address: str, engine: str) needs { win.Os, std.sys.Net, st
             if tries % 20 == 0 { win.open_path(engine, "--background") }
             tries += 1
             p.mail.with { mut b => b.lost = true }
-            win.Api.sleep(250)
+            win.nap(250)
             continue
         }
         tries = 0
@@ -64,7 +64,7 @@ pub fn carry(p: Post, address: str, engine: str) needs { win.Os, std.sys.Net, st
             if !got.is_empty() { p.mail.with { mut b => for m in got { b.inbox.push(m.clone()) } } }
             // The engine pings every second; five quiet seconds mean it is gone.
             if closed || now - heard > 5 * 10_000_000 { break }
-            win.Api.sleep(5)
+            win.nap(5)
         }
         link.close()
         p.mail.with { mut b => b.connected = false; b.lost = true }
