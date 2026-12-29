@@ -68,7 +68,7 @@ priv fn run(open_window: bool) -> u8 needs { video.Os, win.Opened, win.Spawn, Pr
     let file = ipc.address_file()
     let cfg = Config.load(data, host_name())
     let client = usbip.find_client()
-    let ids = virt_identities(usbip.mic_terminal_type())
+    let mic_terminal = usbip.mic_terminal_type()
     // For trying two engines on one computer: only one can have the virtual devices.
     let no_virtual = std.sys.Env.var_non_empty("RELAY_NO_VIRTUAL").is_some()
     let svc = try { open_network(data, cfg)? } catch {
@@ -88,6 +88,7 @@ priv fn run(open_window: bool) -> u8 needs { video.Os, win.Opened, win.Spawn, Pr
     let done: std.sync.Channel<ChoreDone> = std.sync.Channel.new(256)
     let graphs: std.sync.Channel<mixer.Graph<mixer.NoProcessor>> = std.sync.Channel.new(1)
     let virt = std.sync.Shared.new_mutex(VirtShared {})
+    virt_set_devices(virt, cfg.virtuals())
     let mixer_stop = std.sync.Atomic.new(false)
     {
         std.Log.log(.Info, "engine", "Relay ${VERSION} starting")
@@ -97,7 +98,7 @@ priv fn run(open_window: bool) -> u8 needs { video.Os, win.Opened, win.Spawn, Pr
             let viewers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
             for _ in 0..VIDEO_WORKERS { viewers.push_linear(fork { video_worker(video_jobs, owner) }) }
             let mix = fork { mixer_task(graphs, mixer_stop) }
-            let devices = fork { virt_or_idle(no_virtual, virt, virt_jobs, client, ids) }
+            let devices = fork { virt_or_idle(no_virtual, virt, virt_jobs, client, mic_terminal) }
             let chore = fork { chore_worker(chores, done) }
             let netio = fork { svc.run() }
             let netsound = fork { net_audio_task(svc, net_jobs, net_stop) }
@@ -174,8 +175,8 @@ priv fn open_network(data: str, cfg: Config) -> net.Service needs { std.sys.Net,
 }
 
 /// The virtual devices' task, or with `idle` one that only says there are none.
-priv fn virt_or_idle(idle: bool, ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.sync.Channel<VirtJob>, client: Option<str>, ids: Vec<usbip.Identity>) needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.Log, std.tasks.Tasks, mixer.Pacer, codec.Native } {
-    if !idle { return virt_task(ctl, jobs, client, ids) }
+priv fn virt_or_idle(idle: bool, ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.sync.Channel<VirtJob>, client: Option<str>, mic_terminal: u16) needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.Log, std.tasks.Tasks, mixer.Pacer, codec.Native } {
+    if !idle { return virt_task(ctl, jobs, client, mic_terminal) }
     std.sync.Shared.with_mutex(ctl) { mut v => v.state = .Unsupported }
     while !std.sync.Shared.with_mutex(ctl, { mut v => v.quit }) {
         loop {
@@ -376,7 +377,7 @@ priv fn drop_job(move j: Job) needs { video.Os, std.Unsafe } {
 
 priv fn drop_virt_job(move j: VirtJob) {
     match move j {
-        .Playback { writer } => writer.close()
-        .Mic { reader } => reader.close()
+        .Playback { writer, .. } => writer.close()
+        .Mic { reader, .. } => reader.close()
     }
 }

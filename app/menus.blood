@@ -9,7 +9,7 @@ pub fn sources(s: State) -> Vec<(str, proto.Source)> {
     let e = s.engine
     let out: Vec<(str, proto.Source)> = []
     for d in e.devices.inputs { if !d.is_relay { out.push((d.name.clone(), .Device { key: d.key.clone(), name: d.name.clone() })) } }
-    out.push(("Relay (apps playing to Relay)", .Virtual { index: 0 }))
+    for v in e.virtual_audio.devices { if v.kind == .Speaker { out.push(("${v.name} (apps playing to it)", .Virtual { index: v.index })) } }
     for a in e.apps { out.push((a.name.clone(), .App { process: a.process.clone() })) }
     for d in e.devices.outputs { if !d.is_relay { out.push(("${d.name} (everything playing)", .Loopback { key: d.key.clone(), name: d.name.clone() })) } }
     for p in e.network.peers {
@@ -23,7 +23,7 @@ pub fn sinks(s: State) -> Vec<(str, proto.Sink)> {
     let e = s.engine
     let out: Vec<(str, proto.Sink)> = []
     for d in e.devices.outputs { if !d.is_relay { out.push((d.name.clone(), .Device { key: d.key.clone(), name: d.name.clone() })) } }
-    out.push(("Relay Mic", .VirtualMic { index: 0 }))
+    for v in e.virtual_audio.devices { if v.kind == .Mic { out.push((v.name.clone(), .VirtualMic { index: v.index })) } }
     for p in e.network.peers { if is_live(p.state) { out.push(("Send to ${p.name}", .Network { peer: p.id.clone() })) } }
     out
 }

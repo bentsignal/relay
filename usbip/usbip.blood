@@ -155,11 +155,14 @@ pub fn VirtualAudio.plug(va: VirtualAudio, index: u64) needs { std.sys.Process, 
 /// Unplugs device `index` and waits, up to 3 s, for Windows to let go of it.
 pub fn VirtualAudio.unplug(va: VirtualAudio, index: u64) needs { std.sys.Process, std.sys.Clock, std.Log } {
     let .Some(client) = va.client else { return }
-    let d = va.devices[index]
+    va.unplug_device(client, va.devices[index])
+}
+
+priv fn VirtualAudio.unplug_device(va: VirtualAudio, client: str, d: Device) needs { std.sys.Process, std.sys.Clock, std.Log } {
     match d.hub_port() {
         .Some(p) => {
             quiet_detach(client, p)
-            if p < 64 { let _ = va.attached.fetch_and(!(1u64 << p), .Relaxed) }
+            if p < 64 { let _ = va.attached.fetch_and(std.u64.MAX ^ 1u64 << p, .Relaxed) }
             d.set_hub_port(.None)
         }
         .None => {}
@@ -209,7 +212,7 @@ priv fn VirtualAudio.adopt(va: VirtualAudio, client: str, d: Device) needs { std
 /// Unplugs every device `attach_all` or `plug` plugged in.
 pub fn VirtualAudio.detach_all(va: VirtualAudio) needs { std.sys.Process, std.Log } {
     let .Some(client) = va.client else { return }
-    for d in va.devices { d.set_hub_port(.None) }
+    for i in 0..va.devices.len() { va.devices[i].set_hub_port(.None) }
     let ports = va.attached.swap(0, .Relaxed)
     for p in 0..64 {
         if ports >> p & 1 == 1 { quiet_detach(client, p.to_u8()) }

@@ -20,7 +20,7 @@ pub fn source_name(src: proto.Source) -> str {
     match src {
         .Device { name, .. } => short_device_name(name)
         .Loopback { name, .. } => "${short_device_name(name)} (loopback)"
-        .Virtual { index } => if index == 0 { "Desktop" } else { "Relay ${index.to_u32() + 1}" }
+        .Virtual { index } => default_virtual_name(.Speaker, index)
         .App { process } => without_exe(process)
         .Network { .. } => "Network"
         .None => "Input"
@@ -30,7 +30,7 @@ pub fn source_name(src: proto.Source) -> str {
 pub fn sink_name(sink: proto.Sink) -> str {
     match sink {
         .Device { name, .. } => short_device_name(name)
-        .VirtualMic { index } => if index == 0 { "Relay Mic" } else { "Relay Mic ${index.to_u32() + 1}" }
+        .VirtualMic { index } => default_virtual_name(.Mic, index)
         .Network { .. } => "Network"
         .None => "Output"
     }
@@ -55,8 +55,8 @@ pub fn sink_missing_text(sink: proto.Sink) -> str {
     }
 }
 
-/// The first start: the default speakers and microphone, the Desktop strip from Relay's speaker, and the
-/// Relay Mic bus that apps hear as a microphone.
+/// The first start: the default speakers and microphone, a strip from Relay's first speaker, and a bus
+/// into Relay's first microphone, which apps hear as a microphone.
 pub fn first_run_layout(mut cfg: Config, devices: proto.Devices) {
     let out = pick_device(devices.outputs)
     let inp = pick_device(devices.inputs)
@@ -65,8 +65,8 @@ pub fn first_run_layout(mut cfg: Config, devices: proto.Devices) {
         .None => .None
     }
     let speakers = cfg.new_bus(sink_name(speakers_sink), speakers_sink)
-    let mic_bus = cfg.new_bus("Relay Mic", .VirtualMic { index: 0 })
-    let desktop = cfg.new_strip("Desktop", .Virtual { index: 0 }, [speakers.id])
+    let mic_bus = cfg.new_bus(virtual_name(cfg.virtuals(), .Mic, 0) ?? default_virtual_name(.Mic, 0), .VirtualMic { index: 0 })
+    let desktop = cfg.new_strip(virtual_name(cfg.virtuals(), .Speaker, 0) ?? default_virtual_name(.Speaker, 0), .Virtual { index: 0 }, [speakers.id])
     let mic_source: proto.Source = match inp {
         .Some(d) => .Device { key: d.key.clone(), name: d.name.clone() }
         .None => .None

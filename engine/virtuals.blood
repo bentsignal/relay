@@ -1,0 +1,339 @@
+/// The engine's side of Relay's virtual speakers and microphones: the list in the settings, the
+/// commands that change it, the Windows endpoint each one became, and the defaults.
+namespace engine
+
+/// Names past this many bytes are cut; Windows shows them in narrow places.
+priv const MOST_NAME_BYTES: u64 = 48
+
+pub fn default_virtual_name(kind: proto.VirtualKind, index: u8) -> str {
+    let base = match kind { .Speaker => "Relay Speakers", .Mic => "Relay Mic" }
+    if index == 0 { base } else { "${base} ${index.to_u32() + 1}" }
+}
+
+/// What Relay starts with: one speaker and one microphone.
+pub fn default_virtuals() -> Vec<proto.VirtualDevice> {
+    [
+        proto.VirtualDevice { kind: .Speaker, index: 0, name: default_virtual_name(.Speaker, 0) }
+        proto.VirtualDevice { kind: .Mic, index: 0, name: default_virtual_name(.Mic, 0) }
+    ]
+}
+
+pub fn Config.virtuals(c: Config) -> Vec<proto.VirtualDevice> {
+    match c.virtual_devices {
+        .Some(v) => v.clone()
+        .None => default_virtuals()
+    }
+}
+
+/// Settings from before there could be several devices had one of each, unnamed: they get the
+/// defaults, and the strip that was called "Desktop" takes the speaker's name.
+pub fn Config.settle_virtuals(mut c: Config) {
+    if c.virtual_devices.is_some() { return }
+    c.virtual_devices = .Some(default_virtuals())
+    for s in mut c.mixer.strips {
+        if s.source is .Virtual { index } && index == 0 && s.name == "Desktop" { s.name = default_virtual_name(.Speaker, 0) }
+    }
+}
+
+/// The name of device `index` of `kind`, if there is one.
+pub fn virtual_name(list: [proto.VirtualDevice], kind: proto.VirtualKind, index: u8) -> Option<str> {
+    for d in list { if d.kind == kind && d.index == index { return .Some(d.name.clone()) } }
+    .None
+}
+
+/// `name` made fit: trimmed, cut short, the default when empty, and different from the others of its
+/// kind (Windows would show two the same).
+pub fn fit_virtual_name(list: [proto.VirtualDevice], kind: proto.VirtualKind, index: u8, name: str) -> str {
+    let n = name.trim().clone()
+    if n.len() > MOST_NAME_BYTES {
+        let cut = MOST_NAME_BYTES
+        while cut > 0 && n.byte(cut) & 0xC0 == 0x80 { cut -= 1 }
+        n = n[0..cut].trim().clone()
+    }
+    if n.is_empty() { n = default_virtual_name(kind, index) }
+    if !name_taken(list, kind, index, n) { return n }
+    for k in 2..100u32 {
+        let c = "${n} ${k}"
+        if !name_taken(list, kind, index, c) { return c }
+    }
+    n
+}
+
+priv fn name_taken(list: [proto.VirtualDevice], kind: proto.VirtualKind, index: u8, name: str) -> bool {
+    for d in list { if d.kind == kind && d.index != index && std.text.eq_ignore_ascii_case(d.name.clone(), name.clone()) { return true } }
+    false
+}
+
+/// A free index for a new device of `kind`, preferring one no strip or bus still points at, so a new
+/// device never takes over a removed one's strips.
+pub fn free_virtual_index(list: [proto.VirtualDevice], kind: proto.VirtualKind, in_use: [u8]) -> Option<u8> {
+    let free: Vec<u8> = []
+    for i in 0..MOST_VIRTUAL {
+        let taken = false
+        for d in list { if d.kind == kind && d.index.to_u64() == i { taken = true } }
+        if !taken { free.push(i.to_u8()) }
+    }
+    for i in free {
+        let used = false
+        for u in in_use { if u == i { used = true } }
+        if !used { return .Some(i) }
+    }
+    if free.is_empty() { .None } else { .Some(free[0]) }
+}
+
+/// Windows' endpoint for a device: one of Relay's, going its way, named "<kind> (<name>)".
+pub fn virtual_endpoint(devices: proto.Devices, d: proto.VirtualDevice) -> str {
+    let list = match d.kind { .Speaker => devices.outputs.view_of(), .Mic => devices.inputs.view_of() }
+    for x in list { if x.is_relay && x.name.ends_with(" (${d.name})") { return x.key.clone() } }
+    ""
+}
+
+/// What the devices' kinds are called in messages.
+priv fn kind_words(kind: proto.VirtualKind) -> str { match kind { .Speaker => "virtual speakers", .Mic => "virtual microphones" } }
+
+// ------------------------------------------------------------------ Commands
+
+pub fn Engine.has_virtual(e: Engine, kind: proto.VirtualKind, index: u8) -> bool { virtual_name(e.cfg.virtuals(), kind, index).is_some() }
+
+pub fn Engine.add_virtual(mut e: Engine, kind: proto.VirtualKind, name: str) needs { video.Os, win.Opened, std.Unsafe, std.Log } {
+    let list = e.cfg.virtuals()
+    let count: u64 = 0
+    for d in list { if d.kind == kind { count += 1 } }
+    let in_use = e.virtual_users(kind)
+    let .Some(index) = free_virtual_index(list, kind, in_use) else {
+        e.notice("Relay can have up to ${MOST_VIRTUAL} ${kind_words(kind)}.", true)
+        return
+    }
+    let fitted = fit_virtual_name(list, kind, index, name)
+    list.push(proto.VirtualDevice { kind, index, name: fitted.clone() })
+    e.cfg.virtual_devices = .Some(list)
+    std.Log.log(.Info, "virtual", "added '${fitted}'")
+    e.virtuals_changed(kind, index)
+}
+
+pub fn Engine.rename_virtual(mut e: Engine, kind: proto.VirtualKind, index: u8, name: str) needs { video.Os, win.Opened, std.Unsafe, std.Log } {
+    let list = e.cfg.virtuals()
+    let .Some(old) = virtual_name(list, kind, index) else { return }
+    let fitted = fit_virtual_name(list, kind, index, name)
+    if fitted == old { return }
+    for d in mut list { if d.kind == kind && d.index == index { d.name = fitted.clone() } }
+    e.cfg.virtual_devices = .Some(list)
+    // Strips and buses still called after it follow the new name.
+    for s in mut e.cfg.mixer.strips {
+        if kind == .Speaker && s.source is .Virtual { index: i } && i == index && s.name == old { s.name = fitted.clone() }
+    }
+    for b in mut e.cfg.mixer.buses {
+        if kind == .Mic && b.sink is .VirtualMic { index: i } && i == index && b.name == old { b.name = fitted.clone() }
+    }
+    std.Log.log(.Info, "virtual", "renamed '${old}' to '${fitted}'")
+    e.push_virtuals()
+    e.dirty = true
+    e.save_due = true
+}
+
+pub fn Engine.remove_virtual(mut e: Engine, kind: proto.VirtualKind, index: u8) needs { video.Os, win.Opened, std.Unsafe, std.Log } {
+    let list = e.cfg.virtuals()
+    let before = list.len()
+    list.retain { d => !(d.kind == kind && d.index == index) }
+    if list.len() == before { return }
+    e.cfg.virtual_devices = .Some(list)
+    std.Log.log(.Info, "virtual", "removed ${kind_words(kind)} ${index}")
+    e.virtuals_changed(kind, index)
+}
+
+/// Tells the devices' task, and reopens the strips or buses that use the device.
+priv fn Engine.virtuals_changed(mut e: Engine, kind: proto.VirtualKind, index: u8) needs { video.Os, win.Opened, std.Unsafe, std.Log } {
+    e.push_virtuals()
+    let strips: Vec<u32> = []
+    let buses: Vec<u32> = []
+    for s in e.cfg.mixer.strips { if kind == .Speaker && s.source is .Virtual { index: i } && i == index { strips.push(s.id) } }
+    for b in e.cfg.mixer.buses { if kind == .Mic && b.sink is .VirtualMic { index: i } && i == index { buses.push(b.id) } }
+    for id in strips { e.build_strip(id) }
+    for id in buses { e.build_bus(id) }
+    e.dirty = true
+    e.save_due = true
+}
+
+/// The indexes of `kind` that strips or buses point at.
+priv fn Engine.virtual_users(e: Engine, kind: proto.VirtualKind) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for s in e.cfg.mixer.strips { if kind == .Speaker && s.source is .Virtual { index } { out.push(index) } }
+    for b in e.cfg.mixer.buses { if kind == .Mic && b.sink is .VirtualMic { index } { out.push(index) } }
+    out
+}
+
+/// Hands the devices' task the list.
+pub fn Engine.push_virtuals(e: Engine) { virt_set_devices(e.virt, e.cfg.virtuals()) }
+
+// ------------------------------------------------------------------ Names and state
+
+/// What a new strip on `src` is called.
+pub fn Engine.source_title(e: Engine, src: proto.Source) -> str {
+    match src {
+        .Virtual { index } => virtual_name(e.cfg.virtuals(), .Speaker, index) ?? source_name(src)
+        _ => source_name(src)
+    }
+}
+
+/// What a strip says when its source isn't there.
+pub fn Engine.source_missing(e: Engine, src: proto.Source) -> str {
+    match src {
+        .Virtual { index } => if e.has_virtual(.Speaker, index) { source_missing_text(src) } else { "This virtual speaker was removed" }
+        _ => source_missing_text(src)
+    }
+}
+
+pub fn Engine.sink_missing(e: Engine, sink: proto.Sink) -> str {
+    match sink {
+        .VirtualMic { index } => if e.has_virtual(.Mic, index) { sink_missing_text(sink) } else { "This virtual microphone was removed" }
+        _ => sink_missing_text(sink)
+    }
+}
+
+/// The devices with the endpoints they became, for the window.
+pub fn Engine.virtual_list(e: Engine) -> Vec<proto.VirtualDevice> {
+    // Speakers first, each kind by index.
+    let all = e.cfg.virtuals()
+    let out: Vec<proto.VirtualDevice> = []
+    for kind in [proto.VirtualKind.Speaker, .Mic] {
+        for i in 0..MOST_VIRTUAL {
+            for d in all {
+                if d.kind == kind && d.index.to_u64() == i {
+                    let x = d.clone()
+                    x.key = virtual_endpoint(e.devices, d)
+                    out.push(x)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The first speaker's and the first microphone's endpoints: the ones "Use Relay as the system audio
+/// device" makes the defaults. Empty for a kind there is none of, or not plugged in yet.
+priv fn Engine.first_virtuals(e: Engine) -> (str, str, bool) {
+    let out = ""
+    let inp = ""
+    let waiting = false
+    let seen_speaker = false
+    let seen_mic = false
+    for d in e.virtual_list() {
+        let first = match d.kind { .Speaker => !seen_speaker, .Mic => !seen_mic }
+        if !first { continue }
+        if d.kind == .Speaker { seen_speaker = true; out = d.key.clone() } else { seen_mic = true; inp = d.key.clone() }
+        if d.key.is_empty() { waiting = true }
+    }
+    (out, inp, waiting)
+}
+
+// ------------------------------------------------------------------ Windows' side
+
+/// Sees to the endpoints Windows made of the devices: each passes sound through untouched (no Windows
+/// effects, microphones at full volume; Relay's faders set the level), and a microphone is called one
+/// rather than "Line". Then makes the first ones the defaults when the user asked for that.
+pub fn Engine.tend_virtuals(mut e: Engine) needs { video.Os, std.Unsafe, std.Log } {
+    if !e.virt_ready() { return }
+    for d in e.virtual_list() {
+        if d.key.is_empty() || e.prepared.contains(d.key) { continue }
+        e.prepared.push(d.key.clone())
+        let _ = try { win.disable_effects(d.key)?; true } catch { win.Error { .. } => false }
+        if d.kind == .Mic {
+            let _ = try { win.set_full_volume(d.key)?; true } catch { win.Error { .. } => false }
+            // The device is a line input inside, which Windows leaves without voice processing.
+            let named_line = false
+            for x in e.devices.inputs { if x.key == d.key && x.name.starts_with("Line (") { named_line = true } }
+            if named_line {
+                let _ = try { win.set_endpoint_label(d.key, "Microphone", "%windir%\\system32\\mmres.dll,-3014")?; true } catch { win.Error { what, .. } => { std.Log.log(.Warn, "virtual", "couldn't ${what}"); false } }
+            }
+        }
+    }
+    if !e.cfg.relay_default { return }
+    let (out, inp, waiting) = e.first_virtuals()
+    let keys = "${out}|${inp}"
+    if waiting || (e.defaults_applied && keys == e.applied_keys) { return }
+    for key in [out, inp] {
+        if key.is_empty() { continue }
+        let _ = try { win.set_default(key)?; true } catch { win.Error { what, .. } => { std.Log.log(.Warn, "devices", "couldn't ${what}"); false } }
+    }
+    e.applied_keys = keys
+    e.defaults_applied = true
+    e.dirty = true
+}
+
+/// Windows makes a newly plugged-in audio device its default. When one of Relay's was just plugged in
+/// and took over, the default goes back: to what it was, or to Relay's first ones.
+pub fn Engine.keep_defaults(mut e: Engine, old: proto.Devices) needs { video.Os, std.Unsafe } {
+    if old.outputs.is_empty() && old.inputs.is_empty() { return }
+    for flow in [win.Flow.Render, win.Flow.Capture] {
+        let (now_list, old_list) = if flow == .Render { (e.devices.outputs.view_of(), old.outputs.view_of()) } else { (e.devices.inputs.view_of(), old.inputs.view_of()) }
+        let taken = false
+        for d in now_list {
+            if !d.is_default || !d.is_relay { continue }
+            let known = false
+            for o in old_list { if o.key == d.key { known = true } }
+            if !known { taken = true }
+        }
+        if !taken { continue }
+        if e.cfg.relay_default {
+            e.defaults_applied = false
+            continue
+        }
+        for o in old_list {
+            let still = false
+            for d in now_list { if d.key == o.key { still = true } }
+            if o.is_default && still { let _ = try { win.set_default(o.key)?; true } catch { win.Error { .. } => false } }
+        }
+    }
+}
+
+test "old settings get one speaker and one microphone, and Desktop takes the speaker's name" {
+    let c = Config {}
+    c.mixer.strips.push(proto.Strip { id: 1, name: "Desktop", source: .Virtual { index: 0 } })
+    c.settle_virtuals()
+    assert c.virtuals().len() == 2
+    assert virtual_name(c.virtuals(), .Speaker, 0) == .Some("Relay Speakers")
+    assert virtual_name(c.virtuals(), .Mic, 0) == .Some("Relay Mic")
+    assert c.mixer.strips[0].name == "Relay Speakers"
+    // A list the user emptied stays empty.
+    c.virtual_devices = .Some([])
+    c.mixer.strips[0].name = "Desktop"
+    c.settle_virtuals()
+    assert c.virtuals().is_empty() && c.mixer.strips[0].name == "Desktop"
+}
+
+test "names are trimmed, cut, defaulted and kept apart" {
+    let list = default_virtuals()
+    assert fit_virtual_name(list, .Speaker, 1, "  Game ") == "Game"
+    assert fit_virtual_name(list, .Speaker, 1, "") == "Relay Speakers 2"
+    assert fit_virtual_name(list, .Speaker, 1, "relay speakers") == "relay speakers 2"
+    // A speaker and a microphone may share a name; a device keeps its own.
+    assert fit_virtual_name(list, .Mic, 1, "Relay Speakers") == "Relay Speakers"
+    assert fit_virtual_name(list, .Speaker, 0, "Relay Speakers") == "Relay Speakers"
+    let long = fit_virtual_name(list, .Mic, 1, std.text.repeat("é", 40))
+    assert long.len() <= 48 && long.len() % 2 == 0
+}
+
+test "a new device doesn't take a removed one's strips" {
+    let list = default_virtuals()
+    assert free_virtual_index(list, .Speaker, []) == .Some(1)
+    assert free_virtual_index(list, .Speaker, [0, 1]) == .Some(2)
+    assert free_virtual_index(list, .Mic, [1, 2, 3]) == .Some(1)
+    let full: Vec<proto.VirtualDevice> = []
+    for i in 0..4u8 { full.push(proto.VirtualDevice { kind: .Mic, index: i, name: "M${i}" }) }
+    assert free_virtual_index(full, .Mic, []) is .None
+    assert free_virtual_index(full, .Speaker, []) == .Some(0)
+}
+
+test "a device's endpoint is found by its name in brackets" {
+    let devices = proto.Devices {
+        inputs: [proto.DeviceInfo { key: "m", name: "Microphone (Relay Mic)", is_relay: true }]
+        outputs: [
+            proto.DeviceInfo { key: "x", name: "Speakers (Game)" }
+            proto.DeviceInfo { key: "g", name: "Speakers (Game)", is_relay: true }
+            proto.DeviceInfo { key: "s", name: "Speakers (Relay Speakers)", is_relay: true }
+        ]
+    }
+    assert virtual_endpoint(devices, proto.VirtualDevice { kind: .Speaker, index: 1, name: "Game" }) == "g"
+    assert virtual_endpoint(devices, proto.VirtualDevice { kind: .Mic, index: 0, name: "Relay Mic" }) == "m"
+    assert virtual_endpoint(devices, proto.VirtualDevice { kind: .Speaker, index: 0, name: "Relay Mic" }) == ""
+}

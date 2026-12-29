@@ -21,6 +21,12 @@ namespace win
     pub channels: u16 = 2
 }
 
+/// Whether an endpoint belongs to one of Relay's USB devices (pid.codes 1209, products 1 to 3), from
+/// the device instance Windows records for it.
+pub fn is_relay_instance(inst: str) -> bool {
+    inst.contains("USB\\VID_1209&PID_0001") || inst.contains("USB\\VID_1209&PID_0002") || inst.contains("USB\\VID_1209&PID_0003")
+}
+
 /// Whether `name` is one of Relay's devices: it has "Relay" as a word, as in "Speakers (Relay)" or
 /// "Relay Mic".
 pub fn is_relay_name(name: str) -> bool {
@@ -63,11 +69,12 @@ pub fn endpoints(flow: Flow) -> Vec<Endpoint> needs { Os, std.Unsafe } {
         if Call.out2(method(list, IMMDeviceCollection_Item), list, i, mut device) < 0 { continue }
         let key = id_of(device)
         let name = name_of(device)
+        let inst = instance_of(device)
         let (rate, channels) = mix_format(device)
         release(device)
         if key.len() == 0 { continue }
         let is_default = key == default
-        let is_relay = is_relay_name(name)
+        let is_relay = is_relay_instance(inst) || is_relay_name(name)
         if name.len() == 0 { name = key.clone() }
         found.push(Endpoint { key, name, flow, is_default, is_relay, rate, channels })
     }
@@ -123,13 +130,19 @@ priv fn id_of(device: u64) -> str needs { Os, std.Unsafe } {
 }
 
 /// PKEY_Device_FriendlyName, or empty.
-priv fn name_of(device: u64) -> str needs { Os, std.Unsafe } {
+priv fn name_of(device: u64) -> str needs { Os, std.Unsafe } { text_property(device, 0x4efd_df1c_a45c_254eu64, 0xe050_a846_d167_2080u64, 14) }
+
+/// The device instance of the driver behind the endpoint, such as `{1}.USB\VID_1209&PID_0002&MI_00\...`.
+priv fn instance_of(device: u64) -> str needs { Os, std.Unsafe } { text_property(device, 0x438e_0004_b3f8_fa53u64, 0xfc9b_136e_a451_0390u64, 2) }
+
+/// A text property of an endpoint, or empty.
+priv fn text_property(device: u64, lo: u64, hi: u64, pid: u32) -> str needs { Os, std.Unsafe } {
     let store: u64 = 0
     if Call.out2(method(device, IMMDevice_OpenPropertyStore), device, 0, mut store) < 0 { return "" }
     let m = zalloc(64)
-    wr64(m, 0, 0x4efd_df1c_a45c_254eu64)
-    wr64(m, 8, 0xe050_a846_d167_2080u64)
-    wr32(m, 16, 14)
+    wr64(m, 0, lo)
+    wr64(m, 8, hi)
+    wr32(m, 16, pid)
     let name = ""
     // VT_LPWSTR
     if Call.i2(method(store, IPropertyStore_GetValue), store, m, m + 24) >= 0 && rd32(m, 24) & 0xffff == 31 {
@@ -219,6 +232,33 @@ pub fn disable_effects(key: str) needs { Os, std.Unsafe } fails { Error } {
     let hr = Call.i4(method(policy, IPolicyConfig_SetPropertyValue), policy, id, 0, m, m + 24)
     Api.text_free(id)
     ok(hr, "turn off sound effects")?
+}
+
+/// Sets the first part of what Windows calls an endpoint ("Microphone" in "Microphone (Relay Mic)"), as
+/// renaming it in Sound settings does, and its icon (`mmres.dll,-3014` is the microphone).
+pub fn set_endpoint_label(key: str, label: str, icon: str) needs { Os, std.Unsafe } fails { Error } {
+    // PKEY_Device_DeviceDesc, PKEY_DeviceClass_IconPath
+    set_text_property(key, 0x4efd_df1c_a45c_254eu64, 0xe050_a846_d167_2080u64, 2, label)?
+    set_text_property(key, 0x47ce_50a7_259a_bffcu64, 0x6633_d7a7_c968_08afu64, 12, icon)?
+}
+
+priv fn set_text_property(key: str, lo: u64, hi: u64, pid: u32, value: str) needs { Os, std.Unsafe } fails { Error } {
+    let policy = policy_config()?
+    defer release(policy)
+    let m = zalloc(48)
+    defer Api.mem_free(m)
+    let text = Api.text_new(wide(value).view_of())
+    defer Api.text_free(text)
+    wr64(m, 0, lo)
+    wr64(m, 8, hi)
+    wr32(m, 16, pid)
+    // VT_LPWSTR
+    wr16(m, 24, 31)
+    wr64(m, 32, text)
+    let id = Api.text_new(wide(key).view_of())
+    let hr = Call.i4(method(policy, IPolicyConfig_SetPropertyValue), policy, id, 0, m, m + 24)
+    Api.text_free(id)
+    ok(hr, "rename the sound device")?
 }
 
 /// Makes `key` Windows' default for every role: console, multimedia and communications.
