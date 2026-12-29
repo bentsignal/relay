@@ -858,7 +858,7 @@ pub fn Engine.state(e: Engine) -> proto.EngineState needs { video.Os } {
         if b.sink is .Network { peer } { b.status = e.network_status(peer, .None) }
     }
     proto.EngineState {
-        version: VERSION
+        version: e.update.current.clone()
         mixer: mx
         devices: e.devices.clone()
         apps: e.apps.clone()

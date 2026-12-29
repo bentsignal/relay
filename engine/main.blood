@@ -7,6 +7,12 @@
 namespace engine
 
 pub const VERSION: str = "0.2.0"
+
+/// The version that runs: the installed one, which the package names, else the one built in.
+pub fn running_version() -> str needs { win.Os, std.sys.Fs } {
+    let v = installed_version()
+    if v.is_empty() { VERSION } else { v }
+}
 /// How many tasks may run at once: streams, the mixer, the network and the window link.
 priv const TASK_SLOTS: u32 = 96
 
@@ -93,7 +99,7 @@ priv fn run(open_window: bool) -> u8 needs { video.Os, win.Opened, win.Spawn, Pr
     let mic_terminal = usbip.mic_terminal_type()
     // For trying two engines on one computer: only one can have the virtual devices.
     let no_virtual = std.sys.Env.var_non_empty("RELAY_NO_VIRTUAL").is_some()
-    let svc = try { open_network(data, cfg)? } catch {
+    let svc = try { open_network(data, cfg, running_version())? } catch {
         std.sys.IoError { .. } => {
             std.Log.log(.Error, "network", "couldn't open the network")
             return 1
@@ -113,7 +119,7 @@ priv fn run(open_window: bool) -> u8 needs { video.Os, win.Opened, win.Spawn, Pr
     virt_set_devices(virt, cfg.virtuals())
     let mixer_stop = std.sync.Atomic.new(false)
     {
-        std.Log.log(.Info, "engine", "Relay ${VERSION} starting")
+        std.Log.log(.Info, "engine", "Relay ${running_version()} starting")
         scope(max_concurrency = 48) {
             let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
             for _ in 0..STREAM_WORKERS { workers.push_linear(fork { stream_worker(jobs) }) }
@@ -172,18 +178,18 @@ priv fn run(open_window: bool) -> u8 needs { video.Os, win.Opened, win.Spawn, Pr
 
 /// Opens the network service on port `RELAY_NET_PORT`, or Relay's own; on any free port when that is
 /// taken, and with a passing identity when the data folder can't keep one.
-priv fn open_network(data: str, cfg: Config) -> net.Service needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, std.Log, net.SocketOptions } fails { std.sys.IoError } {
+priv fn open_network(data: str, cfg: Config, version: str) -> net.Service needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, std.Log, net.SocketOptions } fails { std.sys.IoError } {
     let port = match std.sys.Env.var_non_empty("RELAY_NET_PORT") {
         .Some(p) => try { std.num.parse_u64(p)?.to_u16() } catch { _ => net.DEFAULT_PORT }
         .None => net.DEFAULT_PORT
     }
-    let c = net.Config { data_dir: data.clone(), name: cfg.device_name.clone(), version: VERSION, port, paired: cfg.peers.clone() }
+    let c = net.Config { data_dir: data.clone(), name: cfg.device_name.clone(), version: version.clone(), port, paired: cfg.peers.clone() }
     let n = match move (try net.Service.open(c)) {
         .Ok(n) => n
         .Err(_) => {
             std.Log.log(.Error, "network", "couldn't keep this device's identity in ${data}")
             let tmp = std.path.join(std.sys.Env.var_non_empty("TEMP") ?? ".", "relay-net")
-            net.Service.open(net.Config { data_dir: tmp, name: cfg.device_name.clone(), version: VERSION, port, paired: cfg.peers.clone() })?
+            net.Service.open(net.Config { data_dir: tmp, name: cfg.device_name.clone(), version: version.clone(), port, paired: cfg.peers.clone() })?
         }
     }
     if !cfg.network_enabled { n.set_enabled(false) }
@@ -290,7 +296,7 @@ priv fn messages(s: Shared, hwnd: u64) needs { video.Os, std.Unsafe } {
 
 /// The engine's work: the connected windows, the mixer's settings, devices and chores.
 priv fn serve(s: Shared, token: str, file: str, data: str, cfg: Config, jobs: std.sync.Channel<Job>, virt_jobs: std.sync.Channel<VirtJob>, virt: std.sync.Shared<std.sync.Mutex<VirtShared>>, chores: std.sync.Channel<Chore>, done: std.sync.Channel<ChoreDone>, graphs: std.sync.Channel<mixer.Graph<mixer.NoProcessor>>, svc: net.Service, net_jobs: std.sync.Channel<NetAudioJob>, video_jobs: std.sync.Channel<VideoJob>) needs { video.Os, win.Opened, std.Unsafe, std.sys.Net, std.sys.Fs, std.sys.Clock, std.Log, codec.Native } {
-    let opened: Option<Clients> = try { .Some(Clients.open(VERSION, token, file)?) } catch { std.sys.IoError { .. } => .None }
+    let opened: Option<Clients> = try { .Some(Clients.open(running_version(), token, file)?) } catch { std.sys.IoError { .. } => .None }
     let .Some(clients) = move opened else {
         std.Log.log(.Error, "engine", "couldn't listen for windows")
         s.control.with { mut c => c.stop = true }
