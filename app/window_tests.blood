@@ -227,6 +227,13 @@ test "the wheel slides the cards smoothly and a trackpad moves them as far as it
         w.input_with(mut s, ui.Input.Wheel { x: hx, y: hy, dx: 5.0, dy: 0.0 }, draw, test_on)
         settle(mut s, p)
         assert s.scroll_x == 101.0 && !s.tick(s.now + SECOND / 60)
+        // Over a fader, a sideways swipe slides the cards too, and leaves the gain alone.
+        step(mut w, s)
+        let gain = s.gain_of(.Strip { id: 1 })
+        let .Some(f) = w.rect_of(part(.Strip { id: 1 }, .Mics).child("fader").child("track")) else { assert false; return }
+        w.input_with(mut s, ui.Input.Wheel { x: f.x + f.w / 2.0, y: f.y + f.h / 2.0, dx: 4.0, dy: 0.0 }, draw, test_on)
+        settle(mut s, p)
+        assert s.scroll_x == 105.0 && s.gain_of(.Strip { id: 1 }) == gain
         let Post { mail } = move p
         let _ = mail.into_inner()
     } }

@@ -95,7 +95,7 @@ priv fn cards(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
     let total = row_w(ls)
     let over = total > w
     let bar_h: f32 = if over { 12.0 } else { 0.0 }
-    let most = std.f32.max(total - w, 0.0)
+    let most = scroll_most(s, w)
     // Whole points, so text doesn't blur while it rests.
     let off = std.f32.round(std.f32.clamp(s.scroll_x, 0.0, most))
     let room = h - bar_h - 2.0 * EDGE - 8.0
@@ -160,6 +160,9 @@ pub fn row_w(ls: [Lane]) -> f32 {
     if n > 1 { w += (n - 1).to_f32() * LANE_GAP }
     w
 }
+
+/// The furthest the cards slide in a window `w` wide.
+pub fn scroll_most(s: State, w: f32) -> f32 { std.f32.max(row_w(lanes(s.engine.mixer)) - w, 0.0) }
 
 /// What a turn of the wheel does: a notch eases most of a card along; a trackpad's finer steps
 /// move the cards as far as the fingers went.
@@ -486,12 +489,17 @@ priv fn meter_and_fader(s: State, target: Target, gain_db: f32, h: f32, mut v: u
                 v.rect("face", ui.Box { w: .Fixed(26.0), h: .Fixed(14.0), style: v.style(ui.Style { radius: 4.0, bg: .Some(t.text), border_w: 1.0, border: .Some(t.border), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.35 }) })
             }
         }
+        // The toolkit gives the wheel to the fader alone, so it slides the cards itself.
+        let most = scroll_most(s, v.width())
         v.on_input({ move e =>
             match e.kind {
                 .Down { clicks, .. } => if clicks >= 2 { .Send(.ResetGain { target }) } else { .Send(.Grab { target, param: .Gain, x: e.x, y: e.y, w: e.rect.w, h: FADER_SPAN }) }
                 .Move => if dragging { .Send(.DragTo { x: e.x, y: e.y, fine: e.mods.shift }) } else { .Pass }
                 .Up { .. } | .Cancel => .Send(.Release)
-                .Wheel { dy, .. } => .Send(.Wheel { target, lines: 0.0 - dy / WHEEL_LINE })
+                // Sideways, or with Shift, the wheel slides the cards instead.
+                .Wheel { dx, dy, precise } => if e.mods.shift || std.f32.abs(dx) > std.f32.abs(dy) {
+                    if most > 0.0 { .Send(wheel_scroll(if std.f32.abs(dx) > std.f32.abs(dy) { dx } else { dy }, precise, most)) } else { .Take }
+                } else { .Send(.Wheel { target, lines: 0.0 - dy / WHEEL_LINE }) }
                 _ => .Pass
             }
         })
