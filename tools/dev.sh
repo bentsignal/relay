@@ -57,6 +57,8 @@ gh release upload dev "$work/$list" --clobber
 other=dev.json; [[ "$list" != dev.json ]] || other=dev.osx.json
 gh release download dev --pattern "$other" --dir "$work" --clobber 2>/dev/null || true
 gh release view dev --json assets --jq '.assets[].name' | tr -d '\r' | { grep nupkg || true; } | while read -r name; do
-  cat "$work"/dev*.json | grep -qF "\"$name\"" || gh release delete-asset dev "$name" --yes
+  # grep reads the lists itself: piped from cat, an early match can kill cat, and with pipefail the
+  # build would be taken for unlisted and deleted.
+  grep -qF "\"$name\"" "$work"/dev*.json || gh release delete-asset dev "$name" --yes
 done
 "$py" tools/dev.py say "$work"
