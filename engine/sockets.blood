@@ -7,7 +7,7 @@ priv const SOL_SOCKET: i32 = 0xffff
 priv const SO_BROADCAST: i32 = 0x20
 priv const BUFFER_BYTES: i32 = 4 * 1024 * 1024
 
-pub layer WinSockets: net.SocketOptions needs { std.os.Libc } {
+pub layer WinSockets: net.SocketOptions needs { std.os.Libc, Winsock } {
     fn prepare(fd: std.os.Fd, use: net.SocketUse) -> bool {
         try {
             match use {
@@ -24,6 +24,20 @@ pub layer WinSockets: net.SocketOptions needs { std.os.Libc } {
             true
         } catch { std.os.Errno { .. } => false }
     }
+
+    fn bind_shared(fd: std.os.Fd, port: u16) -> bool {
+        // sockaddr_in: AF_INET, the port in network order, INADDR_ANY.
+        let addr = Vec.filled(16, 0u8)
+        addr[0] = 2
+        addr[2] = (port >> 8).to_u8()
+        addr[3] = (port & 0xff).to_u8()
+        std.os.with_win32_socket(fd.borrow(), { sock => Winsock.bind(sock, addr.view_of(), 16) == 0 }) ?? false
+    }
+}
+
+@target(os: "windows")
+pub shareable extern service Winsock {
+    fn bind(s: u64, addr: [u8], len: i32) -> i32 = "bind";
 }
 
 @target(os: "windows")

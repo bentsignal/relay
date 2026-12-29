@@ -40,10 +40,15 @@ pub enum SocketUse {
 pub shareable service SocketOptions default SocketOptions.Plain {
     /// Called on each socket before it is bound; answers whether the options took.
     fn prepare(fd: std.os.Fd, use: SocketUse) -> bool;
+    /// Binds a discovery socket to `port` on every interface, sharing the port with other programs;
+    /// false leaves it to `std.sys.Net.bind`. (On Windows that binds for exclusive use, which a port
+    /// already shared, or `SO_REUSEADDR`, refuses.)
+    fn bind_shared(fd: std.os.Fd, port: u16) -> bool;
 }
 
 pub layer SocketOptions.Plain: SocketOptions {
     fn prepare(_fd: std.os.Fd, _use: SocketUse) -> bool { false }
+    fn bind_shared(_fd: std.os.Fd, _port: u16) -> bool { false }
 }
 
 /// A device paired before, as the engine keeps it in its settings.
@@ -107,7 +112,7 @@ priv fn open_udp(port: u16, use: SocketUse) -> std.os.Fd needs { std.sys.Net, So
     let fd = std.sys.Net.socket(.V4, .Datagram)?
     errdefer std.sys.Net.close_quiet(move fd)
     let _ = SocketOptions.prepare(fd, use)
-    std.sys.Net.bind(fd, std.sys.SocketAddr.unspecified(port))?
+    if use is .Main || !SocketOptions.bind_shared(fd, port) { std.sys.Net.bind(fd, std.sys.SocketAddr.unspecified(port))? }
     std.sys.Net.set_nonblocking(fd, true)?
     fd
 }

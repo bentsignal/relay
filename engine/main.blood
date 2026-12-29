@@ -11,7 +11,7 @@ pub const VERSION: str = "0.2.0"
 priv const TASK_SLOTS: u32 = 96
 
 pub fn main() -> u8 {
-    provide { std.Unsafe } { provide { win.Api, win.Call, win.Spawn, win.Opened, Proc, codec.Native, std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { win.Api, win.Call, win.Spawn, win.Opened, Proc, codec.Native, Winsock, std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         let first = if args.len() > 0 { args[0].clone() } else { "" }
         // The installer runs the program around installs and expects it to finish at once.
@@ -38,6 +38,8 @@ pub fn main() -> u8 {
         }
         // Velopack doesn't always run the install hook, so an installed engine sees to it itself.
         if install_root().len() > 0 { set_autostart(true) }
+        // Windows' timer ticks every 15.6 ms unless asked; the network task paces sound every millisecond.
+        provide { Timing } { let _ = Timing.begin_period(1) }
         provide { FileLog(log_file(ipc.data_dir())), WinPacer, WinSockets } { run(first != "--background") }
     } }
 }
@@ -57,7 +59,7 @@ pub struct Control {
 
 pub struct Shared { pub control: std.sync.Mutex<Control>, pub hwnd: u64 }
 
-priv fn run(open_window: bool) -> u8 needs { win.Os, win.Opened, win.Spawn, Proc, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock, std.tasks.Tasks, codec.Native, std.Log, mixer.Pacer, net.SocketOptions } {
+priv fn run(open_window: bool) -> u8 needs { win.Os, win.Opened, win.Spawn, Proc, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Poll, std.tasks.Tasks, codec.Native, std.Log, mixer.Pacer, net.SocketOptions } {
     let _ = win.Api.co_initialize(0, 2)
     let hwnd = create_window()
     let token = try { ipc.new_token()? } catch { std.os.Errno { .. } => return 1 }
@@ -67,6 +69,16 @@ priv fn run(open_window: bool) -> u8 needs { win.Os, win.Opened, win.Spawn, Proc
     let cfg = Config.load(data, host_name())
     let client = usbip.find_client()
     let ids = virt_identities(usbip.mic_terminal_type())
+    // For trying two engines on one computer: only one can have the virtual devices.
+    let no_virtual = std.sys.Env.var_non_empty("RELAY_NO_VIRTUAL").is_some()
+    let svc = try { open_network(data, cfg)? } catch {
+        std.sys.IoError { .. } => {
+            std.Log.log(.Error, "network", "couldn't open the network")
+            return 1
+        }
+    }
+    let net_jobs: std.sync.Channel<NetAudioJob> = std.sync.Channel.new(64)
+    let net_stop = std.sync.Atomic.new(false)
     let s = Shared { control: std.sync.Mutex.new(Control {}), hwnd }
     let jobs: std.sync.Channel<Job> = std.sync.Channel.new(64)
     let virt_jobs: std.sync.Channel<VirtJob> = std.sync.Channel.new(16)
@@ -81,13 +93,19 @@ priv fn run(open_window: bool) -> u8 needs { win.Os, win.Opened, win.Spawn, Proc
             let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
             for _ in 0..STREAM_WORKERS { workers.push_linear(fork { stream_worker(jobs) }) }
             let mix = fork { mixer_task(graphs, mixer_stop) }
-            let devices = fork { virt_task(virt, virt_jobs, client, ids) }
+            let devices = fork { virt_or_idle(no_virtual, virt, virt_jobs, client, ids) }
             let chore = fork { chore_worker(chores, done) }
-            let work = fork { serve(s, token, file, data, cfg, jobs, virt_jobs, virt, chores, done, graphs) }
+            let netio = fork { svc.run() }
+            let netsound = fork { net_audio_task(svc, net_jobs, net_stop) }
+            let work = fork { serve(s, token, file, data, cfg, jobs, virt_jobs, virt, chores, done, graphs, svc, net_jobs) }
             if open_window { open_app() }
             messages(s, hwnd)
             s.control.with { mut c => c.quit = true }
             work.join_ok()
+            net_stop.store(true, .Relaxed)
+            netsound.join_ok()
+            svc.stop()
+            netio.join_ok()
             graphs.close()
             mixer_stop.store(true, .Relaxed)
             mix.join_ok()
@@ -103,12 +121,56 @@ priv fn run(open_window: bool) -> u8 needs { win.Os, win.Opened, win.Spawn, Proc
     std.sync.Channel.close_drain(move jobs) { move j => drop_job(move j) }
     std.sync.Channel.close_drain(move virt_jobs) { move j => drop_virt_job(move j) }
     std.sync.Channel.close_drain(move graphs) { move g => g.close() }
+    std.sync.Channel.close_drain(move net_jobs) { move j => drop_net_job(move j) }
+    svc.close()
     std.sync.Channel.release(move chores)
     std.sync.Channel.release(move done)
     std.sync.Shared.release_mutex(move virt)
     let Shared { control, .. } = move s
     let _ = control.into_inner()
     0
+}
+
+/// Opens the network service on port `RELAY_NET_PORT`, or Relay's own; on any free port when that is
+/// taken, and with a passing identity when the data folder can't keep one.
+priv fn open_network(data: str, cfg: Config) -> net.Service needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, std.Log, net.SocketOptions } fails { std.sys.IoError } {
+    let port = match std.sys.Env.var_non_empty("RELAY_NET_PORT") {
+        .Some(p) => try { std.num.parse_u64(p)?.to_u16() } catch { _ => net.DEFAULT_PORT }
+        .None => net.DEFAULT_PORT
+    }
+    let c = net.Config { data_dir: data.clone(), name: cfg.device_name.clone(), version: VERSION, port, paired: cfg.peers.clone() }
+    let n = match move (try net.Service.open(c)) {
+        .Ok(n) => n
+        .Err(_) => {
+            std.Log.log(.Error, "network", "couldn't keep this device's identity in ${data}")
+            let tmp = std.path.join(std.sys.Env.var_non_empty("TEMP") ?? ".", "relay-net")
+            net.Service.open(net.Config { data_dir: tmp, name: cfg.device_name.clone(), version: VERSION, port, paired: cfg.peers.clone() })?
+        }
+    }
+    if !cfg.network_enabled { n.set_enabled(false) }
+    // For networks where discovery can't see a device: addresses to try.
+    match std.sys.Env.var_non_empty("RELAY_PEER_HINT") {
+        .Some(hints) => for h in hints.split(",") { let _ = n.connect_addr(h.trim()) }
+        .None => {}
+    }
+    std.Log.log(.Info, "network", "listening on port ${n.port()}")
+    n
+}
+
+/// The virtual devices' task, or with `idle` one that only says there are none.
+priv fn virt_or_idle(idle: bool, ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.sync.Channel<VirtJob>, client: Option<str>, ids: Vec<usbip.Identity>) needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.Log, std.tasks.Tasks, mixer.Pacer, codec.Native } {
+    if !idle { return virt_task(ctl, jobs, client, ids) }
+    std.sync.Shared.with_mutex(ctl) { mut v => v.state = .Unsupported }
+    while !std.sync.Shared.with_mutex(ctl, { mut v => v.quit }) {
+        loop {
+            let got: Result<VirtJob, std.sync.TryRecvError> = jobs.try_recv()
+            match move got {
+                .Ok(j) => drop_virt_job(move j)
+                .Err(_) => break
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
 }
 
 /// Runs the mixer graph the engine sends until told to stop.
@@ -177,7 +239,7 @@ priv fn messages(s: Shared, hwnd: u64) needs { win.Os, std.Unsafe } {
 }
 
 /// The engine's work: the connected windows, the mixer's settings, devices and chores.
-priv fn serve(s: Shared, token: str, file: str, data: str, cfg: Config, jobs: std.sync.Channel<Job>, virt_jobs: std.sync.Channel<VirtJob>, virt: std.sync.Shared<std.sync.Mutex<VirtShared>>, chores: std.sync.Channel<Chore>, done: std.sync.Channel<ChoreDone>, graphs: std.sync.Channel<mixer.Graph<mixer.NoProcessor>>) needs { win.Os, win.Opened, std.Unsafe, std.sys.Net, std.sys.Fs, std.Log } {
+priv fn serve(s: Shared, token: str, file: str, data: str, cfg: Config, jobs: std.sync.Channel<Job>, virt_jobs: std.sync.Channel<VirtJob>, virt: std.sync.Shared<std.sync.Mutex<VirtShared>>, chores: std.sync.Channel<Chore>, done: std.sync.Channel<ChoreDone>, graphs: std.sync.Channel<mixer.Graph<mixer.NoProcessor>>, svc: net.Service, net_jobs: std.sync.Channel<NetAudioJob>) needs { win.Os, win.Opened, std.Unsafe, std.sys.Net, std.sys.Fs, std.sys.Clock, std.Log } {
     let opened: Option<Clients> = try { .Some(Clients.open(VERSION, token, file)?) } catch { std.sys.IoError { .. } => .None }
     let .Some(clients) = move opened else {
         std.Log.log(.Error, "engine", "couldn't listen for windows")
@@ -193,7 +255,8 @@ priv fn serve(s: Shared, token: str, file: str, data: str, cfg: Config, jobs: st
             .Closed { item } => item.close()
         }
     }
-    let e = Engine.new(cfg.clone(), data, move handle, jobs.sink(), virt_jobs.sink(), virt.share(), chores.sink())
+    let e = Engine.new(cfg.clone(), data, move handle, jobs.sink(), virt_jobs.sink(), virt.share(), chores.sink(), net_jobs.sink(), true)
+    e.network = svc.network()
     let last_meters = win.now()
     let last_ping = last_meters
     let last_tick = last_meters
@@ -205,15 +268,32 @@ priv fn serve(s: Shared, token: str, file: str, data: str, cfg: Config, jobs: st
         clients.poll(now, mut asked, mut hello)
         for a in asked {
             if a.msg is .Command { command } {
-                if command is .Quit { s.control.with { mut c => c.stop = true } } else { e.handle(command) }
+                if command is .Quit { s.control.with { mut c => c.stop = true } } else {
+                    e.handle(command)
+                    to_network(svc, command, e.cfg.device_name)
+                }
             }
         }
         asked.clear()
         loop {
             let got: Result<ChoreDone, std.sync.TryRecvError> = done.try_recv()
             match got {
-                .Ok(d) => e.on_chore(d)
+                .Ok(d) => {
+                    if d is .Firewall { blocked } { svc.set_firewall_blocked(blocked) }
+                    e.on_chore(d)
+                }
                 .Err(_) => break
+            }
+        }
+        for ev in svc.take_events() {
+            match ev {
+                .Changed => {
+                    let firewall = e.network.firewall_blocked
+                    e.network = svc.network()
+                    e.network.firewall_blocked = firewall
+                    e.dirty = true
+                }
+                .Core(c) => e.on_net_event(c)
             }
         }
         e.windows = clients.count()
@@ -251,6 +331,19 @@ priv fn serve(s: Shared, token: str, file: str, data: str, cfg: Config, jobs: st
     e.save()
     e.close()
     clients.close()
+}
+
+/// The commands the network service carries out.
+priv fn to_network(n: net.Service, command: proto.Command, device_name: str) needs { std.sys.Net, std.sys.Clock } {
+    match command {
+        .Connect { peer } => n.connect(peer)
+        .AcceptPeer { peer } => n.accept(peer)
+        .RejectPeer { peer } => n.reject(peer)
+        .ForgetPeer { peer } => n.forget(peer)
+        .SetDeviceName { .. } => n.set_name(device_name)
+        .SetNetworkEnabled { on } => n.set_enabled(on)
+        _ => {}
+    }
 }
 
 priv fn drop_job(move j: Job) needs { win.Os, std.Unsafe } {

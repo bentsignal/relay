@@ -10,6 +10,8 @@ pub linear enum Live {
     Device(DevicePort)
     /// A pipe handed to the virtual devices' task.
     Virtual
+    /// A pipe handed to the network sound task: from `peer`, or (`sending`) to it.
+    Network { peer: str, stream: u32, sending: bool }
 }
 
 pub fn Live.close(move l: Live) needs { win.Os, std.Unsafe } {
@@ -17,6 +19,7 @@ pub fn Live.close(move l: Live) needs { win.Os, std.Unsafe } {
         .Nothing => {}
         .Device(d) => d.close()
         .Virtual => {}
+        .Network { .. } => {}
     }
 }
 
@@ -50,6 +53,9 @@ pub linear struct Engine {
     priv virt: std.sync.Shared<std.sync.Mutex<VirtShared>>
     priv virt_seen: proto.VirtualAudioState = .Unknown
     priv chores: std.sync.Sink<Chore>
+    priv net_jobs: std.sync.Sink<NetAudioJob>
+    /// The network service is open.
+    priv net_on: bool
     priv installing: bool = false
     priv defaults_applied: bool = false
     pub network: proto.Network = proto.Network {}
@@ -79,14 +85,14 @@ pub linear struct Engine {
 /// Nanoseconds on the performance counter.
 priv fn now_ns() -> u64 needs { win.Os } { win.now().to_u64() * 100 }
 
-pub fn Engine.new(move cfg: Config, data: str, move graph: mixer.GraphHandle<mixer.NoProcessor>, move jobs: std.sync.Sink<Job>, move virt_jobs: std.sync.Sink<VirtJob>, move virt: std.sync.Shared<std.sync.Mutex<VirtShared>>, move chores: std.sync.Sink<Chore>) -> Engine needs { win.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
+pub fn Engine.new(move cfg: Config, data: str, move graph: mixer.GraphHandle<mixer.NoProcessor>, move jobs: std.sync.Sink<Job>, move virt_jobs: std.sync.Sink<VirtJob>, move virt: std.sync.Shared<std.sync.Mutex<VirtShared>>, move chores: std.sync.Sink<Chore>, move net_jobs: std.sync.Sink<NetAudioJob>, net_on: bool) -> Engine needs { win.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
     let devices = list_devices()
     if !cfg.initialized { first_run_layout(mut cfg, devices) }
     let watcher: Option<win.Watcher> = try { .Some(win.Watcher.open()?) } catch { win.Error { .. } => .None }
     let installed = installed_version()
     let now = now_ns()
     let e = Engine {
-        cfg, data: data.clone(), graph, strips: Vec.new_linear(), buses: Vec.new_linear(), devices, watcher, jobs, virt_jobs, virt, chores
+        cfg, data: data.clone(), graph, strips: Vec.new_linear(), buses: Vec.new_linear(), devices, watcher, jobs, virt_jobs, virt, chores, net_jobs, net_on
         installed: !installed.is_empty()
         next_update_check: now + 20_000_000_000
         started: now
@@ -101,7 +107,7 @@ pub fn Engine.new(move cfg: Config, data: str, move graph: mixer.GraphHandle<mix
 
 /// Stops every stream and lets go of the graph. The mixer task closes the graph itself.
 pub fn Engine.close(move e: Engine) needs { win.Os, std.Unsafe } {
-    let Engine { graph, strips, buses, watcher, jobs, virt_jobs, virt, chores, .. } = e
+    let Engine { graph, strips, buses, watcher, jobs, virt_jobs, virt, chores, net_jobs, .. } = e
     strips.drain_with { move p => { let PortRt { live, .. } = p; live.close() } }
     buses.drain_with { move p => { let PortRt { live, .. } = p; live.close() } }
     graph.close()
@@ -112,6 +118,7 @@ pub fn Engine.close(move e: Engine) needs { win.Os, std.Unsafe } {
     jobs.release()
     virt_jobs.release()
     chores.release()
+    net_jobs.release()
     std.sync.Shared.release_mutex(move virt)
 }
 
@@ -180,7 +187,14 @@ priv fn Engine.open_source(mut e: Engine, src: proto.Source, denoise: bool) -> (
                 .Err(err) => { close_virt_job(unsent(move err)); reader.close(); (mixer.Source.silence(), .Nothing, "") }
             }
         }
-        .Network { .. } => (mixer.Source.silence(), .Nothing, "")
+        .Network { peer, stream } => {
+            if !e.net_on { return (mixer.Source.silence(), .Nothing, "") }
+            let (writer, reader) = mixer.pipe(48000, 24000)
+            match move e.net_jobs.send(.Receive { peer: peer.clone(), stream, writer }) {
+                .Ok(()) => (mixer.Source.bridged(mixer.InputBridge.new(move reader, mixer.BridgeTuning.network())), .Network { peer: peer.clone(), stream, sending: false }, "")
+                .Err(err) => { drop_net_job(net_unsent(move err)); reader.close(); (mixer.Source.silence(), .Nothing, "") }
+            }
+        }
         .None => (mixer.Source.silence(), .Nothing, "")
     }
 }
@@ -195,8 +209,8 @@ priv fn from_record(move o: Opened<mixer.Source>) -> (mixer.Source, Live, str) n
     }
 }
 
-priv fn Engine.open_sink(mut e: Engine, sink: proto.Sink) -> (mixer.Sink, Live, str) needs { win.Os, std.Unsafe, std.Log } {
-    match sink {
+priv fn Engine.open_sink(mut e: Engine, bus: proto.Bus) -> (mixer.Sink, Live, str) needs { win.Os, std.Unsafe, std.Log } {
+    match bus.sink {
         .Device { key, .. } => match move open_play(e.jobs, key) {
             .Running { port, end } => (end, .Device(move port), "")
             .Failed { why } => {
@@ -212,8 +226,46 @@ priv fn Engine.open_sink(mut e: Engine, sink: proto.Sink) -> (mixer.Sink, Live, 
                 .Err(err) => { close_virt_job(unsent(move err)); writer.close(); (mixer.Sink.discard(), .Nothing, "") }
             }
         }
-        .Network { .. } => (mixer.Sink.discard(), .Nothing, "")
+        .Network { peer } => {
+            if !e.net_on { return (mixer.Sink.discard(), .Nothing, "") }
+            // The encoder runs on the mixer's clock: no drift to correct.
+            let (writer, reader) = mixer.pipe(48000, 9600)
+            match move e.net_jobs.send(.Send { peer: peer.clone(), stream: bus.id, name: bus.name.clone(), reader }) {
+                .Ok(()) => (mixer.Sink.direct(move writer), .Network { peer: peer.clone(), stream: bus.id, sending: true }, "")
+                .Err(err) => { drop_net_job(net_unsent(move err)); writer.close(); (mixer.Sink.discard(), .Nothing, "") }
+            }
+        }
         .None => (mixer.Sink.discard(), .Nothing, "")
+    }
+}
+
+/// Lets go of what feeds a port. A network port also tells the network task to stop.
+priv fn Engine.release(mut e: Engine, move l: Live) needs { win.Os, std.Unsafe } {
+    match move l {
+        .Network { peer, stream, sending } => {
+            let job: NetAudioJob = if sending { .StopSend { peer, stream } } else { .StopReceive { peer, stream } }
+            match move e.net_jobs.send(move job) {
+                .Ok(()) => {}
+                .Err(err) => drop_net_job(net_unsent(move err))
+            }
+        }
+        other => other.close()
+    }
+}
+
+priv fn net_unsent(move err: std.sync.SendError<NetAudioJob>) -> NetAudioJob {
+    match move err {
+        .Full { item } => item
+        .Closed { item } => item
+    }
+}
+
+pub fn drop_net_job(move j: NetAudioJob) {
+    match move j {
+        .Receive { writer, .. } => writer.close()
+        .Send { reader, .. } => reader.close()
+        .StopReceive { .. } => {}
+        .StopSend { .. } => {}
     }
 }
 
@@ -233,6 +285,7 @@ priv fn port_status(live: Live, missing: str, why: str) -> proto.PortStatus {
         .Nothing => if why.is_empty() { .Missing { why: missing.clone() } } else { .Error { why: why.clone() } }
         .Device(d) => if d.failed() { .Error { why: "The device stopped responding" } } else { .Running }
         .Virtual => .Running
+        .Network { .. } => .Running
     }
 }
 
@@ -242,13 +295,13 @@ priv fn Engine.build_bus(mut e: Engine, id: u32) needs { win.Os, std.Unsafe, std
     let old = take_port(mut e.buses, id)
     let rebuilding = old.is_some()
     let slot = match move old {
-        .Some(p) => { let PortRt { slot, live, .. } = p; live.close(); slot }
+        .Some(p) => { let PortRt { slot, live, .. } = p; e.release(move live); slot }
         .None => match free_slot(e.buses, mixer.MAX_BUSES) {
             .Some(s) => s
             .None => return
         }
     }
-    let (sink, live, why) = e.open_sink(bus.sink)
+    let (sink, live, why) = e.open_sink(bus)
     let status: proto.PortStatus = if bus.sink is .None { .Idle } else { port_status(live, sink_missing_text(bus.sink), why) }
     if rebuilding {
         e.send(mixer.MixerCmd<mixer.NoProcessor>.set_bus_sink(slot, sink))
@@ -265,7 +318,7 @@ priv fn Engine.build_strip(mut e: Engine, id: u32) needs { win.Os, win.Opened, s
     let old = take_port(mut e.strips, id)
     let rebuilding = old.is_some()
     let slot = match move old {
-        .Some(p) => { let PortRt { slot, live, .. } = p; live.close(); slot }
+        .Some(p) => { let PortRt { slot, live, .. } = p; e.release(move live); slot }
         .None => match free_slot(e.strips, mixer.MAX_STRIPS) {
             .Some(s) => s
             .None => return
@@ -349,7 +402,7 @@ pub fn Engine.handle(mut e: Engine, cmd: proto.Command) needs { win.Os, win.Open
             match take_port(mut e.strips, id) {
                 .Some(p) => {
                     let PortRt { slot, live, .. } = p
-                    live.close()
+                    e.release(move live)
                     e.send(mixer.MixerCmd<mixer.NoProcessor>.remove_strip(slot))
                 }
                 .None => {}
@@ -402,7 +455,7 @@ pub fn Engine.handle(mut e: Engine, cmd: proto.Command) needs { win.Os, win.Open
             e.changed()
         }
         .AddBus { sink } => {
-            let bus = e.cfg.new_bus(sink_name(sink), sink.clone())
+            let bus = e.cfg.new_bus(e.sink_display_name(sink), sink.clone())
             let id = bus.id
             e.cfg.mixer.buses.push(bus)
             e.build_bus(id)
@@ -412,7 +465,7 @@ pub fn Engine.handle(mut e: Engine, cmd: proto.Command) needs { win.Os, win.Open
             match take_port(mut e.buses, id) {
                 .Some(p) => {
                     let PortRt { slot, live, .. } = p
-                    live.close()
+                    e.release(move live)
                     e.send(mixer.MixerCmd<mixer.NoProcessor>.remove_bus(slot))
                 }
                 .None => {}
@@ -496,9 +549,15 @@ pub fn Engine.handle(mut e: Engine, cmd: proto.Command) needs { win.Os, win.Open
         }
         .SetNetworkEnabled { on } => {
             e.cfg.network_enabled = on
+            if on { e.next_firewall_check = 0 }
             e.changed()
         }
-        // The network and video come next; their commands land here until then.
+        .ForgetPeer { peer } => {
+            e.cfg.peers.retain { p => p.id != peer }
+            e.changed()
+        }
+        // Connecting, pairing and the service's settings are seen to by `serve`, which has the service;
+        // video comes next.
         _ => {}
     }
 }
@@ -622,7 +681,7 @@ pub fn Engine.tick(mut e: Engine) needs { win.Os, win.Opened, std.Unsafe, std.sy
         e.next_update_check = now + CHECK_EVERY_MS * 1_000_000
         let _ = e.chores.send(.Update { channel: e.cfg.channel, changed_channel: false })
     }
-    if e.cfg.network_enabled && now >= e.next_firewall_check {
+    if e.net_on && e.cfg.network_enabled && now >= e.next_firewall_check {
         e.next_firewall_check = now + 60_000_000_000
         let _ = e.chores.send(.CheckFirewall)
     }
@@ -650,6 +709,96 @@ pub fn Engine.on_chore(mut e: Engine, done: ChoreDone) {
     e.dirty = true
 }
 
+// ------------------------------------------------------------------ Network
+
+/// Like `sink_name`, but names a network send after the device it goes to.
+priv fn Engine.sink_display_name(e: Engine, sink: proto.Sink) -> str {
+    match sink {
+        .Network { peer } => {
+            for p in e.network.peers { if p.id == peer { return "To ${p.name}" } }
+            "Network"
+        }
+        _ => sink_name(sink)
+    }
+}
+
+priv fn Engine.peer_name(e: Engine, id: str) -> str {
+    for p in e.network.peers { if p.id == id { return p.name.clone() } }
+    ""
+}
+
+/// What the network service reported, besides a new snapshot.
+pub fn Engine.on_net_event(mut e: Engine, ev: net.Event) needs { win.Os, win.Opened, std.Unsafe, std.Log } {
+    match ev {
+        .Paired { id, name, key } => {
+            let addrs: Vec<str> = []
+            for p in e.cfg.peers { if p.id == id { addrs = p.addrs.clone() } }
+            e.cfg.peers.retain { p => p.id != id }
+            e.cfg.peers.push(net.Remembered { id: id.clone(), name: name.clone(), key: key.clone(), addrs })
+            e.changed()
+        }
+        .PeerAddrs { id, addrs } => {
+            for p in mut e.cfg.peers {
+                if p.id == id && p.addrs != addrs {
+                    p.addrs = addrs.clone()
+                    e.save_due = true
+                }
+            }
+        }
+        .Unpaired { id } => {
+            e.cfg.peers.retain { p => p.id != id }
+            e.changed()
+        }
+        .IncomingStream { peer, stream, kind, name } => {
+            if kind != .Audio { return }
+            for s in e.cfg.mixer.strips {
+                if s.source is .Network { peer: p, stream: st } { if p == peer && st == stream { return } }
+            }
+            // A new sound from another device: a strip for it, played on the first speakers.
+            let peer_name = e.peer_name(peer)
+            let base = if peer_name.is_empty() { "Network" } else { peer_name }
+            let taken = false
+            for s in e.cfg.mixer.strips { if s.name == base { taken = true } }
+            let label = if taken { "${base} ${name}" } else { base }
+            let routes: Vec<u32> = []
+            for b in e.cfg.mixer.buses {
+                if b.sink is .Device { .. } && routes.is_empty() { routes.push(b.id) }
+            }
+            let strip = e.cfg.new_strip(label, .Network { peer: peer.clone(), stream }, routes)
+            let id = strip.id
+            e.cfg.mixer.strips.push(strip)
+            e.build_strip(id)
+            e.changed()
+        }
+        _ => {}
+    }
+    e.dirty = true
+}
+
+/// Network ports run only while the link to that device is up.
+priv fn Engine.network_status(e: Engine, peer: str, receiving: Option<u32>) -> proto.PortStatus {
+    let found: Option<u64> = .None
+    for i in 0..e.network.peers.len() { if e.network.peers[i].id == peer { found = .Some(i) } }
+    let .Some(i) = found else {
+        let why = if !e.net_on { "The network isn't available" } else if e.cfg.network_enabled { "Device not found" } else { "Network is off" }
+        return .Missing { why }
+    }
+    let p = e.network.peers[i]
+    match p.state {
+        .Live => match receiving {
+            .Some(stream) => {
+                let sending = false
+                for r in p.incoming { if r.id == stream { sending = true } }
+                if sending { .Running } else { .Missing { why: "${p.name} isn't sending" } }
+            }
+            .None => .Running
+        }
+        .Degraded { why } => .Error { why: why.clone() }
+        .Lost { why } => .Error { why: "${p.name}: ${why}" }
+        _ => .Missing { why: "${p.name} isn't connected" }
+    }
+}
+
 pub fn Engine.meters(e: Engine) -> proto.Meters {
     let m = proto.Meters {}
     for s in e.cfg.mixer.strips {
@@ -669,9 +818,16 @@ pub fn Engine.state(e: Engine) -> proto.EngineState needs { win.Os } {
     let m = e.graph.meters()
     let late = std.sync.Shared.with(m) { b => b.late_cycles.load(.Relaxed) }
     std.sync.Shared.release(move m)
+    let mx = e.cfg.mixer.clone()
+    for s in mut mx.strips {
+        if s.source is .Network { peer, stream } { s.status = e.network_status(peer, .Some(stream)) }
+    }
+    for b in mut mx.buses {
+        if b.sink is .Network { peer } { b.status = e.network_status(peer, .None) }
+    }
     proto.EngineState {
         version: VERSION
-        mixer: e.cfg.mixer.clone()
+        mixer: mx
         devices: e.devices.clone()
         apps: e.apps.clone()
         virtual_audio: proto.VirtualAudio { state: virt, is_default: e.cfg.relay_default && e.defaults_applied }

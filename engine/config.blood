@@ -13,6 +13,8 @@ pub struct Config {
     pub relay_default: bool = true
     /// Set once the first-run layout has been made.
     pub initialized: bool = false
+    /// Devices paired with this one.
+    pub peers: Vec<net.Remembered> = []
 }
 
 pub fn config_file(data: str) -> str { std.path.join(data, "config.json") }
