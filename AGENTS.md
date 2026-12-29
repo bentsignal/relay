@@ -178,3 +178,6 @@ packages. The Rust version, the reference for the port, is in history (`git show
   judged as the terminal that started it: when testing, give the engine a config whose devices have no inputs.
   Without Local Network, sends to the LAN fail (`EHOSTUNREACH`) and only loopback works, so two copies on one Mac
   find each other with `RELAY_PEER_HINT=127.0.0.1:<port>`. Engineering notes are in [docs/NOTES.md](docs/NOTES.md).
+- **The Mac is the owner's own computer, and they may be at it.** A test copy never plays to its speakers or
+  headphones: give it outputs that go nowhere audible (a network output, or no device), and never `relayctl
+  play` to a real device there. A copy's sound skips the Mac's volume and mute keys.
