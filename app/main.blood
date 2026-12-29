@@ -101,7 +101,7 @@ priv fn window(p: Post, demo: str) -> u8 needs { win.Os, std.Unsafe, std.sys.Fs,
         r.set_idle_wait_ms(16)
         let on = r.next(mut s, { _, mut sh => sh.window_with(ui.app.MAIN, TITLE, WINDOW) }, { _, s, mut v => draw(s, mut v) }, { mut s, move msg, mut cmds =>
             // Here, so that the field is there when the window is drawn for the focus.
-            if msg is .StartRename { what } { s.begin_rename(what); cmds.focus(name_field()) } else { s.messages.push(msg) }
+            if msg is .StartRename { what } { s.begin_rename(what); cmds.focus(rename_field(s, what)) } else { s.messages.push(msg) }
         })
         if !on { break }
         if s.hwnd == 0 {

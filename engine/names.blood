@@ -20,7 +20,7 @@ pub fn source_name(src: proto.Source) -> str {
     match src {
         .Device { name, .. } => short_device_name(name)
         .Loopback { name, .. } => "${short_device_name(name)} (loopback)"
-        .Virtual { index } => if index == 0 { "Desktop" } else { "Relay ${index.to_u32() + 1}" }
+        .Virtual { index } => if index == 0 { "Computer sound" } else { "Computer sound ${index.to_u32() + 1}" }
         .App { process } => without_exe(process)
         .Network { .. } => "Network"
         .None => "Input"
@@ -55,8 +55,30 @@ pub fn sink_missing_text(sink: proto.Sink) -> str {
     }
 }
 
-/// The first start: the default speakers and microphone, the Desktop strip from Relay's speaker, and the
-/// Relay Mic bus that apps hear as a microphone.
+/// Where a new strip sends its sound at first: a microphone to the first virtual mic, so apps hear
+/// it and you don't hear yourself; anything else to the first output you hear. Never an output's
+/// own sound back into it.
+pub fn default_route(source: proto.Source, buses: [proto.Bus]) -> Option<u32> {
+    let mic = source is .Device { .. } | .None
+    for b in buses {
+        let fits = if mic { b.sink is .VirtualMic { .. } } else { b.sink is .Device { .. } | .None }
+        if fits && !feeds_itself(source, b.sink) { return .Some(b.id) }
+    }
+    .None
+}
+
+/// The name an older Relay gave the strip of what apps play to Relay.
+priv const OLD_DESKTOP: str = "Desktop"
+
+/// Gives things the names this version uses, where they still have the old ones.
+pub fn rename_old(mut cfg: Config) {
+    for x in mut cfg.mixer.strips {
+        if x.name == OLD_DESKTOP && x.source is .Virtual { .. } { x.name = source_name(x.source) }
+    }
+}
+
+/// The first start: the default microphone sent to Relay Mic, which apps hear as a microphone, and
+/// what apps play to Relay ("Computer sound") sent to the default speakers or headphones.
 pub fn first_run_layout(mut cfg: Config, devices: proto.Devices) {
     let out = pick_device(devices.outputs)
     let inp = pick_device(devices.inputs)
@@ -66,12 +88,12 @@ pub fn first_run_layout(mut cfg: Config, devices: proto.Devices) {
     }
     let speakers = cfg.new_bus(sink_name(speakers_sink), speakers_sink)
     let mic_bus = cfg.new_bus("Relay Mic", .VirtualMic { index: 0 })
-    let desktop = cfg.new_strip("Desktop", .Virtual { index: 0 }, [speakers.id])
+    let desktop = cfg.new_strip(source_name(.Virtual { index: 0 }), .Virtual { index: 0 }, [speakers.id])
     let mic_source: proto.Source = match inp {
         .Some(d) => .Device { key: d.key.clone(), name: d.name.clone() }
         .None => .None
     }
-    let mic = cfg.new_strip("Mic", mic_source, [mic_bus.id])
+    let mic = cfg.new_strip(if mic_source is .Device { .. } { source_name(mic_source) } else { "Microphone" }, mic_source, [mic_bus.id])
     mic.effects.eq_enabled = false
     cfg.mixer.buses = [speakers, mic_bus]
     cfg.mixer.strips = [mic, desktop]
@@ -95,6 +117,25 @@ test "device names lose what is in brackets" {
     assert source_missing_text(.App { process: "Discord.exe" }) == "Discord isn't running"
 }
 
+test "a new microphone goes to the virtual mic, other sound to what you hear" {
+    let buses = [
+        proto.Bus { id: 1, name: "Speakers", sink: .Device { key: "spk", name: "Speakers" } }
+        proto.Bus { id: 2, name: "Relay Mic", sink: .VirtualMic { index: 0 } }
+        proto.Bus { id: 3, name: "Headphones", sink: .Device { key: "hp", name: "Headphones" } }
+    ]
+    assert default_route(.Device { key: "m", name: "Mic" }, buses) == .Some(2)
+    assert default_route(.App { process: "a.exe" }, buses) == .Some(1)
+    assert default_route(.Loopback { key: "spk", name: "Speakers" }, buses) == .Some(3)
+    assert default_route(.Device { key: "m", name: "Mic" }, [buses[0].clone()]) == .None
+}
+
+test "an old Desktop strip is called Computer sound" {
+    let cfg = Config {}
+    cfg.mixer.strips = [proto.Strip { id: 1, name: "Desktop", source: .Virtual { index: 0 } }, proto.Strip { id: 2, name: "Desktop", source: .App { process: "a.exe" } }]
+    rename_old(mut cfg)
+    assert cfg.mixer.strips[0].name == "Computer sound" && cfg.mixer.strips[1].name == "Desktop"
+}
+
 test "the first start routes the mic to Relay Mic and the desktop to the speakers" {
     let devices = proto.Devices {
         inputs: [proto.DeviceInfo { key: "mic", name: "Microphone (USB)", is_default: true }]
@@ -107,7 +148,8 @@ test "the first start routes the mic to Relay Mic and the desktop to the speaker
     first_run_layout(mut cfg, devices)
     assert cfg.initialized && cfg.mixer.buses.len() == 2 && cfg.mixer.strips.len() == 2
     assert cfg.mixer.buses[0].sink == .Device { key: "hdmi", name: "Speakers (HDMI)" } && cfg.mixer.buses[0].name == "Speakers"
-    assert cfg.mixer.strips[0].source == .Device { key: "mic", name: "Microphone (USB)" }
+    assert cfg.mixer.strips[0].source == .Device { key: "mic", name: "Microphone (USB)" } && cfg.mixer.strips[0].name == "Microphone"
+    assert cfg.mixer.strips[1].name == "Computer sound"
     assert cfg.mixer.strips[0].routes == [cfg.mixer.buses[1].id]
     assert cfg.mixer.strips[1].routes == [cfg.mixer.buses[0].id]
 }
