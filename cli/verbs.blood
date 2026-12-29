@@ -47,7 +47,10 @@ pub fn video(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Clock, std.sy
         out_line("Opened the viewer of stream ${stream} from \"${p.name}\".")
     } else if what == "camera" {
         let on = on_off(a.word(4), true)?
-        s.change(.SetVideoCamera { peer: peer.clone(), stream, on }, "the Relay Camera changed", { n => match receiving(n, peer, stream) { .Some(r) => r.as_camera == on, .None => false } })?
+        let .Some(r) = receiving(e, peer, stream) else {
+            fail Failed { why: "Stream ${stream} from \"${p.name}\" isn't open here. Open it first: relayctl video watch ${p.id} ${stream}", code: 2 }
+        }
+        if r.as_camera != on { s.change(.SetVideoCamera { peer: peer.clone(), stream, on }, "the Relay Camera changed", { n => match receiving(n, peer, stream) { .Some(r) => r.as_camera == on, .None => false } })? }
         out_line("Stream ${stream} from \"${p.name}\" is ${if on { "now" } else { "no longer" }} the Relay Camera.")
     } else {
         fail Failed { why: "relayctl video doesn't know \"${what}\". See relayctl help video.", code: 2 }
@@ -140,14 +143,20 @@ pub fn virtual(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Clock, std.
     let what = std.text.ascii_lower_str(a.word(1))
     if what.is_empty() || what == "status" { out_line("Relay's audio devices: ${virtual_text(s.state.virtual_audio)}"); return }
     if what == "install" {
+        let errors = s.errors
         s.command(.InstallVirtualAudio)
         let _ = s.next_state(3000)
-        s.linger(150)
+        // A missing setup fails at once; give it a moment to say so.
+        s.linger(1500)
+        if s.errors > errors { fail Failed { why: "Relay couldn't install its audio devices." } }
         out_line("Windows asks for permission on this computer's screen; the devices are installed once someone allows it.")
         return
     }
     if what == "default" {
         let on = on_off(a.word(2), true)?
+        if !(s.state.virtual_audio.state is .Ready) {
+            fail Failed { why: "Relay's audio devices are ${virtual_text(s.state.virtual_audio)}, so Windows can't use them." }
+        }
         s.command(.MakeRelayDefault { on })
         let _ = s.next_state(3000)
         s.linger(150)
@@ -162,7 +171,7 @@ pub fn send_json(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Clock, st
     let text = a.rest(1).trim()
     if text.is_empty() { fail Failed { why: "Say the command as JSON, like relayctl send '{\"SetStripMute\":{\"id\":1,\"mute\":true}}'.", code: 2 } }
     let c = try { std.json.decode<proto.Command>(text)? } catch {
-        std.json.Bad { .. } => fail Failed { why: "That isn't a command Relay knows: ${text}. The commands are in proto/proto.blood, enum Command.", code: 2 }
+        b => fail Failed { why: "That isn't a command Relay knows (${b.format()}). The commands are in proto/proto.blood, enum Command.", code: 2 }
     }
     let errors = s.errors
     s.command(c)

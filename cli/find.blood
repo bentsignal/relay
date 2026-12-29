@@ -29,6 +29,7 @@ pub fn pick(typed: str, ids: [u64], keys: [str], names: [str], what: str) -> u64
     let all: Vec<str> = []
     for i in 0..names.len() { all.push(if i < ids.len() { "${ids[i]} \"${names[i]}\"" } else { "\"${names[i]}\"" }) }
     let there = if all.is_empty() { "There are none." } else { "There are: ${std.text.join(all, ", ")}." }
+    if want.trim().is_empty() { fail Failed { why: "Say which ${what}. ${there}", code: 2 } }
     if exact.len() + near.len() > 1 { fail Failed { why: "\"${typed}\" could be more than one ${what}; use the id. ${there}", code: 2 } }
     fail Failed { why: "There is no ${what} \"${typed}\". ${there}", code: 2 }
 }

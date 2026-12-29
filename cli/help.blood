@@ -63,7 +63,7 @@ priv const NETWORK: str = "Other computers (Relay on the same network):
   relayctl network name <name>        what others call this device
   relayctl network connect|accept|reject|forget <device>
   relayctl network fix-firewall       asks Windows to let Relay through (someone must allow it)
-  Video:
+Video:
   relayctl video                      screens, windows and cameras, and what is sent and received
   relayctl video send <source> <device> [--audio]     relayctl video stop <id>
   relayctl video watch <device> <stream>              relayctl video camera <device> <stream> on|off

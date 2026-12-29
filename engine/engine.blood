@@ -569,8 +569,12 @@ pub fn Engine.handle(mut e: Engine, cmd: proto.Command) needs { video.Os, win.Op
             }
             e.watch_video(peer, stream, name)
         }
+        .SetVideoCamera { peer, stream, on } => {
+            for r in e.receiving.view_linear() {
+                if r.peer == peer && r.stream == stream { std.sync.Shared.with(r.ctl) { c => c.viewer.ask_camera(on) } }
+            }
+        }
         // Connecting, pairing and the service's settings are seen to by `serve`, which has the service.
-        // The viewer's own button makes it the Relay Camera.
         _ => {}
     }
 }
