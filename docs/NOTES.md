@@ -10,6 +10,27 @@ Things that aren't obvious from the code.
 - The engine sets Relay's endpoints to full volume with effects off. Relay's faders control the level.
 - New USB audio devices become the Windows default when they appear. The first-run layout is chosen before the virtual devices attach, so it picks the real hardware.
 
+## macOS virtual audio
+
+- `RelayAudio.driver` goes in `/Library/Audio/Plug-Ins/HAL`, and Core Audio's server loads it when it
+  starts (`launchctl kickstart -k system/com.apple.audio.coreaudiod`), which needs an administrator.
+  The window's Install button does both behind one password prompt (`osascript ... with administrator
+  privileges`).
+- Both devices run at 48 kHz stereo float on a shared timeline; the zero timestamp period is 16384
+  frames. The engine keeps 768 frames queued toward Relay's microphone.
+
+## macOS permissions
+
+- **Microphone.** Core Audio checks it when an IOProc is made on any device that records, even when
+  only playing to it (an audio interface such as a Scarlett), and blocks until the user answers the
+  prompt. Inside Relay.app the engine asks first through AVFoundation, without waiting, and shows
+  "Waiting for permission to use the microphone" meanwhile. A program run from a terminal has the
+  terminal's permission.
+- **Local network.** Without it, sends to the LAN fail with `EHOSTUNREACH` (loopback still works),
+  while receiving works, so other devices are seen but can't see this Mac. The engine notices on its
+  beacons and the window says where to turn it on. Unsigned programs started from a terminal are
+  refused too, so two engines on one Mac talk over `RELAY_PEER_HINT=127.0.0.1:PORT`.
+
 ## Network
 
 - Windows often puts the LAN in the **Public** firewall profile. The firewall rule covers every profile; pairing still needs an explicit Allow.
