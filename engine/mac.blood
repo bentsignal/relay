@@ -98,9 +98,11 @@ pub layer MacSockets: net.SocketOptions needs { std.os.Libc } {
     fn prepare(fd: std.os.Fd, use: net.SocketUse) -> bool {
         try {
             match use {
+                // Beacons go out of the main socket, to broadcast addresses among others.
                 .Main => {
                     std.os.set_option(fd, MAC_SOL_SOCKET, MAC_RCVBUF, BUFFER_BYTES)?
                     std.os.set_option(fd, MAC_SOL_SOCKET, MAC_SNDBUF, BUFFER_BYTES)?
+                    std.os.set_option(fd, MAC_SOL_SOCKET, MAC_BROADCAST, 1)?
                 }
                 .Beacon => {
                     std.os.set_option(fd, MAC_SOL_SOCKET, MAC_REUSEADDR, 1)?

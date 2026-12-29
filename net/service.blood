@@ -13,6 +13,8 @@
 namespace net
 
 pub const DEFAULT_PORT: u16 = 47800
+/// What the window says when macOS keeps Relay off the local network.
+pub const LOCAL_NETWORK_OFF: str = "This Mac doesn't let Relay use the local network. Turn Relay on in System Settings > Privacy & Security > Local Network."
 /// The I/O loop wakes at least this often to run timers.
 priv const IO_WAIT: u64 = 5 * MS
 /// Video goes out in bursts of this many datagrams, one burst a millisecond (about 37 MB/s), so a
@@ -171,17 +173,23 @@ pub fn Service.close(move s: Service) needs { std.sys.Net } {
     let _ = state.into_inner()
 }
 
-/// Sends datagrams on `fd`, waiting briefly when its buffer is full.
-priv fn send_all(fd: std.os.Fd, move out: Vec<Packet>) needs { std.sys.Net, std.sys.Clock } {
+/// Sends datagrams on `fd`, waiting briefly when its buffer is full. True when the system wouldn't
+/// reach the network at all: macOS answers EHOSTUNREACH when its Local Network setting is off.
+priv fn send_all(fd: std.os.Fd, move out: Vec<Packet>) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let refused = false
     for p in out {
         for _ in 0..50 {
             let full = try { let _ = std.sys.Net.send_to(fd, p.to, p.data)?; false } catch {
-                std.sys.IoError { kind, .. } => kind is .WouldBlock
+                std.sys.IoError { kind, .. } => {
+                    if std.os.target() is .MacOs && kind is .Other { code: 65 } { refused = true }
+                    kind is .WouldBlock
+                }
             }
             if !full { break }
             std.sys.Clock.sleep(std.time.nanos(200000))
         }
     }
+    refused
 }
 
 /// Everything waiting on one socket, up to `most` datagrams.
@@ -258,11 +266,20 @@ priv fn Service.step(s: Service, mut buf: std.bytes.Bytes) -> (bool, bool) needs
         let video = if st.quit { [] } else { st.next_burst() }
         (st.quit, std.mem.take(mut st.core.out), video, std.mem.take(mut st.disc.beacon_out), std.mem.take(mut st.disc.mdns_out))
     }
-    send_all(s.sock, move out)
-    send_all(s.sock, move video)
-    // Beacons go out of the session socket, so they work when the beacon port is taken.
-    send_all(s.sock, move beacon_out)
-    if s.mdns_ok { send_all(s.mdns, move mdns_out) } else { send_all(s.sock, move mdns_out) }
+    let _ = send_all(s.sock, move out)
+    let _ = send_all(s.sock, move video)
+    // Beacons go out of the session socket, so they work when the beacon port is taken. They go to
+    // Relay's multicast group first, which says whether this program may use the network.
+    if !beacon_out.is_empty() {
+        let refused = send_all(s.sock, move beacon_out)
+        s.state.with { mut st =>
+            if st.core.local_network_off != refused {
+                st.core.local_network_off = refused
+                st.core.changed = true
+            }
+        }
+    }
+    let _ = if s.mdns_ok { send_all(s.mdns, move mdns_out) } else { send_all(s.sock, move mdns_out) }
     let more = s.state.with { mut st => st.paced_at < st.paced.len() }
     (quit, more)
 }
@@ -275,7 +292,7 @@ priv fn Service.now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
 /// Sends whatever the core queued, from the calling thread.
 priv fn Service.flush(s: Service) needs { std.sys.Net, std.sys.Clock } {
     let out = s.state.with { mut st => std.mem.take(mut st.core.out) }
-    send_all(s.sock, move out)
+    let _ = send_all(s.sock, move out)
 }
 
 pub fn Service.id(s: Service) -> str { s.state.with { mut st => st.core.me.id.clone() } }
