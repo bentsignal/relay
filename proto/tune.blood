@@ -1,0 +1,80 @@
+/// The guided microphone setup and the level check, as the engine runs them and the window shows
+/// them. Every step is a `Command`, so the window and the command line run them the same way.
+namespace proto
+
+/// One of the setup's takes: the room alone, a normal voice, a loud one.
+@derive(Copy, Eq, std.Json) pub enum Take { Room, Normal, Loud }
+
+/// An answer to "How does it sound?".
+@derive(Copy, Eq, std.Json) pub enum Answer { TooQuiet, Good, TooLoud }
+
+/// A strip or a bus, for commands that work on either.
+@derive(Copy, Eq, std.Json) pub enum Part { Strip { id: u32 }, Bus { id: u32 } }
+
+@derive(Eq, std.Json)
+pub enum TuneStep {
+    /// Not running.
+    Off
+    /// Waiting for the next take to be started.
+    Ready
+    /// Listening; `done` goes from 0 to 1.
+    Listening { take: Take, done: f32 }
+    /// The takes were heard and the settings made.
+    Applied
+    Recording { done: f32 }
+    Playing { done: f32 }
+    /// Played back; waiting for "How does it sound?".
+    Asking
+    Finished
+    Failed { why: str }
+}
+
+@derive(Eq, std.Json)
+pub struct MicSetup {
+    /// The strip being set up; 0 when none.
+    pub strip: u32 = 0
+    pub step: TuneStep = .Off
+    pub room: Option<dsp.Measure> = .None
+    pub normal: Option<dsp.Measure> = .None
+    pub loud: Option<dsp.Measure> = .None
+    /// The level coming in now, in dBFS, while listening or recording.
+    pub level_db: f32 = -120.0
+    /// What the setup changed, a sentence each.
+    pub changes: Vec<str> = []
+    /// Undo can put back everything as it was before the setup.
+    pub can_undo: bool = false
+    /// Windows' level for the microphone, 0 to 100; -1 when Windows has none for it.
+    pub windows_level: f32 = -1.0
+    /// The last recording, as it came in, as a WAV file.
+    pub recording: str = ""
+}
+
+/// One place a sound's volume is set on its way out, in the level check.
+@derive(Eq, std.Json)
+pub struct LevelStage {
+    /// What it is, in plain words: "Windows' volume for Relay's speakers".
+    pub what: str
+    /// Where it is set now: "30 %", "-20.0 dB", "Muted".
+    pub value: str
+    pub ok: bool = true
+    /// What is off and what Fix sets it to; or a tip.
+    pub advice: str = ""
+    /// The sound it belongs to, such as an input's name; "" for the output's own stages.
+    pub group: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct LevelCheck {
+    /// The output checked; 0 when no check is open.
+    pub bus: u32 = 0
+    pub stages: Vec<LevelStage> = []
+    /// One line: all is well, or how many things are off.
+    pub summary: str = ""
+    /// How many things Fix would change.
+    pub fixes: u32 = 0
+    /// What the last Fix or answer did.
+    pub done: str = ""
+    /// The test sound is playing.
+    pub playing: bool = false
+    pub can_undo: bool = false
+}

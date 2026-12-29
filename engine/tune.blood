@@ -1,0 +1,552 @@
+/// The guided microphone setup and the level check, on the engine's side. They listen to a device
+/// directly, ahead of the mixer, so they hear the sound as Windows hands it over; and they play
+/// sounds through a strip of their own, in the mixer's last slot, routed to one output.
+namespace engine
+
+/// The mixer slot the engine plays its own sounds in. Strips the user adds never take it.
+pub const TUNE_SLOT: u64 = 63
+/// The start of a stream is left out: devices often click or ramp up.
+priv const SETTLE_S: f32 = 0.15
+/// How often the window hears of progress, in ns.
+priv const PROGRESS_NS: u64 = 100_000_000
+
+/// A device being listened to.
+priv linear struct Ear {
+    port: DevicePort
+    reader: mixer.PipeReader
+    rate: u32
+    analyzer: dsp.Analyzer
+    started: u64
+    seconds: f32
+    /// The take being heard; none while recording.
+    take: Option<proto.Take>
+    kept: Vec<f32> = []
+    /// Samples still to leave out.
+    skip: u64
+    /// Frames heard.
+    heard: u64 = 0
+}
+
+priv fn close_ear(move ear: Ear) needs { video.Os, std.Unsafe } {
+    let Ear { port, reader, .. } = ear
+    reader.close()
+    port.close()
+}
+
+/// How a microphone was before the setup changed it.
+priv struct MicBefore { strip: u32, gain_db: f32, effects: proto.Effects, key: str, windows_db: Option<f32> }
+
+/// What the level check changed, to put back.
+priv enum Undo {
+    StripGain { id: u32, db: f32 }
+    StripMute { id: u32, mute: bool }
+    BusGain { id: u32, db: f32 }
+    BusMute { id: u32, mute: bool }
+    DeviceDb { key: str, db: f32, muted: bool }
+    App { key: str, process: str, scalar: f32 }
+}
+
+/// What a playing sound is.
+@derive(Copy, Eq) priv enum Playing { Nothing, Recording, TestSound, File }
+
+pub linear struct Tuner {
+    pub mic: proto.MicSetup = proto.MicSetup {}
+    pub levels: proto.LevelCheck = proto.LevelCheck {}
+    pub ear: Option<Ear> = .None
+    /// The last recording at the mixer's rate, as it will be played: noise suppressed when the strip has it.
+    pub heard: Vec<f32> = []
+    pub before: Option<MicBefore> = .None
+    pub undo: Vec<Undo> = []
+    pub playing: Playing = .Nothing
+    pub play_start: u64 = 0
+    pub play_end: u64 = 0
+    pub next_news: u64 = 0
+}
+
+pub fn Tuner.close(move t: Tuner) needs { video.Os, std.Unsafe } {
+    let Tuner { ear, .. } = t
+    match move ear {
+        .Some(x) => close_ear(move x)
+        .None => {}
+    }
+}
+
+/// Opens a stream that hands the engine the device's sound as it comes.
+priv fn open_ear(jobs: std.sync.Sink<Job>, kind: win.Kind, key: str) -> Opened<mixer.PipeReader> needs { win.Os, std.Unsafe } {
+    let opened: Result<win.Stream, str> = try { .Ok(win.Stream.open(kind, key, false)?) } catch {
+        win.Error { what, hr } => .Err("couldn't ${what} (0x${std.text.fmt_hex_u64(hr.to_u64(), 8)})")
+    }
+    let stream = match opened {
+        .Ok(s) => s
+        .Err(why) => return .Failed { why }
+    }
+    let rate = stream.rate
+    // Two seconds of room: the engine reads it every few milliseconds.
+    let (writer, reader) = mixer.pipe(rate, rate.to_u64() * 2)
+    let port = std.sync.Shared.new(PortCtl { stream, denoise: std.sync.Atomic.new(false), done: std.sync.Atomic.new(false) })
+    let job: Job = .Record { port: port.share(), writer }
+    match move jobs.send(move job) {
+        .Ok(()) => {}
+        .Err(e) => {
+            reader.close()
+            discard_job(unsent(move e))
+            release_port(move port)
+            return .Failed { why: "the engine is stopping" }
+        }
+    }
+    .Running { port: DevicePort { port }, end: reader }
+}
+
+priv fn percent_of(scalar: f32) -> str { "${std.text.fmt_f32_fixed(std.f32.round(scalar * 100.0), 0)} %" }
+
+// ------------------------------------------------------------------ Commands
+
+/// The setup's and the level check's commands.
+pub fn Engine.tune_command(mut e: Engine, cmd: proto.Command) needs { video.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
+    match cmd {
+        .StartMicSetup { strip } => e.mic_start(strip)
+        .MicListen { take, seconds } => e.mic_listen(.Some(take), seconds)
+        .MicRecord { seconds } => e.mic_listen(.None, seconds)
+        .MicApply => e.mic_apply()
+        .MicReplay => e.mic_play()
+        .MicAnswer { answer } => e.mic_answer(answer)
+        .MicUndo => e.mic_undo()
+        .EndMicSetup => {
+            e.stop_ear()
+            e.stop_playing()
+            e.tuner.mic = proto.MicSetup {}
+            e.tuner.before = .None
+        }
+        .CheckLevels { bus } => e.levels_check(bus)
+        .FixLevels { bus } => e.levels_fix(bus)
+        .PlayTestSound { bus } => e.play_test(bus)
+        .LevelAnswer { bus, answer } => e.levels_answer(bus, answer)
+        .UndoLevels => e.levels_undo()
+        .EndLevelCheck => {
+            if e.tuner.playing == .TestSound { e.stop_playing() }
+            e.tuner.levels = proto.LevelCheck {}
+            e.tuner.undo.clear()
+        }
+        .SetDeviceVolume { key, percent } => {
+            let ok = try { win.set_volume_scalar(key, percent / 100.0)?; true } catch { win.Error { .. } => false }
+            if !ok { e.notice("Couldn't set that device's volume.", true) }
+            if e.tuner.levels.bus != 0 { e.levels_check(e.tuner.levels.bus) }
+        }
+        .PlayFile { bus, path } => e.play_file(bus, path)
+        .SetEqPreset { part, preset } => e.set_preset(part, preset)
+        _ => return
+    }
+    e.dirty = true
+}
+
+pub fn Engine.strip_at(e: Engine, id: u32) -> Option<u64> {
+    for i in 0..e.cfg.mixer.strips.len() { if e.cfg.mixer.strips[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Engine.bus_at(e: Engine, id: u32) -> Option<u64> {
+    for i in 0..e.cfg.mixer.buses.len() { if e.cfg.mixer.buses[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The mixer slot of bus `id`.
+priv fn Engine.bus_slot(e: Engine, id: u32) -> Option<u64> {
+    for p in e.buses.view_linear() { if p.id == id { return .Some(p.slot) } }
+    .None
+}
+
+priv fn Engine.set_preset(mut e: Engine, part: proto.Part, preset: str) needs { video.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
+    let .Some(bands) = dsp.eq_preset(preset) else {
+        e.notice("There is no EQ preset called ${preset}.", true)
+        return
+    }
+    match part {
+        .Strip { id } => if e.strip_at(id) is .Some(i) {
+            let fx = e.cfg.mixer.strips[i].effects.clone()
+            fx.eq = bands
+            fx.eq_enabled = preset != "Flat" || fx.eq_enabled
+            e.handle(.SetStripEffects { id, effects: fx })
+        }
+        .Bus { id } => if e.bus_at(id) is .Some(i) {
+            let fx = e.cfg.mixer.buses[i].effects.clone()
+            fx.eq = bands
+            fx.eq_enabled = preset != "Flat" || fx.eq_enabled
+            e.handle(.SetBusEffects { id, effects: fx })
+        }
+    }
+}
+
+// ------------------------------------------------------------------ The microphone setup
+
+/// The kind of stream that hears strip `id`'s source, and its device.
+priv fn Engine.ear_of(e: Engine, id: u32) -> Option<(win.Kind, str)> {
+    let .Some(i) = e.strip_at(id) else { return .None }
+    match e.cfg.mixer.strips[i].source {
+        .Device { key, .. } => .Some((.Capture, key.clone()))
+        .Loopback { key, .. } => .Some((.Loopback, key.clone()))
+        _ => .None
+    }
+}
+
+/// Windows' level for the microphone strip `id` has, when it has one.
+priv fn Engine.mic_device(e: Engine, id: u32) -> Option<(str, win.Volume)> needs { video.Os, std.Unsafe } {
+    let .Some(i) = e.strip_at(id) else { return .None }
+    match e.cfg.mixer.strips[i].source {
+        .Device { key, .. } => match try win.device_volume(key) {
+            .Ok(v) => .Some((key.clone(), v))
+            .Err(_) => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn Engine.mic_failed(mut e: Engine, why: str) needs { video.Os, std.Unsafe } {
+    e.stop_ear()
+    e.tuner.mic.step = .Failed { why: why.clone() }
+}
+
+priv fn Engine.mic_start(mut e: Engine, strip: u32) needs { video.Os, std.Unsafe } {
+    e.stop_ear()
+    e.stop_playing()
+    e.tuner.heard.clear()
+    e.tuner.before = .None
+    e.tuner.mic = proto.MicSetup { strip, step: .Ready }
+    if e.strip_at(strip).is_none() { return e.mic_failed("There is no input with that number.") }
+    if e.ear_of(strip).is_none() { return e.mic_failed("The setup works on a microphone or another sound device. Choose one for this input first.") }
+    if e.mic_device(strip) is .Some((_, v)) { e.tuner.mic.windows_level = std.f32.round(v.scalar * 100.0) }
+}
+
+priv fn Engine.mic_listen(mut e: Engine, take: Option<proto.Take>, seconds: f32) needs { video.Os, win.Opened, std.Unsafe } {
+    let strip = e.tuner.mic.strip
+    if strip == 0 { return e.mic_failed("Start the setup first.") }
+    e.stop_ear()
+    e.stop_playing()
+    let .Some((kind, key)) = e.ear_of(strip) else { return e.mic_failed("This input has no microphone to listen to.") }
+    match move open_ear(e.jobs, kind, key) {
+        .Running { port, end } => {
+            let rate = end.rate()
+            let s = std.f32.clamp(seconds, 1.0, 30.0)
+            let ear = Ear { port, reader: end, rate, analyzer: dsp.Analyzer.new(rate), started: now_ns(), seconds: s, take, skip: (SETTLE_S * rate.to_f32()).to_u64() * 2 }
+            e.keep_ear(move ear)
+            e.tuner.mic.level_db = -120.0
+            e.tuner.mic.step = match take {
+                .Some(t) => .Listening { take: t, done: 0.0 }
+                .None => .Recording { done: 0.0 }
+            }
+        }
+        .Failed { why } => e.mic_failed("Couldn't listen to the microphone: ${why}.")
+    }
+}
+
+/// Holds on to `ear`, closing any it replaces.
+priv fn Engine.keep_ear(mut e: Engine, move ear: Ear) needs { video.Os, std.Unsafe } {
+    let old = std.mem.replace(mut e.tuner.ear, .Some(move ear))
+    match move old {
+        .Some(x) => close_ear(move x)
+        .None => {}
+    }
+}
+
+priv fn Engine.stop_ear(mut e: Engine) needs { video.Os, std.Unsafe } {
+    let ear = std.mem.replace(mut e.tuner.ear, .None)
+    match move ear {
+        .Some(x) => close_ear(move x)
+        .None => {}
+    }
+}
+
+/// Runs every few milliseconds: reads what is being listened to and moves playing sounds along.
+pub fn Engine.tune_poll(mut e: Engine) needs { video.Os, std.Unsafe, std.sys.Fs, std.Log, codec.Native } {
+    if e.tuner.ear.is_none() && e.tuner.playing == .Nothing { return }
+    let now = now_ns()
+    let news = now >= e.tuner.next_news
+    if news { e.tuner.next_news = now + PROGRESS_NS }
+    let ear = std.mem.replace(mut e.tuner.ear, .None)
+    match move ear {
+        .Some(x) => e.hear(move x, now, news)
+        .None => {}
+    }
+    if e.tuner.playing != .Nothing {
+        let total = std.num.max(e.tuner.play_end - e.tuner.play_start, 1)
+        // Playing may have started after `now` was read.
+        let gone = if now > e.tuner.play_start { now - e.tuner.play_start } else { 0 }
+        let done = std.f32.clamp(gone.to_f32() / total.to_f32(), 0.0, 1.0)
+        if e.tuner.playing == .Recording && news { e.tuner.mic.step = .Playing { done }; e.dirty = true }
+        if now >= e.tuner.play_end {
+            let what = e.tuner.playing
+            e.stop_playing()
+            if what == .Recording { e.tuner.mic.step = .Asking }
+            e.dirty = true
+        }
+    }
+}
+
+/// Takes in what the ear heard; finishes the take when its time is up.
+priv fn Engine.hear(mut e: Engine, move ear: Ear, now: u64, news: bool) needs { video.Os, std.Unsafe, std.sys.Fs, std.Log, codec.Native } {
+    let frames = ear.reader.fill_frames()
+    if frames > 0 {
+        let buf: Vec<f32> = Vec.filled(frames * 2, 0.0)
+        let got = ear.reader.read_interleaved(mut buf) * 2
+        let from = std.num.min(ear.skip, got)
+        ear.skip -= from
+        if got > from {
+            ear.analyzer.push_interleaved(buf[from..got], 2)
+            ear.heard += (got - from) / 2
+            if ear.take.is_none() { for x in buf[from..got] { ear.kept.push(x) } }
+        }
+    }
+    let since = if now > ear.started { now - ear.started } else { 0 }
+    let elapsed = since.to_f32() / 1e9 - SETTLE_S
+    let done = std.f32.clamp(elapsed / ear.seconds, 0.0, 1.0)
+    if news {
+        e.tuner.mic.level_db = ear.analyzer.level_db()
+        e.tuner.mic.step = match ear.take {
+            .Some(t) => .Listening { take: t, done }
+            .None => .Recording { done }
+        }
+        e.dirty = true
+    }
+    if ear.port.failed() {
+        close_ear(move ear)
+        return e.mic_failed("The microphone stopped sending sound. Is it still plugged in?")
+    }
+    if done < 1.0 {
+        e.keep_ear(move ear)
+        return
+    }
+    // A loopback hears nothing at all while nothing plays: that time was silence.
+    let want = (ear.seconds * ear.rate.to_f32()).to_u64()
+    if ear.heard < want {
+        let gap: Vec<f32> = Vec.filled((want - ear.heard) * 2, 0.0)
+        ear.analyzer.push_interleaved(gap, 2)
+    }
+    let m = ear.analyzer.finish()
+    let take = ear.take
+    let rate = ear.rate
+    let kept = std.mem.take(mut ear.kept)
+    close_ear(move ear)
+    e.tuner.mic.level_db = -120.0
+    e.dirty = true
+    match take {
+        .Some(t) => {
+            match t {
+                .Room => e.tuner.mic.room = .Some(m)
+                .Normal => e.tuner.mic.normal = .Some(m)
+                .Loud => e.tuner.mic.loud = .Some(m)
+            }
+            e.tuner.mic.step = .Ready
+        }
+        .None => {
+            e.keep_recording(kept, rate)
+            e.mic_play()
+        }
+    }
+}
+
+/// Keeps a recording to play, and saves it as it came in.
+priv fn Engine.keep_recording(mut e: Engine, kept: [f32], rate: u32) needs { std.sys.Fs, std.Log, codec.Native } {
+    let path = std.path.join(e.data, "mic-recording.wav")
+    let saved = try { std.sys.Fs.write(path, dsp.wav_encode(kept, 2, rate))?; true } catch { std.sys.IoError { .. } => false }
+    e.tuner.mic.recording = if saved { path } else { "" }
+    let heard = dsp.to_stereo(kept, 2, rate, dsp.ENGINE_RATE)
+    // Noise suppression runs before the mixer, so the recording gets it here.
+    let denoise = match e.strip_at(e.tuner.mic.strip) {
+        .Some(i) => e.cfg.mixer.strips[i].effects.denoise
+        .None => false
+    }
+    if denoise {
+        let c = Cleaner.new()
+        c.process(mut heard)
+        c.close()
+    }
+    e.tuner.heard = heard
+}
+
+/// The first output that plays on real speakers or headphones.
+priv fn Engine.listen_bus(e: Engine) -> Option<u32> {
+    for b in e.cfg.mixer.buses {
+        if b.sink is .Device { .. } { return .Some(b.id) }
+    }
+    .None
+}
+
+/// Plays the recording through the strip's effects and gain, on the speakers.
+priv fn Engine.mic_play(mut e: Engine) needs { video.Os, std.Unsafe, std.Log } {
+    let .Some(i) = e.strip_at(e.tuner.mic.strip) else { return e.mic_failed("The input went away.") }
+    if e.tuner.heard.is_empty() { return e.mic_failed("Record something first.") }
+    let .Some(bus) = e.listen_bus() else { return e.mic_failed("Relay has no speakers or headphones to play it on. Add an output for them first.") }
+    let s = e.cfg.mixer.strips[i].clone()
+    let fx = s.effects.clone()
+    fx.denoise = false
+    if e.play_clip(e.tuner.heard.clone(), s.gain_db, fx, bus, .Recording) { e.tuner.mic.step = .Playing { done: 0.0 } }
+}
+
+/// Starts `data` (stereo at the mixer's rate) on the engine's own strip, into `bus`.
+priv fn Engine.play_clip(mut e: Engine, move data: Vec<f32>, gain_db: f32, fx: proto.Effects, bus: u32, what: Playing) -> bool needs { video.Os, std.Log } {
+    e.stop_playing()
+    let .Some(slot) = e.bus_slot(bus) else {
+        e.notice("That output isn't running, so nothing can play on it.", true)
+        return false
+    }
+    let frames = data.len() / 2
+    let strip = mixer.StripRt.new<mixer.NoProcessor>(TUNE_SLOT, mixer.Source.clip(move data), gain_db, false, 1u64 << slot, mixer.EffectsRt.new(fx), .None)
+    if !e.graph.send_or_drop(mixer.MixerCmd<mixer.NoProcessor>.add_strip(strip)) {
+        std.Log.log(.Error, "mixer", "the mixer's command queue is full")
+        return false
+    }
+    let now = now_ns()
+    e.tuner.playing = what
+    e.tuner.play_start = now
+    // A little longer, for the mixer's and the device's buffers.
+    e.tuner.play_end = now + frames * 1_000_000_000 / dsp.ENGINE_RATE.to_u64() + 300_000_000
+    if what == .TestSound { e.tuner.levels.playing = true }
+    true
+}
+
+pub fn Engine.stop_playing(mut e: Engine) {
+    if e.tuner.playing == .Nothing { return }
+    let _ = e.graph.send_or_drop(mixer.MixerCmd<mixer.NoProcessor>.remove_strip(TUNE_SLOT))
+    e.tuner.playing = .Nothing
+    e.tuner.levels.playing = false
+}
+
+/// Why Windows' level moved, in a few words.
+priv fn windows_reason(change: f32, clipped: bool) -> str {
+    if change < 0.0 {
+        if clipped { "your loud voice was cut off before it reached Relay" } else { "loud moments came close to the top" }
+    } else {
+        "your voice came in very quietly, and raising it there adds less hiss than Relay's gain would"
+    }
+}
+
+priv fn Engine.mic_apply(mut e: Engine) needs { video.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
+    let strip = e.tuner.mic.strip
+    let .Some(i) = e.strip_at(strip) else { return e.mic_failed("The input went away.") }
+    let room = e.tuner.mic.room.clone() ?? dsp.Measure {}
+    let normal = e.tuner.mic.normal.clone() ?? dsp.Measure {}
+    let loud = e.tuner.mic.loud.clone() ?? dsp.Measure {}
+    if e.tuner.mic.room.is_none() || e.tuner.mic.normal.is_none() || e.tuner.mic.loud.is_none() { return e.mic_failed("Relay needs all three takes first: the room, your normal voice and a loud one.") }
+    let device = e.mic_device(strip)
+    let range: Option<dsp.LevelRange> = match device {
+        .Some((_, v)) => .Some(dsp.LevelRange { now_db: v.db, min_db: v.min_db, max_db: v.max_db })
+        .None => .None
+    }
+    let plan = dsp.plan_mic(room, normal, loud, range)
+    if !plan.problem.is_empty() { return e.mic_failed(plan.problem) }
+    let s = e.cfg.mixer.strips[i].clone()
+    e.mic_remember(i)
+    let changes: Vec<str> = []
+    match device {
+        .Some((key, v)) => if plan.windows_change_db != 0.0 {
+            let ok = try { win.set_volume_db(key, v.db + plan.windows_change_db)?; true } catch { win.Error { .. } => false }
+            let after = try { win.device_volume(key)? } catch { win.Error { .. } => v }
+            if ok {
+                changes.push("Windows' level for this microphone: ${percent_of(v.scalar)} → ${percent_of(after.scalar)}, because ${windows_reason(plan.windows_change_db, loud.clips() || normal.clips())}.")
+                e.tuner.mic.windows_level = std.f32.round(after.scalar * 100.0)
+            } else {
+                changes.push("Windows' level for this microphone should move by ${dsp.signed_db(plan.windows_change_db)}, but Windows didn't allow it.")
+            }
+        }
+        .None => {}
+    }
+    e.handle(.SetStripGain { id: strip, gain_db: plan.gain_db })
+    let fx = s.effects.clone()
+    fx.eq = plan.eq.clone()
+    fx.eq_enabled = plan.eq_enabled
+    fx.gate = plan.gate
+    fx.compressor = plan.compressor
+    fx.limiter = plan.limiter
+    fx.denoise = plan.denoise
+    e.handle(.SetStripEffects { id: strip, effects: fx })
+    for n in plan.notes { changes.push(n.clone()) }
+    e.tuner.mic.changes = changes
+    e.tuner.mic.can_undo = true
+    e.tuner.mic.step = .Applied
+}
+
+/// Keeps how strip `i` is now, to put back, unless the setup already has.
+priv fn Engine.mic_remember(mut e: Engine, i: u64) needs { video.Os, win.Opened, std.Unsafe } {
+    if e.tuner.before.is_some() { return }
+    let s = e.cfg.mixer.strips[i].clone()
+    let (key, db): (str, Option<f32>) = match e.mic_device(s.id) {
+        .Some((k, v)) => (k.clone(), .Some(v.db))
+        .None => ("", .None)
+    }
+    e.tuner.before = .Some(MicBefore { strip: s.id, gain_db: s.gain_db, effects: s.effects.clone(), key, windows_db: db })
+}
+
+priv fn Engine.mic_answer(mut e: Engine, answer: proto.Answer) needs { video.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
+    let strip = e.tuner.mic.strip
+    let .Some(i) = e.strip_at(strip) else { return e.mic_failed("The input went away.") }
+    let s = e.cfg.mixer.strips[i].clone()
+    let step: f32 = match answer {
+        .TooQuiet => 3.0
+        .TooLoud => -3.0
+        .Good => {
+            e.stop_playing()
+            e.tuner.mic.step = .Finished
+            return
+        }
+    }
+    e.mic_remember(i)
+    let fx = s.effects.clone()
+    let makeup = if fx.compressor.enabled { fx.compressor.makeup_db } else { 0.0 }
+    // Turning down takes the compressor's makeup away first; turning up uses the gain first.
+    let want = s.gain_db + makeup + step
+    let g = std.f32.clamp(want, -60.0, dsp.MAX_GAIN_DB)
+    let m = if fx.compressor.enabled { std.f32.clamp(want - g, 0.0, 12.0) } else { 0.0 }
+    let word = if step > 0.0 { "quiet" } else { "loud" }
+    if g != s.gain_db {
+        e.handle(.SetStripGain { id: strip, gain_db: g })
+        e.tuner.mic.changes.push("Gain ${dsp.signed_db(g)}: it was too ${word}.")
+    }
+    if fx.compressor.enabled && m != makeup {
+        fx.compressor.makeup_db = m
+        e.handle(.SetStripEffects { id: strip, effects: fx })
+        e.tuner.mic.changes.push("Compressor makeup ${dsp.signed_db(m)}: the gain is at its top.")
+    }
+    if g == s.gain_db && m == makeup { e.tuner.mic.changes.push(if step > 0.0 { "Relay can't make it any louder here. Raise the microphone's own level in Windows." } else { "Relay can't make it any quieter here." }) }
+    e.tuner.mic.can_undo = true
+    e.mic_play()
+}
+
+priv fn Engine.mic_undo(mut e: Engine) needs { video.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
+    e.stop_playing()
+    let .Some(b) = e.tuner.before.clone() else {
+        e.tuner.mic.changes = ["Nothing was changed, so there is nothing to undo."]
+        e.tuner.mic.step = .Finished
+        return
+    }
+    e.handle(.SetStripGain { id: b.strip, gain_db: b.gain_db })
+    e.handle(.SetStripEffects { id: b.strip, effects: b.effects.clone() })
+    match b.windows_db {
+        .Some(db) => {
+            let _ = try { win.set_volume_db(b.key, db)?; true } catch { win.Error { .. } => false }
+            if e.mic_device(b.strip) is .Some((_, v)) { e.tuner.mic.windows_level = std.f32.round(v.scalar * 100.0) }
+        }
+        .None => {}
+    }
+    e.tuner.before = .None
+    e.tuner.mic.can_undo = false
+    e.tuner.mic.changes = ["Everything is back as it was before the setup."]
+    e.tuner.mic.step = .Finished
+}
+
+// ------------------------------------------------------------------ Playing sounds
+
+pub fn Engine.play_test(mut e: Engine, bus: u32) needs { video.Os, std.Log } {
+    if e.bus_at(bus).is_none() { return }
+    let _ = e.play_clip(dsp.reference_sound(dsp.ENGINE_RATE, 3.5), 0.0, proto.Effects {}, bus, .TestSound)
+}
+
+priv fn Engine.play_file(mut e: Engine, bus: u32, path: str) needs { video.Os, std.sys.Fs, std.Log } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => {
+        e.notice("Couldn't read ${path}.", true)
+        return
+    } }
+    let .Some(w) = dsp.wav_decode(bytes) else {
+        e.notice("${path} isn't a WAV file Relay can play.", true)
+        return
+    }
+    let _ = e.play_clip(dsp.to_stereo(w.samples, w.channels, w.rate, dsp.ENGINE_RATE), 0.0, proto.Effects {}, bus, .File)
+}

@@ -19,6 +19,13 @@ Things that aren't obvious from the code.
 - One UDP socket listens and dials, so the source address of an incoming connection is also where that device listens.
 - Blood's `bind` on Windows asks for exclusive use of the port, which a shared port (the beacon's 47801, mDNS's 5353 that Windows' own responder holds) refuses. The engine binds the discovery sockets itself with `SO_REUSEADDR` (`engine/sockets.blood`).
 
+## Sound shaping
+
+- A strip runs noise suppression, the gate, the EQ and the compressor on the sound as it comes in, then its gain, then the limiter, so the limiter's ceiling is what leaves it whatever the fader says. A bus does the same without noise suppression.
+- The mic setup and the level check run in the engine (`engine/tune.blood`, `engine/levelcheck.blood`); the window and `relayctl` only send their steps. Listening reads the microphone on its own clock bridge, never the mixer thread. Playback is a strip of its own in the mixer's slot 63, kept for the engine's own sounds.
+- The setup moves Windows' level for the microphone only when a loud voice was cut off or a normal one is very quiet, then aims a normal voice at -20 dBFS (`dsp.SPEECH_TARGET_DB`) with Relay's gain up to +12 dB and, past that, the compressor's makeup. The gate opens between the room and the voice; noise suppression goes on when the room would be heard behind the voice after the gain.
+- The level check moves loudness from Relay's gains and an app's volume to the device's Windows volume, so every stage before it passes full level and the device is the one place to turn it down. Undo puts back each value it changed, Windows volumes included.
+
 ## Measured (this dev PC, release builds)
 
 - App → Speakers (Relay) → engine → Line (Relay) → app: 48–71 ms round trip, 58 ms median, including both test app buffers.

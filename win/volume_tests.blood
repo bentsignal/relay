@@ -1,0 +1,22 @@
+namespace win
+
+// Reads Windows itself: every output's volume is within its range, and setting one and putting it
+// back leaves it as it was.
+test "outputs' volumes read back as they were set" {
+    provide { std.Unsafe } { provide { Api, Call } {
+        for e in endpoints(.Render) {
+            if e.is_relay { continue }
+            let v = try { device_volume(e.key)? } catch { Error { .. } => continue }
+            assert v.scalar >= 0.0 && v.scalar <= 1.0
+            assert v.min_db < v.max_db && v.db >= v.min_db - 0.01 && v.db <= v.max_db + 0.01
+            let _ = try { set_volume_db(e.key, v.db - 3.0)?; true } catch { Error { .. } => false }
+            let w = try { device_volume(e.key)? } catch { Error { .. } => v }
+            // Put back before checking anything.
+            let _ = try { set_volume_scalar(e.key, v.scalar)?; true } catch { Error { .. } => false }
+            let back = try { device_volume(e.key)? } catch { Error { .. } => v }
+            assert v.db - 3.0 < v.min_db || std.f32.abs(w.db - (v.db - 3.0)) < 0.6
+            assert std.f32.abs(back.scalar - v.scalar) < 0.01
+            for a in app_volumes(e.key) { assert a.scalar >= 0.0 && a.scalar <= 1.0 && a.process.len() > 0 }
+        }
+    } }
+}

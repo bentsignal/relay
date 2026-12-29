@@ -1,0 +1,155 @@
+/// Windows' volumes: a device's own (the slider in Sound settings) and each program's (the volume
+/// mixer). The level check reads them to explain why something is quiet, and sets them when asked.
+namespace win
+
+priv const IAudioEndpointVolume_SetMasterVolumeLevel: u64 = 6
+priv const IAudioEndpointVolume_GetVolumeRange: u64 = 20
+priv const ISimpleAudioVolume_SetMasterVolume: u64 = 3
+priv const ISimpleAudioVolume_GetMasterVolume: u64 = 4
+priv const ISimpleAudioVolume_SetMute: u64 = 5
+priv const ISimpleAudioVolume_GetMute: u64 = 6
+priv const IID_ISimpleAudioVolume: Guid = Guid { lo: 0x44e5_68d6_87ce_5498u64, hi: 0xd883_f87e_a46d_1592u64 }
+
+/// A device's volume: as Windows' slider shows it (0 to 1) and in dB, with how far it goes.
+@derive(Copy, Eq)
+pub struct Volume {
+    pub scalar: f32 = 1.0
+    pub db: f32 = 0.0
+    pub min_db: f32 = -96.0
+    pub max_db: f32 = 0.0
+    pub muted: bool = false
+}
+
+/// The volume of endpoint `key`.
+pub fn device_volume(key: str) -> Volume needs { Os, std.Unsafe } fails { Error } {
+    let v = endpoint_volume(key)?
+    defer release(v)
+    let m = zalloc(32)
+    defer Api.mem_free(m)
+    ok(Call.i1(method(v, IAudioEndpointVolume_GetMasterVolumeLevelScalar), v, m), "read the volume")?
+    ok(Call.i1(method(v, IAudioEndpointVolume_GetMasterVolumeLevel), v, m + 4), "read the volume")?
+    ok(Call.i3(method(v, IAudioEndpointVolume_GetVolumeRange), v, m + 8, m + 12, m + 16), "read the volume's range")?
+    ok(Call.i1(method(v, IAudioEndpointVolume_GetMute), v, m + 20), "read the mute")?
+    Volume {
+        scalar: std.ffi.Ptr.from_raw<f32>(m).read()
+        db: std.ffi.Ptr.from_raw<f32>(m + 4).read()
+        min_db: std.ffi.Ptr.from_raw<f32>(m + 8).read()
+        max_db: std.ffi.Ptr.from_raw<f32>(m + 12).read()
+        muted: rd32(m, 20) != 0
+    }
+}
+
+/// Sets the volume of endpoint `key` in dB, within its range.
+pub fn set_volume_db(key: str, db: f32) needs { Os, std.Unsafe } fails { Error } {
+    let now = device_volume(key)?
+    let v = endpoint_volume(key)?
+    defer release(v)
+    ok(Call.level(method(v, IAudioEndpointVolume_SetMasterVolumeLevel), v, std.f32.clamp(db, now.min_db, now.max_db), 0), "set the volume")?
+}
+
+/// Sets the volume of endpoint `key` as Windows' slider shows it, from 0 to 1.
+pub fn set_volume_scalar(key: str, scalar: f32) needs { Os, std.Unsafe } fails { Error } {
+    let v = endpoint_volume(key)?
+    defer release(v)
+    ok(Call.level(method(v, IAudioEndpointVolume_SetMasterVolumeLevelScalar), v, std.f32.clamp(scalar, 0.0, 1.0), 0), "set the volume")?
+}
+
+pub fn set_muted(key: str, muted: bool) needs { Os, std.Unsafe } fails { Error } {
+    let v = endpoint_volume(key)?
+    defer release(v)
+    ok(Call.i2(method(v, IAudioEndpointVolume_SetMute), v, if muted { 1 } else { 0 }, 0), "mute")?
+}
+
+/// A program's own volume on one output, as Windows' volume mixer shows it.
+@derive(Eq)
+pub struct AppVolume {
+    pub pid: u32
+    /// Its file name, such as `Spotify.exe`.
+    pub process: str
+    pub name: str
+    pub scalar: f32 = 1.0
+    pub muted: bool = false
+}
+
+/// The programs with a sound session on endpoint `key`, and their volumes. Each program once, by
+/// its quietest session.
+pub fn app_volumes(key: str) -> Vec<AppVolume> needs { Os, std.Unsafe } {
+    let found: Vec<AppVolume> = []
+    let procs = processes()
+    let me = Api.process_id()
+    let _ = sessions_of(key) { pid, volume =>
+        if pid != 0 && pid != me {
+            let m = zalloc(16)
+            let _ = Call.i1(method(volume, ISimpleAudioVolume_GetMasterVolume), volume, m)
+            let _ = Call.i1(method(volume, ISimpleAudioVolume_GetMute), volume, m + 8)
+            let scalar = std.ffi.Ptr.from_raw<f32>(m).read()
+            let muted = rd32(m, 8) != 0
+            Api.mem_free(m)
+            let exe = match procs.find_index({ p => p.pid == pid }) {
+                .Some(at) => procs[at].exe.clone()
+                .None => ""
+            }
+            if !exe.is_empty() {
+                match found.find_index({ a => std.text.eq_ignore_ascii_case(a.process, exe) }) {
+                    .Some(j) => {
+                        if scalar < found[j].scalar { found[j].scalar = scalar }
+                        if muted { found[j].muted = true }
+                    }
+                    .None => found.push(AppVolume { pid, process: exe.clone(), name: pretty_app_name(exe), scalar, muted })
+                }
+            }
+        }
+        false
+    }
+    found
+}
+
+/// Sets the volume (0 to 1) of every session program `process` has on endpoint `key`, and unmutes it.
+pub fn set_app_volume(key: str, process: str, scalar: f32) needs { Os, std.Unsafe } {
+    let procs = processes()
+    let _ = sessions_of(key) { pid, volume =>
+        let is_it = match procs.find_index({ p => p.pid == pid }) {
+            .Some(at) => std.text.eq_ignore_ascii_case(procs[at].exe, process)
+            .None => false
+        }
+        if is_it {
+            let _ = Call.level(method(volume, ISimpleAudioVolume_SetMasterVolume), volume, std.f32.clamp(scalar, 0.0, 1.0), 0)
+            let _ = Call.i2(method(volume, ISimpleAudioVolume_SetMute), volume, 0, 0)
+        }
+        false
+    }
+}
+
+/// Calls `each` with the process and volume control of every live session on endpoint `key`, until
+/// it returns true. False when the device can't be read.
+priv fn sessions_of(key: str, each: (u32, u64) -> bool) -> bool needs { Os, std.Unsafe } {
+    let all = try { enumerator()? } catch { Error { .. } => return false }
+    defer release(all)
+    let device = try { find_device(all, key)? } catch { Error { .. } => return false }
+    defer release(device)
+    let manager: u64 = 0
+    if Call.guid_ctx_out(method(device, IMMDevice_Activate), device, [IID_IAudioSessionManager2], 0x17, 0, mut manager) < 0 { return false }
+    defer release(manager)
+    let list: u64 = 0
+    if Call.out1(method(manager, IAudioSessionManager2_GetSessionEnumerator), manager, mut list) < 0 { return false }
+    defer release(list)
+    let count: u64 = 0
+    let _ = Call.out1(method(list, IAudioSessionEnumerator_GetCount), list, mut count)
+    for i in 0..count & 0x7fff_ffff {
+        let control: u64 = 0
+        if Call.out2(method(list, IAudioSessionEnumerator_GetSession), list, i, mut control) < 0 { continue }
+        let state: u64 = 0
+        let _ = Call.out1(method(control, IAudioSessionControl_GetState), control, mut state)
+        let more = query(control, IID_IAudioSessionControl2)
+        let volume = query(control, IID_ISimpleAudioVolume)
+        release(control)
+        let pid: u64 = 0
+        if more != 0 { let _ = Call.out1(method(more, IAudioSessionControl2_GetProcessId), more, mut pid) }
+        release(more)
+        // AudioSessionStateExpired
+        let stop = state & 0xffff_ffff != 2 && volume != 0 && each((pid & 0xffff_ffff).to_u32(), volume)
+        release(volume)
+        if stop { return true }
+    }
+    true
+}

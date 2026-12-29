@@ -30,8 +30,7 @@ priv const FADER_MIN: f32 = 60.0
 /// Below this, an input's outputs are shown by their tags alone, three to a line.
 priv const FADER_ROOMY: f32 = 150.0
 
-/// The mixer page, `w` by `h`: what needs doing, the cards and, under them, the effects of the
-/// card being edited.
+/// The mixer page, `w` by `h`: what needs doing, and the cards. The effects editor opens over it.
 pub fn mixer_page(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
     let t = s.theme
     v.col("mixer", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
@@ -44,9 +43,7 @@ pub fn mixer_page(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
             return
         }
         let used = banners(s, w, mut v)
-        let fx_h = if s.fx.is_some() { FX_H } else { 0.0 }
-        cards(s, w, h - used - fx_h, mut v)
-        if s.fx is .Some(target) { fx_panel(s, target, w, mut v) }
+        cards(s, w, h - used, mut v)
     }
 }
 

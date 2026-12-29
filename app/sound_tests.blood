@@ -1,0 +1,156 @@
+namespace app
+
+priv fn editing() -> State {
+    let s = State {}
+    s.take_state(proto.EngineState { mixer: proto.MixerConfig {
+        strips: [
+            proto.Strip { id: 1, name: "Mic", source: .Device { key: "mic", name: "USB mic" }, routes: [2] }
+            proto.Strip { id: 2, name: "Desktop", source: .Virtual { index: 0 }, routes: [2, 1] }
+        ]
+        buses: [proto.Bus { id: 1, name: "Speakers", sink: .Device { key: "spk", name: "Speakers" } }, proto.Bus { id: 2, name: "Relay Mic", sink: .VirtualMic { index: 0 } }]
+    } })
+    s.fx = .Some(.Strip { id: 1 })
+    s
+}
+
+/// The commands the window sent, and forgets them.
+priv fn sent(p: Post) -> Vec<proto.Command> {
+    let out: Vec<proto.Command> = []
+    let all = p.mail.with { mut b => std.mem.take(mut b.outbox) }
+    for m in all { if m is .Command { command } { out.push(command.clone()) } }
+    out
+}
+
+priv fn with_post(body: |Post| -> ()) {
+    let p = Post { mail: std.sync.Mutex.new(Mail {}) }
+    body(p)
+    let Post { mail } = move p
+    let _ = mail.into_inner()
+}
+
+test "a typed number is used on Enter, kept in range, and text that isn't one changes nothing" {
+    provide { std.Unsafe } { provide { win.Api, win.Call, std.sys.Host } { with_post { p =>
+        let s = editing()
+        let key = FieldKey.Param { f: .CompThreshold }
+        s.on(p, .Sound { m: .Type { key, text: "-30" } })
+        assert field_text(s, key, "-18.0") == "-30"
+        s.on(p, .Sound { m: .Commit { key } })
+        let fx = s.effects_of(.Strip { id: 1 }) ?? proto.Effects {}
+        assert fx.compressor.threshold_db == -30.0 && s.sound.typing.is_none()
+        assert sent(p) == [proto.Command.SetStripEffects { id: 1, effects: fx }]
+        // Leaving the field after Enter does nothing more.
+        s.on(p, .Sound { m: .Commit { key } })
+        assert sent(p).is_empty()
+        s.on(p, .Sound { m: .Type { key, text: "-200" } })
+        s.on(p, .Sound { m: .Commit { key } })
+        assert (s.effects_of(.Strip { id: 1 }) ?? proto.Effects {}).compressor.threshold_db == -60.0
+        s.on(p, .Sound { m: .Type { key, text: "loud" } })
+        s.on(p, .Sound { m: .Commit { key } })
+        assert (s.effects_of(.Strip { id: 1 }) ?? proto.Effects {}).compressor.threshold_db == -60.0
+        let _ = sent(p)
+        // Escape drops what was typed.
+        s.on(p, .Sound { m: .Type { key: .Band { i: 3, what: .Freq }, text: "2k" } })
+        s.on(p, .Sound { m: .Cancel })
+        s.on(p, .Sound { m: .Commit { key: .Band { i: 3, what: .Freq } } })
+        assert sent(p).is_empty()
+        s.on(p, .Sound { m: .Type { key: .Band { i: 3, what: .Freq }, text: "2k" } })
+        s.on(p, .Sound { m: .Commit { key: .Band { i: 3, what: .Freq } } })
+        let eq = s.effects_of(.Strip { id: 1 }) ?? proto.Effects {}
+        assert eq.eq[3].freq == 2000.0 && eq.eq_enabled
+    } } }
+}
+
+test "turning an effect off keeps its settings" {
+    provide { std.Unsafe } { provide { win.Api, win.Call, std.sys.Host } { with_post { p =>
+        let s = editing()
+        s.on(p, .Sound { m: .Type { key: .Param { f: .GateRange }, text: "30" } })
+        s.on(p, .Sound { m: .Commit { key: .Param { f: .GateRange } } })
+        s.on(p, .Switch { target: .Strip { id: 1 }, what: .Gate })
+        s.on(p, .Switch { target: .Strip { id: 1 }, what: .Gate })
+        let fx = s.effects_of(.Strip { id: 1 }) ?? proto.Effects {}
+        assert !fx.gate.enabled && fx.gate.range_db == 30.0
+        let _ = sent(p)
+    } } }
+}
+
+test "a preset changes the bands here and is sent as a preset; Reset EQ and Reset all go back" {
+    provide { std.Unsafe } { provide { win.Api, win.Call, std.sys.Host } { with_post { p =>
+        let s = editing()
+        s.on(p, .Sound { m: .Preset { name: "Voice clarity" } })
+        let fx = s.effects_of(.Strip { id: 1 }) ?? proto.Effects {}
+        assert fx.eq_enabled && dsp.eq_preset_of(fx.eq) == "Voice clarity"
+        assert sent(p) == [proto.Command.SetEqPreset { part: .Strip { id: 1 }, preset: "Voice clarity" }]
+        s.on(p, .Sound { m: .ResetEq })
+        let flat = s.effects_of(.Strip { id: 1 }) ?? proto.Effects {}
+        assert flat.eq == dsp.EqBand.default_layout() && flat.eq_enabled
+        s.on(p, .Switch { target: .Strip { id: 1 }, what: .Limiter })
+        s.on(p, .Sound { m: .ResetAll })
+        assert s.effects_of(.Strip { id: 1 }) == .Some(proto.Effects {})
+        let _ = sent(p)
+    } } }
+}
+
+test "the editor offers the mic setup for a microphone and the level check for the rest" {
+    let s = editing()
+    assert helper_of(s, .Strip { id: 1 }) == .Mic
+    assert helper_of(s, .Strip { id: 2 }) == .Levels && check_bus(s, .Strip { id: 2 }) == 1
+    assert helper_of(s, .Bus { id: 2 }) == .Levels
+    assert mic_setup_msg(1) is .Cmd { command: .StartMicSetup { strip: 1 } }
+    assert shown_part(s, .Bus { id: 1 }) == .Eq
+    s.sound.part = .Gate
+    assert shown_part(s, .Strip { id: 1 }) == .Gate && shown_part(s, .Bus { id: 1 }) == .Eq
+}
+
+test "the mic setup's steps follow the takes" {
+    let m = proto.MicSetup { strip: 1, step: .Ready }
+    assert step_at(m) == 0
+    m.room = .Some(dsp.Measure {})
+    assert step_at(m) == 1
+    m.step = .Listening { take: .Loud, done: 0.5 }
+    assert step_at(m) == 2
+    m.step = .Asking
+    assert step_at(m) == 4
+}
+
+test "the level check asks how loud only after the test sound, and not after Good" {
+    provide { std.Unsafe } { provide { win.Api, win.Call, std.sys.Host } { with_post { p =>
+        let s = editing()
+        s.on(p, level_check_msg(1))
+        assert !s.sound.tested
+        s.on(p, .Sound { m: .TestSound { bus: 1 } })
+        assert s.sound.tested
+        s.on(p, .Sound { m: .Judge { bus: 1, answer: .TooLoud } })
+        assert s.sound.tested
+        s.on(p, .Sound { m: .Judge { bus: 1, answer: .Good } })
+        assert !s.sound.tested
+        assert sent(p) == [
+            proto.Command.CheckLevels { bus: 1 }, proto.Command.PlayTestSound { bus: 1 }
+            proto.Command.LevelAnswer { bus: 1, answer: .TooLoud }, proto.Command.LevelAnswer { bus: 1, answer: .Good }
+        ]
+    } } }
+}
+
+test "typing into a setting's box and pressing Enter sets it" {
+    provide { std.Unsafe } { provide { win.Api, win.Call, std.sys.Host } {
+        let p = Post { mail: std.sync.Mutex.new(Mail {}) }
+        let (s, w) = default_window()
+        let mic = Target.Strip { id: 3 }
+        s.fx = .Some(mic)
+        s.sound.part = .Compressor
+        step(mut w, s)
+        let field = sheet("body").child("detail").child("settings").child("comp-threshold").child("value").child("box").child("field")
+        assert w.rect_of(field).is_some()
+        w.input_with(mut s, .Focus { id: field }, draw, test_on)
+        w.input_with(mut s, .Key { key: .End }, draw, test_on)
+        for _ in 0..8 { w.input_with(mut s, .Key { key: .Backspace }, draw, test_on); settle(mut s, p); step(mut w, s) }
+        w.input_with(mut s, .Commit { text: "-40" }, draw, test_on)
+        settle(mut s, p)
+        step(mut w, s)
+        w.input_with(mut s, .Key { key: .Enter }, draw, test_on)
+        settle(mut s, p)
+        assert (s.effects_of(mic) ?? proto.Effects {}).compressor.threshold_db == -40.0
+        assert s.sound.typing.is_none()
+        let Post { mail } = move p
+        let _ = mail.into_inner()
+    } }
+}

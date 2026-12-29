@@ -1,0 +1,105 @@
+/// "Why is it quiet or loud?": every volume between a program and the speakers it plays on, from
+/// `EngineState.levels`, with what is off said plainly, a Fix for it, and a test sound to judge by.
+namespace app
+
+priv const CHECK_W: f32 = 680.0
+
+pub fn level_check(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let th = s.theme
+    let c = s.engine.levels
+    let pw = std.f32.min(w - 32.0, CHECK_W)
+    let inner = pw - 56.0
+    let out = s.name_of(.Bus { id: c.bus })
+    dialog(s, "level-check", pw, h, mut v) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Cmd { command: .EndLevelCheck })
+        v.row("head", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.col("titles", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                say(mut v, "title", "Why is it quiet or loud?", E_TITLE, ui.FACE_SEMIBOLD, th.text)
+                say_fit(mut v, "for", "Every volume on the way to ${out}", inner - 100.0, E_TEXT, ui.FACE_REGULAR, th.muted)
+            }
+            big_button(mut v, "close", "Close", false, th, .Cmd { command: .EndLevelCheck })
+        }
+        note_box(mut v, "summary", c.summary, if c.fixes > 0 { th.warn } else { th.good }, inner, th)
+        chain(s, c, inner, mut v)
+        if c.done.len() > 0 {
+            v.row("done", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                dot(mut v, "dot", th.good, 8.0)
+                v.col("text", ui.Box { w: .Fixed(inner - 20.0) }) { mut v => v.text("t", c.done, v.style(ink(E_BODY, ui.FACE_MEDIUM, th.text))) }
+            }
+        }
+        if s.sound.tested && !c.playing { judge(s, c, inner, mut v) }
+        bottom_actions(mut v, th) { mut v =>
+            if c.can_undo { big_button(mut v, "undo", "Undo", false, th, .Cmd { command: .UndoLevels }) }
+            if c.playing {
+                big_button(mut v, "playing", "Playing…", false, th, .Sound { m: .TestSound { bus: c.bus } })
+            } else {
+                big_button(mut v, "test", if s.sound.tested { "Play it again" } else { "Play a test sound" }, c.fixes == 0, th, .Sound { m: .TestSound { bus: c.bus } })
+            }
+            // Fix also turns the end down to match, so it is named by what is off.
+            let off = off_count(c)
+            if c.fixes > 0 { big_button(mut v, "fix", if off <= 1 { "Fix it" } else { "Fix all ${off}" }, true, th, .Cmd { command: .FixLevels { bus: c.bus } }) }
+        }
+    }
+}
+
+pub fn off_count(c: proto.LevelCheck) -> u64 {
+    let n: u64 = 0
+    for st in c.stages { if !st.ok { n += 1 } }
+    n
+}
+
+/// The stages in order, grouped by the input they belong to, joined by a line.
+priv fn chain(s: State, c: proto.LevelCheck, w: f32, mut v: ui.View<Msg>) {
+    let th = s.theme
+    v.col("chain", ui.Box { w: .Fixed(w), gap: 0.0 }) { mut v =>
+        let group = "-"
+        for i in 0..c.stages.len() {
+            let st = c.stages[i]
+            if st.group != group {
+                group = st.group.clone()
+                let title = if group.is_empty() { "Then, for everything on this output" } else { "From ${group}" }
+                v.row_ix(1000 + i, ui.Box { h: .Fixed(34.0), align: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 6.0 } }) { mut v =>
+                    say(mut v, "t", title, E_SMALL, ui.FACE_SEMIBOLD, th.faint)
+                }
+            }
+            stage_row(s, st, i, i + 1 == c.stages.len(), w, mut v)
+        }
+    }
+}
+
+priv fn stage_row(s: State, st: proto.LevelStage, i: u64, last: bool, w: f32, mut v: ui.View<Msg>) {
+    let th = s.theme
+    let color = if st.ok { th.good } else { th.warn }
+    let text_w = w - 30.0 - 120.0 - 24.0
+    v.row_ix(i, ui.Box { gap: 14.0 }) { mut v =>
+        // The dot, and the line down to the next stage.
+        v.col("rail", ui.Box { w: .Fixed(16.0), h: .Fill, align: .Center }) { mut v =>
+            v.rect("pad", ui.Box { w: .Fixed(2.0), h: .Fixed(6.0) })
+            let ring = v.style(ui.Style { corners: .Circle, bg: .Some(if st.ok { th.card } else { color }), border_w: 2.0, border: .Some(color) })
+            v.rect("dot", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: ring })
+            if !last { v.rect("line", ui.Box { w: .Fixed(2.0), h: .Fill, style: v.style(ui.Style { bg: .Some(th.border) }) }) }
+        }
+        v.col("words", ui.Box { w: .Fixed(text_w), gap: 4.0, pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 16.0 } }) { mut v =>
+            v.text("what", st.what, v.style(ink(E_BODY, ui.FACE_MEDIUM, th.text)))
+            if st.advice.len() > 0 { v.text("advice", st.advice, v.style(ink(E_TEXT, ui.FACE_REGULAR, if st.ok { th.muted } else { th.text }))) }
+        }
+        v.row("value", ui.Box { w: .Fixed(120.0), justify: .End, pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            say(mut v, "t", st.value, E_BODY, ui.FACE_SEMIBOLD, if st.ok { th.text } else { th.warn })
+        }
+    }
+}
+
+/// After the test sound: how loud was it?
+priv fn judge(s: State, c: proto.LevelCheck, w: f32, mut v: ui.View<Msg>) {
+    let th = s.theme
+    v.col("judge", ui.Box { w: .Fixed(w), gap: 12.0 }) { mut v =>
+        say(mut v, "q", "How loud was the test sound?", E_HEAD, ui.FACE_SEMIBOLD, th.text)
+        v.row("answers", ui.Box { gap: 10.0 }) { mut v =>
+            let cell = (w - 20.0) / 3.0
+            answer(mut v, "quiet", "Too quiet", cell, false, th, .Sound { m: .Judge { bus: c.bus, answer: .TooQuiet } })
+            answer(mut v, "good", "Good", cell, true, th, .Sound { m: .Judge { bus: c.bus, answer: .Good } })
+            answer(mut v, "loud", "Too loud", cell, false, th, .Sound { m: .Judge { bus: c.bus, answer: .TooLoud } })
+        }
+        say(mut v, "how", "Relay changes the last volume on the way, and plays it again.", E_TEXT, ui.FACE_REGULAR, th.muted)
+    }
+}

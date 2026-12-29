@@ -1,0 +1,116 @@
+namespace dsp
+
+priv fn a_tone(freq: f32, amp: f32, rate: f32, n: u64) -> Vec<f32> {
+    let v: Vec<f32> = []
+    for i in 0..n { v.push(amp * std.f32.sin(2.0 * std.f32.PI * freq * i.to_f32() / rate)) }
+    v
+}
+
+/// White noise with an RMS of `rms`, the same every run.
+priv fn a_hiss(rms: f32, n: u64, seed: u64) -> Vec<f32> {
+    let v: Vec<f32> = []
+    let x = seed
+    // Uniform noise in -1..1 has an RMS of 1/sqrt(3).
+    let k = rms * std.f32.sqrt(3.0)
+    for _ in 0..n {
+        x = a_lcg(x)
+        let u = (x >> 40).to_f32() / 16777216.0
+        v.push((u * 2.0 - 1.0) * k)
+    }
+    v
+}
+
+@overflow(wrap)
+priv fn a_lcg(x: u64) -> u64 { x * 6364136223846793005 + 1442695040888963407 }
+
+priv fn a_measure(samples: [f32]) -> Measure {
+    let a = Analyzer.new(48000)
+    a.push(samples)
+    a.finish()
+}
+
+priv fn a_near(a: f32, b: f32, within: f32) -> bool { std.f32.abs(a - b) <= within }
+
+test "a sine's peak and RMS in dBFS" {
+    let m = a_measure(a_tone(1000.0, 0.1, 48000.0, 48000))
+    assert a_near(m.peak_db, -20.0, 0.05)
+    assert a_near(m.rms_db, -23.01, 0.05)
+    assert a_near(m.active_db, -23.01, 0.1) && a_near(m.floor_db, -23.01, 0.1)
+    assert m.clipped == 0 && !m.clips()
+    assert a_near(m.seconds, 1.0, 0.001)
+}
+
+test "silence measures as the floor of the scale" {
+    let m = a_measure(Vec.filled(4800, 0.0f32))
+    assert m.peak_db == -120.0 && m.rms_db == -120.0 && m.floor_db == -120.0
+}
+
+test "the floor is the quiet between sounds and the active level the sound" {
+    let s = a_hiss(0.001, 48000, 1)
+    for x in a_tone(440.0, 0.1, 48000.0, 48000) { s.push(x) }
+    for x in a_hiss(0.001, 24000, 2) { s.push(x) }
+    let m = a_measure(s)
+    assert a_near(m.floor_db, -60.0, 1.0)
+    assert a_near(m.active_db, -23.0, 0.5)
+    assert a_near(m.peak_db, -20.0, 0.1)
+    // The loud moments are the tone's.
+    assert a_near(m.high_db, -20.0, 0.5)
+}
+
+test "samples at full scale count as clipping" {
+    let s = a_tone(200.0, 2.0, 48000.0, 4800)
+    for x in mut s { x = std.f32.clamp(x, -1.0, 1.0) }
+    let m = a_measure(s)
+    assert m.clips() && m.clipped > 100
+    assert a_near(m.peak_db, 0.0, 0.01)
+    let quiet = a_measure(a_tone(200.0, 0.9, 48000.0, 4800))
+    assert !quiet.clips()
+}
+
+test "interleaved stereo is measured as its average, clipping on either side" {
+    let a = Analyzer.new(48000)
+    let data: Vec<f32> = []
+    for x in a_tone(1000.0, 0.5, 48000.0, 4800) { data.push(x); data.push(0.0) }
+    a.push_interleaved(data, 2)
+    let m = a.finish()
+    assert a_near(m.peak_db, -12.04, 0.05)
+    let b = Analyzer.new(48000)
+    b.push_interleaved([0.0f32, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0], 2)
+    assert b.finish().clipped == 4
+}
+
+test "each band holds the energy of its frequencies" {
+    let cases: Vec<(f32, u64)> = [(50.0, 0), (120.0, 1), (330.0, 2), (1000.0, 3), (3000.0, 4), (7000.0, 5)]
+    for (f, band) in cases {
+        let m = a_measure(a_tone(f, 0.25, 48000.0, 48000))
+        assert m.bands.len() == BANDS
+        for i in 0..BANDS { if i != band { assert m.bands[i] < m.bands[band] - 3.0 } }
+        // A sine of RMS -15 dB, a little under in its band for the filters' edges.
+        assert m.bands[band] < -14.9 && m.bands[band] > -19.0
+    }
+}
+
+test "the live level follows the latest moment" {
+    let a = Analyzer.new(48000)
+    a.push(a_tone(500.0, 0.5, 48000.0, 4800))
+    assert a_near(a.level_db(), -9.03, 0.2)
+    a.push(Vec.filled(4800, 0.0f32))
+    assert a.level_db() == -120.0
+}
+
+test "percentiles of a few values" {
+    assert percentile([], 0.5) == -120.0
+    assert percentile([3.0f32, 1.0, 2.0, 5.0, 4.0], 0.0) == 1.0
+    assert percentile([3.0f32, 1.0, 2.0, 5.0, 4.0], 0.5) == 3.0
+    assert percentile([3.0f32, 1.0, 2.0, 5.0, 4.0], 1.0) == 5.0
+}
+
+test "a recording is made stereo at the engine's rate" {
+    let mono = [0.0f32, 1.0, 0.0, -1.0]
+    let out = to_stereo(mono, 1, 24000, 48000)
+    assert out.len() == 16
+    assert out[0] == 0.0 && out[1] == 0.0 && a_near(out[2], 0.5, 1e-6) && out[4] == 1.0 && out[5] == 1.0
+    let same = to_stereo([0.1f32, 0.2, 0.3, 0.4], 2, 48000, 48000)
+    assert same.len() == 4 && same[3] == 0.4
+    assert to_stereo([], 2, 48000, 48000).is_empty()
+}

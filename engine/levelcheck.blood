@@ -1,0 +1,217 @@
+/// The level check's work in the engine: it gathers the volumes `check_levels` judges, carries out
+/// Fix and the answers to "How does it sound?", and keeps what it changed for Undo.
+namespace engine
+
+/// How far "Too quiet" and "Too loud" move the end, in dB.
+priv const ANSWER_STEP_DB: f32 = 4.0
+
+priv fn facts_of(key: str, name: str) -> Option<DeviceFacts> needs { video.Os, std.Unsafe } {
+    match try win.device_volume(key) {
+        .Ok(v) => .Some(DeviceFacts { key: key.clone(), name: name.clone(), volume: v })
+        .Err(_) => .None
+    }
+}
+
+/// Every volume on the way to output `bus`.
+priv fn Engine.level_facts(e: Engine, bus: u32) -> Option<LevelFacts> needs { video.Os, std.Unsafe } {
+    let .Some(bi) = e.bus_at(bus) else { return .None }
+    let b = e.cfg.mixer.buses[bi]
+    let f = LevelFacts { bus, bus_name: b.name.clone(), bus_gain_db: b.gain_db, bus_mute: b.mute }
+    match b.sink {
+        .Device { key, name } => f.device = facts_of(key, name)
+        _ => {}
+    }
+    let relay_key = ""
+    for d in e.devices.outputs { if d.is_relay && relay_key.is_empty() { relay_key = d.key.clone() } }
+    let default_out = win.default_endpoint(.Render)
+    for s in e.cfg.mixer.strips {
+        if !s.routes.contains(bus) { continue }
+        let sf = StripFacts { id: s.id, name: s.name.clone(), kind: .Other, gain_db: s.gain_db, mute: s.mute }
+        match s.source {
+            .Virtual { .. } => {
+                sf.kind = .Computer
+                if !relay_key.is_empty() {
+                    sf.device = facts_of(relay_key, "Relay's speakers")
+                    for a in win.app_volumes(relay_key) { sf.apps.push(AppFacts { process: a.process.clone(), name: a.name.clone(), scalar: a.scalar, muted: a.muted }) }
+                }
+            }
+            .App { process } => {
+                sf.kind = .App
+                // Its volume where it plays, which is most often Windows' default output.
+                if !default_out.is_empty() {
+                    for a in win.app_volumes(default_out) {
+                        if std.text.eq_ignore_ascii_case(a.process, process) {
+                            sf.apps.push(AppFacts { process: a.process.clone(), name: a.name.clone(), scalar: a.scalar, muted: a.muted })
+                            sf.device = .Some(DeviceFacts { key: default_out.clone(), name: "", volume: win.Volume {} })
+                        }
+                    }
+                }
+            }
+            .Device { key, name } => {
+                sf.kind = .Mic
+                sf.device = facts_of(key, short_device_name(name))
+            }
+            _ => {}
+        }
+        f.strips.push(sf)
+    }
+    .Some(f)
+}
+
+pub fn Engine.levels_check(mut e: Engine, bus: u32) needs { video.Os, std.Unsafe } {
+    let .Some(f) = e.level_facts(bus) else {
+        e.tuner.levels = proto.LevelCheck {}
+        return
+    }
+    let (stages, fixes, summary) = check_levels(f)
+    let keep = e.tuner.levels.bus == bus
+    let done = if keep { e.tuner.levels.done.clone() } else { "" }
+    let playing = e.tuner.levels.playing
+    if !keep { e.tuner.undo.clear() }
+    e.tuner.levels = proto.LevelCheck { bus, stages, summary, fixes: fixes.len().to_u32(), done, playing, can_undo: !e.tuner.undo.is_empty() }
+}
+
+pub fn Engine.levels_fix(mut e: Engine, bus: u32) needs { video.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
+    let .Some(f) = e.level_facts(bus) else { return }
+    let (_, fixes, _) = check_levels(f)
+    let n: u64 = 0
+    for x in fixes { if e.apply_fix(x) { n += 1 } }
+    e.levels_check(bus)
+    e.tuner.levels.done = if n == 0 { "Nothing needed changing." } else if n == 1 { "Fixed 1 thing. Play the test sound to hear how loud it is now." } else { "Fixed ${n} things. Play the test sound to hear how loud it is now." }
+}
+
+/// Carries out one fix, remembering how it was. False when it couldn't.
+priv fn Engine.apply_fix(mut e: Engine, x: LevelFix) -> bool needs { video.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
+    match x {
+        .StripGain { id, db } => {
+            let .Some(i) = e.strip_at(id) else { return false }
+            e.tuner.undo.push(.StripGain { id, db: e.cfg.mixer.strips[i].gain_db })
+            e.handle(.SetStripGain { id, gain_db: db })
+        }
+        .StripUnmute { id } => {
+            e.tuner.undo.push(.StripMute { id, mute: true })
+            e.handle(.SetStripMute { id, mute: false })
+        }
+        .BusGain { id, db } => {
+            let .Some(i) = e.bus_at(id) else { return false }
+            e.tuner.undo.push(.BusGain { id, db: e.cfg.mixer.buses[i].gain_db })
+            e.handle(.SetBusGain { id, gain_db: db })
+        }
+        .BusUnmute { id } => {
+            e.tuner.undo.push(.BusMute { id, mute: true })
+            e.handle(.SetBusMute { id, mute: false })
+        }
+        .DeviceScalar { key, scalar } => {
+            let .Some(was) = e.remember_device(key) else { return false }
+            let ok = try { win.set_volume_scalar(key, scalar)?; win.set_muted(key, false)?; true } catch { win.Error { .. } => false }
+            if !ok { e.forget_last(was) }
+            return ok
+        }
+        .DeviceDb { key, db } => {
+            let .Some(was) = e.remember_device(key) else { return false }
+            let ok = try { win.set_volume_db(key, db)?; true } catch { win.Error { .. } => false }
+            if !ok { e.forget_last(was) }
+            return ok
+        }
+        .DeviceUnmute { key } => {
+            let .Some(was) = e.remember_device(key) else { return false }
+            let ok = try { win.set_muted(key, false)?; true } catch { win.Error { .. } => false }
+            if !ok { e.forget_last(was) }
+            return ok
+        }
+        .App { key, process, scalar } => {
+            let was: f32 = 1.0
+            for a in win.app_volumes(key) { if std.text.eq_ignore_ascii_case(a.process, process) { was = a.scalar } }
+            e.tuner.undo.push(.App { key: key.clone(), process: process.clone(), scalar: was })
+            win.set_app_volume(key, process, scalar)
+        }
+    }
+    true
+}
+
+/// Notes a device's volume for Undo. Returns how many undo steps there were before.
+priv fn Engine.remember_device(mut e: Engine, key: str) -> Option<u64> needs { video.Os, std.Unsafe } {
+    let before = e.tuner.undo.len()
+    match try win.device_volume(key) {
+        .Ok(v) => {
+            e.tuner.undo.push(.DeviceDb { key: key.clone(), db: v.db, muted: v.muted })
+            .Some(before)
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn Engine.forget_last(mut e: Engine, keep: u64) {
+    while e.tuner.undo.len() > keep { let _ = e.tuner.undo.pop() ?? Undo.StripMute { id: 0, mute: false } }
+}
+
+pub fn Engine.levels_answer(mut e: Engine, bus: u32, answer: proto.Answer) needs { video.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
+    let step: f32 = match answer {
+        .TooQuiet => ANSWER_STEP_DB
+        .TooLoud => 0.0 - ANSWER_STEP_DB
+        .Good => {
+            e.stop_playing()
+            e.tuner.levels.done = "Good. Use the volume of ${e.out_name(bus)} whenever you want it louder or quieter."
+            return
+        }
+    }
+    let .Some(bi) = e.bus_at(bus) else { return }
+    let b = e.cfg.mixer.buses[bi].clone()
+    let moved = false
+    match b.sink {
+        .Device { key, .. } => match try win.device_volume(key) {
+            .Ok(v) => {
+                let target = std.f32.clamp(v.db + step, v.min_db, v.max_db)
+                if std.f32.abs(target - v.db) >= 0.5 {
+                    if e.apply_fix(.DeviceDb { key: key.clone(), db: target }) {
+                        let after = try { win.device_volume(key)? } catch { win.Error { .. } => v }
+                        e.tuner.levels.done = "${e.out_name(bus)}: ${percent_of(v.scalar)} → ${percent_of(after.scalar)} in Windows."
+                        moved = true
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+        _ => {}
+    }
+    // Windows' volume can't go further: Relay's output gain does, up to +6 dB.
+    if !moved {
+        let g = std.f32.clamp(b.gain_db + step, -60.0, 6.0)
+        if std.f32.abs(g - b.gain_db) >= 0.1 {
+            let _ = e.apply_fix(.BusGain { id: bus, db: g })
+            e.tuner.levels.done = if step > 0.0 { "Windows' volume is already at the top, so Relay's output gain went up to ${dsp.signed_db(g)}." } else { "Relay's output gain went down to ${dsp.signed_db(g)}." }
+        } else {
+            e.tuner.levels.done = if step > 0.0 { "It can't go any louder here. Turn up the speakers themselves, or the program playing." } else { "It can't go any quieter here." }
+        }
+    }
+    e.levels_check(bus)
+    e.play_test(bus)
+}
+
+/// What the output plays on, for people.
+priv fn Engine.out_name(e: Engine, bus: u32) -> str {
+    let .Some(bi) = e.bus_at(bus) else { return "the output" }
+    match e.cfg.mixer.buses[bi].sink {
+        .Device { name, .. } => short_device_name(name)
+        _ => e.cfg.mixer.buses[bi].name.clone()
+    }
+}
+
+pub fn Engine.levels_undo(mut e: Engine) needs { video.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
+    e.stop_playing()
+    while !e.tuner.undo.is_empty() {
+        let u = e.tuner.undo.pop() ?? Undo.StripMute { id: 0, mute: false }
+        match u {
+            .StripGain { id, db } => e.handle(.SetStripGain { id, gain_db: db })
+            .StripMute { id, mute } => if id != 0 { e.handle(.SetStripMute { id, mute }) }
+            .BusGain { id, db } => e.handle(.SetBusGain { id, gain_db: db })
+            .BusMute { id, mute } => e.handle(.SetBusMute { id, mute })
+            .DeviceDb { key, db, muted } => { let _ = try { win.set_volume_db(key, db)?; win.set_muted(key, muted)?; true } catch { win.Error { .. } => false } }
+            .App { key, process, scalar } => win.set_app_volume(key, process, scalar)
+        }
+    }
+    let bus = e.tuner.levels.bus
+    if bus != 0 { e.levels_check(bus) }
+    e.tuner.levels.done = "Everything is back as it was."
+    e.tuner.levels.can_undo = false
+}

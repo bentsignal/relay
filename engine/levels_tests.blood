@@ -1,0 +1,71 @@
+namespace engine
+
+priv fn speakers(scalar: f32, db: f32) -> DeviceFacts { DeviceFacts { key: "out", name: "Headphones", volume: win.Volume { scalar, db, min_db: -65.0, max_db: 0.0 } } }
+
+priv fn relay_speakers(scalar: f32, db: f32) -> DeviceFacts { DeviceFacts { key: "relay", name: "Relay's speakers", volume: win.Volume { scalar, db, min_db: -65.0, max_db: 0.0 } } }
+
+priv fn desktop(gain_db: f32, device: DeviceFacts) -> StripFacts { StripFacts { id: 1, name: "Desktop", kind: .Computer, gain_db, mute: false, device: .Some(device.clone()) } }
+
+test "a chain at full level needs nothing" {
+    let f = LevelFacts { bus: 7, bus_name: "Speakers", bus_gain_db: 0.0, bus_mute: false, strips: [desktop(0.0, relay_speakers(1.0, 0.0))], device: .Some(speakers(0.5, -12.0)) }
+    let (stages, fixes, summary) = check_levels(f)
+    assert fixes.is_empty()
+    assert stages.len() == 4
+    for s in stages { assert s.ok }
+    assert stages[0].what == "Windows' volume for Relay's speakers" && stages[0].value == "100 %"
+    assert stages[1].value == "0.0 dB" && stages[3].value == "50 %"
+    assert summary.starts_with("Everything")
+}
+
+test "turned-down stages are fixed and the end turned down to match" {
+    let f = LevelFacts { bus: 7, bus_name: "Speakers", bus_gain_db: 0.0, bus_mute: false, strips: [desktop(-20.0, relay_speakers(0.3, -20.0))], device: .Some(speakers(0.8, -5.0)) }
+    let (stages, fixes, summary) = check_levels(f)
+    assert !stages[0].ok && stages[0].value == "30 %"
+    assert !stages[1].ok
+    assert fixes.contains(.DeviceScalar { key: "relay", scalar: 1.0 })
+    assert fixes.contains(.StripGain { id: 1, db: 0.0 })
+    // 20 dB louder at Relay's speakers and 20 more at the strip: 40 off the headphones.
+    assert fixes.contains(.DeviceDb { key: "out", db: -45.0 })
+    assert summary == "2 things are off on the way to Headphones."
+}
+
+test "what the end can't make up for is said" {
+    let f = LevelFacts { bus: 7, bus_name: "Speakers", bus_gain_db: 0.0, bus_mute: false, strips: [desktop(10.0, relay_speakers(1.0, 0.0))], device: .Some(speakers(1.0, 0.0)) }
+    let (_, fixes, summary) = check_levels(f)
+    assert fixes.contains(.StripGain { id: 1, db: 0.0 })
+    assert fixes.contains(.DeviceDb { key: "out", db: 0.0 })
+    assert summary.contains("about 10 dB quieter")
+}
+
+test "programs turned down and mutes are called out" {
+    let s = desktop(0.0, relay_speakers(1.0, 0.0))
+    s.apps = [AppFacts { process: "game.exe", name: "Game", scalar: 0.25, muted: false }, AppFacts { process: "chat.exe", name: "Chat", scalar: 0.8, muted: false }]
+    let f = LevelFacts { bus: 7, bus_name: "Speakers", bus_gain_db: 0.0, bus_mute: true, strips: [s], device: .Some(speakers(0.5, -12.0)) }
+    let (stages, fixes, _) = check_levels(f)
+    assert stages[0].what == "Game's volume in Windows" && !stages[0].ok
+    assert stages[1].ok
+    assert fixes.contains(.App { key: "relay", process: "game.exe", scalar: 1.0 })
+    assert fixes.contains(.BusUnmute { id: 7 })
+    // A quarter is 12 dB down: the headphones come down by as much.
+    assert fixes.contains(.DeviceDb { key: "out", db: -12.0 - dsp.gain_to_db(4.0) })
+}
+
+test "an output to Relay Mic ends with the program that listens" {
+    let mic = StripFacts { id: 2, name: "Mic", kind: .Mic, gain_db: 9.0, mute: false, device: .Some(DeviceFacts { key: "m", name: "USB mic", volume: win.Volume { scalar: 0.6, db: 10.0, min_db: -10.0, max_db: 30.0 } }) }
+    let f = LevelFacts { bus: 3, bus_name: "Relay Mic", bus_gain_db: 0.0, bus_mute: false, strips: [mic] }
+    let (stages, fixes, summary) = check_levels(f)
+    // A mic's gain is the setup's to choose.
+    assert fixes.is_empty() && summary.starts_with("Everything")
+    assert stages[0].what == "Windows' level for USB mic" && stages[0].value == "60 %"
+    assert stages[stages.len() - 1].what == "What happens next"
+}
+
+test "missing Relay speakers are called out" {
+    let s = desktop(0.0, relay_speakers(1.0, 0.0))
+    s.device = .None
+    let f = LevelFacts { bus: 7, bus_name: "Speakers", bus_gain_db: 0.0, bus_mute: false, strips: [s], device: .Some(speakers(0.5, -12.0)) }
+    let (stages, fixes, summary) = check_levels(f)
+    assert !stages[0].ok && stages[0].value == "Not found"
+    assert fixes.is_empty()
+    assert summary.starts_with("Something")
+}

@@ -1,0 +1,44 @@
+namespace dsp
+
+test "a recording survives a WAV file" {
+    let s = [0.0f32, 0.5, -0.5, 1.0, -1.0, 0.25]
+    let bytes = wav_encode(s, 2, 44100)
+    assert bytes.len() == 44 + 12
+    let .Some(w) = wav_decode(bytes) else { assert false; return }
+    assert w.rate == 44100 && w.channels == 2 && w.samples.len() == 6
+    for i in 0..6 { assert std.f32.abs(w.samples[i] - s[i]) < 0.0001 }
+}
+
+test "24-bit and float WAV files are read" {
+    let h = wav_encode([], 1, 48000)
+    // As 24-bit PCM: bits per sample at 34, block align at 32.
+    h[34] = 24
+    h[32] = 3
+    h[40] = 6
+    for x in [0x00u8, 0x00, 0x40, 0x00, 0x00, 0xc0] { h.push(x) }
+    let .Some(w) = wav_decode(h) else { assert false; return }
+    assert w.samples.len() == 2 && w.samples[0] == 0.5 && w.samples[1] == -0.5
+    let f = wav_encode([], 1, 48000)
+    f[20] = 3
+    f[34] = 32
+    f[40] = 4
+    let bits = std.f32.to_bits(0.75)
+    for k in 0..4u32 { f.push(((bits >> (k * 8)) & 0xff).to_u8()) }
+    let .Some(w2) = wav_decode(f) else { assert false; return }
+    assert w2.samples.len() == 1 && w2.samples[0] == 0.75
+}
+
+test "other files are not WAV" {
+    assert wav_decode([]).is_none()
+    assert wav_decode(std.bytes.of_str("RIFF....AVI LIST")).is_none()
+}
+
+test "the reference sound is at an ordinary level and never near full scale" {
+    let s = reference_sound(48000, 3.0)
+    assert s.len() == 288000
+    let a = Analyzer.new(48000)
+    a.push_interleaved(s, 2)
+    let m = a.finish()
+    assert m.rms_db > -24.0 && m.rms_db < -14.0
+    assert m.peak_db < -3.0 && m.clipped == 0
+}

@@ -15,6 +15,8 @@ priv fn default_window() -> (State, ui.Scene<Msg>) needs { std.sys.Fs } {
 }
 
 priv fn step(mut w: ui.Scene<Msg>, s: State) {
+    // As the window does after handling messages: draw again.
+    w.invalidate()
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
 }
@@ -84,6 +86,9 @@ test "pressing a name renames it in place: Enter keeps the new one, Escape the o
     } }
 }
 
+/// A part of the effects editor's sheet.
+priv fn sheet(rest: str) -> ui.Id { ui.key("window").child("fx-editor").child("place").child("sheet").child(rest) }
+
 test "FX opens the editor for its card and never switches effects" {
     provide { std.Unsafe } { provide { win.Api, win.Call, std.sys.Host } {
         let p = Post { mail: std.sync.Mutex.new(Mail {}) }
@@ -93,11 +98,16 @@ test "FX opens the editor for its card and never switches effects" {
         let desk = Target.Strip { id: 4 }
         let before = s.effects_of(mic)
         click(mut w, mut s, p, part(mic, .Mics).child("keys").child("fx"))
-        assert s.fx == .Some(mic)
+        assert s.fx == .Some(mic) && s.effects_of(mic) == before
+        // The editor covers the mixer until Done.
+        click(mut w, mut s, p, sheet("top").child("done"))
+        assert s.fx.is_none()
         click(mut w, mut s, p, part(desk, .Computer).child("keys").child("fx"))
         assert s.fx == .Some(desk) && s.effects_of(mic) == before
-        click(mut w, mut s, p, part(desk, .Computer).child("keys").child("fx"))
-        assert s.fx.is_none()
+        // Picking an effect shows it and switches nothing.
+        let fx = s.effects_of(desk)
+        click(mut w, mut s, p, sheet("body").child("rail").child("gate"))
+        assert s.sound.part == .Gate && s.effects_of(desk) == fx
         let Post { mail } = move p
         let _ = mail.into_inner()
     } }

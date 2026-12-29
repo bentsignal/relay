@@ -1,0 +1,191 @@
+/// The effects editor's own state, what its controls send, and how the window starts the mic
+/// setup and the level check. Both of those run in the engine; the window only shows
+/// `EngineState.mic_setup` and `levels`, so a setup started with `relayctl` shows here too.
+namespace app
+
+/// A setting that can be typed into.
+@derive(Copy, Eq) pub enum FieldKey { Param { f: FxField }, Band { i: u64, what: BandField } }
+
+/// What is being typed into a field, before Enter.
+pub struct Typing { pub key: FieldKey, pub text: str }
+
+/// A small list open in the editor: a band's kinds, or the EQ presets.
+@derive(Copy, Eq) pub enum Popup { Closed, Kind { i: u64 }, Presets, ConfirmReset }
+
+pub struct Sound {
+    /// The effect whose settings show.
+    pub part: FxPart = .Eq
+    /// The EQ band picked last, drawn larger.
+    pub band: u64 = 0
+    pub typing: Option<Typing> = .None
+    pub popup: Popup = .Closed
+    /// The level check's test sound was played, so it asks how loud it was.
+    pub tested: bool = false
+}
+
+/// Forgets what was half done in the editor.
+pub fn Sound.leave(mut s: Sound) {
+    s.typing = .None
+    s.popup = .Closed
+}
+
+pub enum SoundMsg {
+    Pick { part: FxPart }
+    PickBand { i: u64 }
+    Type { key: FieldKey, text: str }
+    /// Enter, or leaving the field: the typed value is used.
+    Commit { key: FieldKey }
+    /// Escape: the typed value is dropped.
+    Cancel
+    Open { popup: Popup }
+    Kind { i: u64, kind: dsp.FilterKind }
+    BandOn { i: u64 }
+    Preset { name: str }
+    ResetEq
+    ResetAll
+    /// A press on the EQ picture: picks the band it is on, then works as `Msg.EqPress`.
+    EqPress { target: Target, x: f32, y: f32, w: f32, h: f32, clicks: u32 }
+    LevelCheck { bus: u32 }
+    TestSound { bus: u32 }
+    /// How loud the test sound was. Anything but Good plays it again.
+    Judge { bus: u32, answer: proto.Answer }
+}
+
+/// Starts the guided microphone setup for input `strip`.
+pub fn mic_setup_msg(strip: u32) -> Msg { .Cmd { command: .StartMicSetup { strip } } }
+
+/// Opens "Why is it quiet or loud?" for output `bus`.
+pub fn level_check_msg(bus: u32) -> Msg { .Sound { m: .LevelCheck { bus } } }
+
+/// The output a level check of `t` looks at: the bus itself, or where an input goes first,
+/// preferring an output with a device.
+pub fn check_bus(s: State, t: Target) -> u32 {
+    match t {
+        .Bus { id } => id
+        .Strip { id } => {
+            let .Some(i) = s.strip_at(id) else { return 0 }
+            let routes = s.engine.mixer.strips[i].routes
+            for b in routes {
+                if s.bus_at(b) is .Some(j) { if s.engine.mixer.buses[j].sink is .Device { .. } { return b } }
+            }
+            if routes.len() > 0 { routes[0] } else { 0 }
+        }
+    }
+}
+
+/// What the editor offers to set up for `t`: the mic setup for a microphone or another sound
+/// device, the level check for computer sound, a program and outputs.
+@derive(Copy, Eq) pub enum Helper { Mic, Levels, Neither }
+
+pub fn helper_of(s: State, t: Target) -> Helper {
+    match t {
+        .Bus { .. } => .Levels
+        .Strip { id } => {
+            let .Some(i) = s.strip_at(id) else { return .Neither }
+            match s.engine.mixer.strips[i].source {
+                .Device { .. } | .Loopback { .. } => .Mic
+                .Virtual { .. } | .App { .. } => if check_bus(s, t) != 0 { .Levels } else { .Neither }
+                _ => .Neither
+            }
+        }
+    }
+}
+
+pub fn State.on_sound(mut s: State, p: Post, move m: SoundMsg) needs { win.Os } {
+    match m {
+        .Pick { part } => { s.sound.part = part; s.sound.leave() }
+        .PickBand { i } => s.sound.band = i
+        .Type { key, text } => s.sound.typing = .Some(Typing { key, text: text.clone() })
+        .Commit { key } => s.commit(p, key)
+        .Cancel => s.sound.typing = .None
+        .Open { popup } => s.sound.popup = if s.sound.popup == popup { .Closed } else { popup }
+        .Kind { i, kind } => {
+            s.sound.popup = .Closed
+            s.edit_fx(p) { mut fx =>
+                if i < fx.eq.len() {
+                    fx.eq[i].kind = kind
+                    fx.eq[i].enabled = true
+                    fx.eq_enabled = true
+                }
+            }
+        }
+        .BandOn { i } => s.edit_fx(p) { mut fx => if i < fx.eq.len() { fx.eq[i].enabled = !fx.eq[i].enabled } }
+        .Preset { name } => {
+            s.sound.popup = .Closed
+            let .Some(t) = s.fx else { return }
+            let .Some(bands) = dsp.eq_preset(name) else { return }
+            // Here at once; the engine does the same with the command.
+            if s.effects_of(t) is .Some(fx) {
+                let f = fx.clone()
+                f.eq = bands.clone()
+                f.eq_enabled = name != "Flat" || f.eq_enabled
+                s.apply(match t { .Strip { id } => proto.Command.SetStripEffects { id, effects: f }, .Bus { id } => proto.Command.SetBusEffects { id, effects: f } })
+            }
+            p.send(.Command { command: .SetEqPreset { part: part_of(t), preset: name.clone() } })
+        }
+        .ResetEq => {
+            s.sound.typing = .None
+            s.edit_fx(p) { mut fx => fx.eq = dsp.EqBand.default_layout() }
+        }
+        .ResetAll => {
+            s.sound.leave()
+            if s.fx is .Some(t) { s.set_effects(p, t, proto.Effects {}) }
+        }
+        .EqPress { target, x, y, w, h, clicks } => {
+            if s.effects_of(target) is .Some(fx) { if nearest_band(fx.eq, x, y, w, h, 12.0) is .Some(i) { s.sound.band = i } }
+            s.sound.popup = .Closed
+            s.on(p, .EqPress { target, x, y, w, h, clicks })
+        }
+        .LevelCheck { bus } => {
+            s.sound.tested = false
+            p.send(.Command { command: .CheckLevels { bus } })
+        }
+        .Judge { bus, answer } => {
+            s.sound.tested = answer != .Good
+            p.send(.Command { command: .LevelAnswer { bus, answer } })
+        }
+        .TestSound { bus } => {
+            s.sound.tested = true
+            p.send(.Command { command: .PlayTestSound { bus } })
+        }
+    }
+}
+
+pub fn part_of(t: Target) -> proto.Part { match t { .Strip { id } => .Strip { id }, .Bus { id } => .Bus { id } } }
+
+/// Changes the open editor's effects with `change`, here and in the engine.
+priv fn State.edit_fx(mut s: State, p: Post, change: |mut proto.Effects| -> ()) {
+    let .Some(t) = s.fx else { return }
+    let .Some(fx) = s.effects_of(t) else { return }
+    let f = fx.clone()
+    change(mut f)
+    s.set_effects(p, t, f)
+}
+
+/// Uses what was typed into `key`. Text that isn't a number leaves the setting as it was.
+priv fn State.commit(mut s: State, p: Post, key: FieldKey) {
+    let .Some(typed) = s.sound.typing else { return }
+    if typed.key != key { return }
+    let text = typed.text.clone()
+    s.sound.typing = .None
+    let .Some(x) = parse_number(text) else { return }
+    s.edit_fx(p) { mut fx =>
+        match key {
+            .Param { f } => field_set(mut fx, f, x)
+            .Band { i, what } => band_set(mut fx, i, what, x)
+        }
+    }
+}
+
+/// What a field shows: what is being typed into it, or its value.
+pub fn field_text(s: State, key: FieldKey, value: str) -> str {
+    if s.sound.typing is .Some(t) { if t.key == key { return t.text.clone() } }
+    value.clone()
+}
+
+/// The editor, then the level check and the mic setup over it, when they are open.
+pub fn sound_layer(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
+    if s.fx is .Some(t) { if s.effects_of(t).is_some() { fx_editor(s, t, w, h, mut v) } }
+    if s.engine.levels.bus != 0 { level_check(s, w, h, mut v) }
+    if !(s.engine.mic_setup.step is .Off) { mic_setup(s, w, h, mut v) }
+}
