@@ -1,6 +1,7 @@
 /// `codec`: Opus audio coding (libopus) and voice noise suppression (RNNoise).
 ///
-/// Links the static `opus.lib` and `rnnoise.lib` that `native/build.sh` builds into `out/native`,
+/// Links the static `opus.lib` and `rnnoise.lib` that `native/build.sh` builds into `out/native`
+/// (`libopus.a` and `librnnoise.a` from `native/build-macos.sh` on a Mac),
 /// plus `native/shim.c`, which wraps Opus's variadic ctl calls. Callers wire `provide { codec.Native }`
 /// and depend on it with `Dep { name: "codec", allow_ffi: true }`.
 Package {
@@ -23,6 +24,12 @@ Package {
             "rnnoise_process_frame",
         ]
         windows: Link {
+            c_sources: ["native/shim.c"]
+            c_flags: ["-O2"]
+            libs: ["opus", "rnnoise"]
+            lib_dirs: ["out/native"]
+        }
+        macos: Link {
             c_sources: ["native/shim.c"]
             c_flags: ["-O2"]
             libs: ["opus", "rnnoise"]
