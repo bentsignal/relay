@@ -104,7 +104,7 @@ pub fn step_at(m: proto.MicSetup) -> u64 {
 priv fn ready(s: State, m: proto.MicSetup, w: f32, mut v: ui.View<Msg>) {
     let th = s.theme
     if m.room.is_none() {
-        para(mut v, "intro", "Relay will listen to your microphone three times, a few seconds each. From that it sets Windows' level for the mic, Relay's gain, the noise suppression and gate, the compressor and limiter, and a gentle EQ. Then you hear the result, and you can undo all of it.", w, th)
+        para(mut v, "intro", "Relay will listen to your microphone three times, a few seconds each. From that it sets ${proto.os_owner()} level for the mic, Relay's gain, the noise suppression and gate, the compressor and limiter, and a gentle EQ. Then you hear the result, and you can undo all of it.", w, th)
         take_card(s, "room", "1", "Stay quiet", "Sit as you normally do and don't speak for ${fixed(LISTEN_ROOM_S, 0)} seconds, so Relay hears your room: fans, the computer, the street.", w, mut v)
         bottom_actions(mut v, th) { mut v => big_button(mut v, "go", "Listen to the room", true, th, listen(.Room, LISTEN_ROOM_S)) }
         return
@@ -176,7 +176,7 @@ pub fn room_words(m: dsp.Measure) -> str {
 }
 
 pub fn voice_words(m: dsp.Measure) -> str {
-    if m.clips() { "cut off at the top: too loud for Windows' level" }
+    if m.clips() { "cut off at the top: too loud for ${proto.os_owner()} level" }
     else if m.active_db < dsp.QUIET_SOURCE_DB { "very quiet" }
     else { "loudest moments at ${fixed(m.high_db, 0)} dB" }
 }

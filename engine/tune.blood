@@ -441,10 +441,10 @@ priv fn Engine.mic_apply(mut e: Engine) needs { video.Os, win.Opened, std.Unsafe
             let ok = try { win.set_volume_db(key, v.db + plan.windows_change_db)?; true } catch { win.Error { .. } => false }
             let after = try { win.device_volume(key)? } catch { win.Error { .. } => v }
             if ok {
-                changes.push("Windows' level for this microphone: ${percent_of(v.scalar)} → ${percent_of(after.scalar)}, because ${windows_reason(plan.windows_change_db, loud.clips() || normal.clips())}.")
+                changes.push("${proto.os_owner_cap()} level for this microphone: ${percent_of(v.scalar)} → ${percent_of(after.scalar)}, because ${windows_reason(plan.windows_change_db, loud.clips() || normal.clips())}.")
                 e.tuner.mic.windows_level = std.f32.round(after.scalar * 100.0)
             } else {
-                changes.push("Windows' level for this microphone should move by ${dsp.signed_db(plan.windows_change_db)}, but Windows didn't allow it.")
+                changes.push("${proto.os_owner_cap()} level for this microphone should move by ${dsp.signed_db(plan.windows_change_db)}, but ${proto.os_name()} didn't allow it.")
             }
         }
         .None => {}
@@ -505,7 +505,7 @@ priv fn Engine.mic_answer(mut e: Engine, answer: proto.Answer) needs { video.Os,
         e.handle(.SetStripEffects { id: strip, effects: fx })
         e.tuner.mic.changes.push("Compressor makeup ${dsp.signed_db(m)}: the gain is at its top.")
     }
-    if g == s.gain_db && m == makeup { e.tuner.mic.changes.push(if step > 0.0 { "Relay can't make it any louder here. Raise the microphone's own level in Windows." } else { "Relay can't make it any quieter here." }) }
+    if g == s.gain_db && m == makeup { e.tuner.mic.changes.push(if step > 0.0 { "Relay can't make it any louder here. Raise the microphone's own level in ${proto.os_name()}." } else { "Relay can't make it any quieter here." }) }
     e.tuner.mic.can_undo = true
     e.mic_play()
 }

@@ -1,0 +1,116 @@
+/// A device's own volume and mute, as the Sound settings slider and the menu bar show them. Some
+/// devices have one control for all channels (element 0), others one per channel, some none at all
+/// (most audio interfaces' outputs, HDMI).
+namespace mac
+
+priv const VOLUME_SCALAR: u32 = 0x766f_6c6d
+priv const VOLUME_DB: u32 = 0x766f_6c64
+priv const VOLUME_RANGE_DB: u32 = 0x7664_6223
+priv const MUTE_CONTROL: u32 = 0x6d75_7465
+/// Channels looked at when there is no main control.
+priv const MOST_CHANNELS: u32 = 8
+
+/// A device's volume: as its slider shows it (0 to 1) and in dB, with how far it goes. `control`
+/// is false when it has none, which reads as full volume.
+@derive(Copy, Eq)
+pub struct Volume {
+    pub scalar: f32 = 1.0
+    pub db: f32 = 0.0
+    pub min_db: f32 = 0.0
+    pub max_db: f32 = 0.0
+    pub muted: bool = false
+    pub control: bool = false
+}
+
+priv fn scope_of(input: bool) -> u32 { if input { SCOPE_INPUT } else { SCOPE_OUTPUT } }
+
+/// The elements that have `selector`: the main one, else each channel's.
+priv fn elements_with(id: u32, selector: u32, scope: u32) -> Vec<u32> needs { Os } {
+    if Api.has_property(id, Address { selector, scope, element: 0 }) != 0 { return [0] }
+    let out: Vec<u32> = []
+    for e in 1..MOST_CHANNELS + 1 {
+        if Api.has_property(id, Address { selector, scope, element: e }) != 0 { out.push(e) }
+    }
+    out
+}
+
+priv fn f32_at(id: u32, a: Address) -> Option<f32> needs { Os } {
+    let out: Vec<f32> = [0.0]
+    let size: u32 = 4
+    if Api.property_f32(id, a, 0, 0, mut size, mut out.view_of_mut()) != 0 { return .None }
+    .Some(out[0])
+}
+
+/// The volume of device `uid`'s input or output side; `.None` when there is no such device.
+pub fn volume_of(uid: str, input: bool) -> Option<Volume> needs { Os } {
+    let id = device_by_uid(uid)
+    if id == 0 { return .None }
+    let scope = scope_of(input)
+    let v = Volume {}
+    let elements = elements_with(id, VOLUME_SCALAR, scope)
+    if !elements.is_empty() {
+        // Several channels: the loudest, as the slider shows.
+        let first = true
+        for e in elements {
+            let s = f32_at(id, Address { selector: VOLUME_SCALAR, scope, element: e }) ?? 1.0
+            let d = f32_at(id, Address { selector: VOLUME_DB, scope, element: e }) ?? 0.0
+            if first || s > v.scalar { v.scalar = s; v.db = d }
+            first = false
+        }
+        let range: Vec<f64> = [0.0, 0.0]
+        let size: u32 = 16
+        if Api.property_f64(id, Address { selector: VOLUME_RANGE_DB, scope, element: elements[0] }, 0, 0, mut size, mut range.view_of_mut()) == 0 {
+            v.min_db = range[0].to_f32()
+            v.max_db = range[1].to_f32()
+        }
+        v.control = true
+    }
+    for e in elements_with(id, MUTE_CONTROL, scope) {
+        let m: Vec<u32> = [0]
+        let size: u32 = 4
+        if Api.property_u32s(id, Address { selector: MUTE_CONTROL, scope, element: e }, 0, 0, mut size, mut m.view_of_mut()) == 0 && m[0] != 0 { v.muted = true }
+    }
+    .Some(v)
+}
+
+/// Sets every volume control of the side, by `selector`. False when there is none or it refused.
+priv fn set_all(uid: str, input: bool, selector: u32, value: f32) -> bool needs { Os } {
+    let id = device_by_uid(uid)
+    if id == 0 { return false }
+    let scope = scope_of(input)
+    let elements = elements_with(id, selector, scope)
+    if elements.is_empty() { return false }
+    let v: Vec<f32> = [value]
+    let ok = true
+    for e in elements {
+        if Api.set_property_f32(id, Address { selector, scope, element: e }, 0, 0, 4, v.view_of()) != 0 { ok = false }
+    }
+    ok
+}
+
+/// Sets the volume from 0 to 1, as the slider does.
+pub fn set_volume_scalar(uid: str, input: bool, scalar: f32) -> bool needs { Os } {
+    set_all(uid, input, VOLUME_SCALAR, std.f32.clamp(scalar, 0.0, 1.0))
+}
+
+/// Sets the volume in dB, within the device's range.
+pub fn set_volume_db(uid: str, input: bool, db: f32) -> bool needs { Os } {
+    let .Some(now) = volume_of(uid, input) else { return false }
+    if !now.control { return false }
+    set_all(uid, input, VOLUME_DB, std.f32.clamp(db, now.min_db, now.max_db))
+}
+
+/// Mutes or unmutes the side. True when it has no mute and `muted` is false: there is nothing to undo.
+pub fn set_mute(uid: str, input: bool, muted: bool) -> bool needs { Os } {
+    let id = device_by_uid(uid)
+    if id == 0 { return false }
+    let scope = scope_of(input)
+    let elements = elements_with(id, MUTE_CONTROL, scope)
+    if elements.is_empty() { return !muted }
+    let v: Vec<u32> = [if muted { 1 } else { 0 }]
+    let ok = true
+    for e in elements {
+        if Api.set_property_u32s(id, Address { selector: MUTE_CONTROL, scope, element: e }, 0, 0, 4, v.view_of()) != 0 { ok = false }
+    }
+    ok
+}

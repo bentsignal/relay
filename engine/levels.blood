@@ -83,8 +83,8 @@ pub fn check_levels(f: LevelFacts) -> (Vec<proto.LevelStage>, Vec<LevelFix>, str
         let up: f32 = 0.0
         for a in s.apps {
             let low = a.muted || a.scalar < APP_LOW
-            let advice = if a.muted { "Muted in Windows' volume mixer. Fix unmutes it." } else if low { "Turned down in Windows' volume mixer. Fix sets it to 100 %." } else { "" }
-            stages.push(proto.LevelStage { what: "${owner(a.name)} volume in Windows", value: if a.muted { "Muted" } else { percent(a.scalar) }, ok: !low, advice, group: s.name.clone() })
+            let advice = if a.muted { "Muted in ${proto.os_owner()} volume mixer. Fix unmutes it." } else if low { "Turned down in ${proto.os_owner()} volume mixer. Fix sets it to 100 %." } else { "" }
+            stages.push(proto.LevelStage { what: "${owner(a.name)} volume in ${proto.os_name()}", value: if a.muted { "Muted" } else { percent(a.scalar) }, ok: !low, advice, group: s.name.clone() })
             if low && s.device.is_some() {
                 let key = match s.device { .Some(d) => d.key.clone(), .None => "" }
                 fixes.push(.App { key, process: a.process.clone(), scalar: 1.0 })
@@ -97,18 +97,18 @@ pub fn check_levels(f: LevelFacts) -> (Vec<proto.LevelStage>, Vec<LevelFix>, str
                 if s.kind == .Computer {
                     let off = v.muted || v.scalar < 0.99
                     let advice = if off { "Relay's speakers should pass sound on as it is. Fix sets them to 100 % and turns ${out_name} down to match." } else { "" }
-                    stages.push(proto.LevelStage { what: "Windows' volume for ${d.name}", value: if v.muted { "Muted" } else { percent(v.scalar) }, ok: !off, advice, group: s.name.clone() })
+                    stages.push(proto.LevelStage { what: "${proto.os_owner_cap()} volume for ${d.name}", value: if v.muted { "Muted" } else { percent(v.scalar) }, ok: !off, advice, group: s.name.clone() })
                     if off {
                         fixes.push(.DeviceScalar { key: d.key.clone(), scalar: 1.0 })
                         if !v.muted { up += v.max_db - v.db }
                     }
                 } else if s.kind == .Mic {
-                    stages.push(proto.LevelStage { what: "Windows' level for ${d.name}", value: if v.muted { "Muted" } else { percent(v.scalar) }, ok: !v.muted, advice: if v.muted { "The microphone is muted in Windows. Fix unmutes it." } else { "Set up my mic sets this for you." }, group: s.name.clone() })
+                    stages.push(proto.LevelStage { what: "${proto.os_owner_cap()} level for ${d.name}", value: if v.muted { "Muted" } else { percent(v.scalar) }, ok: !v.muted, advice: if v.muted { "The microphone is muted in ${proto.os_name()}. Fix unmutes it." } else { "Set up my mic sets this for you." }, group: s.name.clone() })
                     if v.muted { fixes.push(.DeviceUnmute { key: d.key.clone() }) }
                 }
             }
             .None => if s.kind == .Computer {
-                stages.push(proto.LevelStage { what: "Relay's speakers", value: "Not found", ok: false, advice: "Windows doesn't list Relay's speakers, so programs can't play into this input. Install them again in Settings, under Relay's devices.", group: s.name.clone() })
+                stages.push(proto.LevelStage { what: "Relay's speakers", value: "Not found", ok: false, advice: "${proto.os_name()} doesn't list Relay's speakers, so programs can't play into this input. Install them again in Settings, under Relay's devices.", group: s.name.clone() })
             }
         }
         let gain_off = s.kind != .Mic && std.f32.abs(s.gain_db) > GAIN_OFF_DB
@@ -139,7 +139,7 @@ pub fn check_levels(f: LevelFacts) -> (Vec<proto.LevelStage>, Vec<LevelFix>, str
         .Some(d) => {
             let v = d.volume
             let silent = v.muted || v.scalar < 0.05
-            stages.push(proto.LevelStage { what: "Windows' volume for ${d.name}", value: if v.muted { "Muted" } else { percent(v.scalar) }, ok: !silent, advice: if v.muted { "Muted in Windows. Fix unmutes it." } else if silent { "Almost off. Fix sets it to 25 %." } else { "This is where to set how loud you hear it." } })
+            stages.push(proto.LevelStage { what: "${proto.os_owner_cap()} volume for ${d.name}", value: if v.muted { "Muted" } else { percent(v.scalar) }, ok: !silent, advice: if v.muted { "Muted in ${proto.os_name()}. Fix unmutes it." } else if silent { "Almost off. Fix sets it to 25 %." } else { "This is where to set how loud you hear it." } })
             if v.muted { fixes.push(.DeviceUnmute { key: d.key.clone() }) }
             if silent && !v.muted {
                 fixes.push(.DeviceScalar { key: d.key.clone(), scalar: 0.25 })

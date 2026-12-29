@@ -144,7 +144,7 @@ pub fn plan_mic(noise: Measure, normal: Measure, loud: Measure, windows: Option<
     }
     plan.windows_change_db = change
     if clipped && windows.is_none() {
-        plan.notes.push("Your loud voice was cut off before it reached Relay, and Windows has no level for this microphone: turn down the gain on the microphone or its interface.")
+        plan.notes.push("Your loud voice was cut off before it reached Relay, and ${system()} has no level for this microphone: turn down the gain on the microphone or its interface.")
     }
     // The levels once Windows' level has moved.
     let speech = normal.active_db + change
@@ -163,7 +163,7 @@ pub fn plan_mic(noise: Measure, normal: Measure, loud: Measure, windows: Option<
         plan.notes.push("Gain ${signed_db(plan.gain_db)}, the most Relay gives, and ${signed_db(std.f32.round(makeup * 2.0) / 2.0)} more from the compressor: your normal voice sits near ${db1(SPEECH_TARGET_DB - short)} dB.")
     }
     if short > 2.0 || (makeup >= 0.5 && plan.windows_change_db <= 0.0) {
-        plan.notes.push("Your microphone comes in very quietly. Turning it up on the microphone itself, or in Windows' sound settings, would add less hiss than Relay's gain.")
+        plan.notes.push("Your microphone comes in very quietly. Turning it up on the microphone itself, or in ${sound_settings()}, would add less hiss than Relay's gain.")
     }
     let after = plan.gain_db + makeup
 
@@ -248,3 +248,7 @@ pub fn voice_eq(voice: Measure, room: Measure) -> (Vec<EqBand>, Vec<str>) {
 
 /// Rounded to half a dB.
 priv fn half(x: f32) -> f32 { std.f32.round(x * 2.0) / 2.0 }
+
+/// The system, as notes name it.
+priv fn system() -> str { if std.os.target() is .MacOs { "macOS" } else { "Windows" } }
+priv fn sound_settings() -> str { if std.os.target() is .MacOs { "System Settings, under Sound" } else { "Windows' sound settings" } }

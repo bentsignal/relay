@@ -60,7 +60,7 @@ pub fn mic_lines(e: proto.EngineState) -> Vec<str> {
     if m.room is .Some(r) { lines.push(if r.floor_db <= -119.0 { "  Room: silent." } else { "  Room: the quiet between sounds is at ${db_text(r.floor_db)}." }) }
     if m.normal is .Some(n) { lines.push("  Normal voice: ${db_text(n.active_db)} on average, loudest moments ${db_text(n.high_db)}${if n.clipped > 0 { ", cut off at the top" } else { "" }}.") }
     if m.loud is .Some(l) { lines.push("  Loud voice: loudest moments ${db_text(l.high_db)}${if l.clipped > 0 { ", cut off at the top" } else { "" }}.") }
-    if m.windows_level >= 0.0 { lines.push("  Windows' level for the microphone: ${std.text.fmt_f32_fixed(m.windows_level, 0)} %.") }
+    if m.windows_level >= 0.0 { lines.push("  ${proto.os_owner_cap()} level for the microphone: ${std.text.fmt_f32_fixed(m.windows_level, 0)} %.") }
     for c in m.changes { lines.push("  ${c}") }
     if m.can_undo { lines.push("  Undo it all with relayctl mic ${m.strip} undo.") }
     lines
@@ -208,8 +208,8 @@ pub fn volume(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Clock, std.s
     let errors = s.errors
     s.command(.SetDeviceVolume { key: d.key.clone(), percent: p })
     s.linger(400)
-    if s.errors > errors { fail Failed { why: "Windows didn't take it." } }
-    out_line("Windows' volume for \"${d.name}\" is ${std.text.fmt_f32_fixed(p, 0)} %.")
+    if s.errors > errors { fail Failed { why: "${proto.os_name()} didn't take it." } }
+    out_line("${proto.os_owner_cap()} volume for \"${d.name}\" is ${std.text.fmt_f32_fixed(p, 0)} %.")
 }
 
 /// `play <output> <file.wav>`.
