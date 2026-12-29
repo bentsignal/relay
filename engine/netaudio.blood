@@ -10,6 +10,8 @@ priv const NET_FRAME: u64 = 240
 priv const NET_BITRATE: i32 = 192000
 /// The most lost packets made up for at once.
 priv const MAX_CONCEAL: u32 = 10
+/// Packets this far behind are late; further behind, the sender started again and counts afresh.
+priv const MAX_LATE: u32 = 200
 
 pub linear enum NetAudioJob {
     Receive { peer: str, stream: u32, writer: mixer.PipeWriter }
@@ -231,18 +233,36 @@ priv fn send(svc: net.Service, mut s: Sender, mut pcm: Vec<f32>, mut packet: Vec
 
 priv fn receive(mut r: Receiver, f: net.AudioFrame, mut pcm: Vec<f32>) needs { codec.Native } {
     match r.next_seq {
-        .Some(expected) => {
-            let ahead = f.seq - expected
-            // Older than what was played: too late.
-            if ahead > 0x8000_0000 { return }
-            for _ in 0..std.num.min(ahead, MAX_CONCEAL) {
+        .Some(expected) => match lost_before(expected, f.seq) {
+            .Some(lost) => for _ in 0..lost {
                 let n = try { r.dec.decode_lost(mut pcm[0..NET_FRAME * 2])? } catch { _ => 0 }
                 if n > 0 { let _ = r.writer.write_interleaved(pcm[0..n * 2]) }
             }
+            .None => return
         }
         .None => {}
     }
     r.next_seq = .Some(f.seq + 1)
     let n = try { r.dec.decode(f.payload.view_of(), mut pcm.view_of_mut())? } catch { _ => 0 }
     if n > 0 { let _ = r.writer.write_interleaved(pcm[0..n * 2]) }
+}
+
+/// How many lost packets to make up for before packet `seq` when `expected` was next, or `.None`
+/// when it is too late to play. Sequence numbers wrap, and start again when the sender does.
+pub fn lost_before(expected: u32, seq: u32) -> Option<u32> {
+    let ahead = seq.wrapping_sub(expected)
+    if ahead < 0x8000_0000 { return .Some(std.num.min(ahead, MAX_CONCEAL)) }
+    if expected.wrapping_sub(seq) <= MAX_LATE { .None } else { .Some(0) }
+}
+
+test "packet numbers wrap, and a sender that starts again is heard" {
+    assert lost_before(5, 5) == .Some(0)
+    assert lost_before(5, 8) == .Some(3)
+    assert lost_before(5, 500) == .Some(MAX_CONCEAL)
+    assert lost_before(0xffff_fffe, 1) == .Some(3)
+    // A little behind: late, dropped.
+    assert lost_before(5, 4) == .None
+    assert lost_before(1, 0xffff_ffff) == .None
+    // Far behind: the sender started again from 0.
+    assert lost_before(90000, 0) == .Some(0)
 }

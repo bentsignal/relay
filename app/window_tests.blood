@@ -165,3 +165,21 @@ test "after an output is removed, its card and every Send to button show the sam
         assert w.rect_of(part(.Strip { id: 3 }, .Mics).child("routes").child("b9")).is_none()
     }
 }
+
+test "the card says which way sound goes" {
+    let p = proto.Peer { id: "pc", name: "PC", incoming: [proto.RemoteStream { id: 7, kind: .Audio, name: "To Mac" }] }
+    let m = proto.MixerConfig {
+        strips: [
+            proto.Strip { id: 1, name: "Computer sound", source: .Virtual { index: 0 } }
+            proto.Strip { id: 2, name: "From PC", source: .Network { peer: "pc", stream: 7 }, routes: [3], mute: true }
+        ]
+        buses: [proto.Bus { id: 3, name: "Headphones", sink: .Device { key: "hp", name: "Headphones" } }, proto.Bus { id: 4, name: "To PC", sink: .Network { peer: "pc" } }]
+    }
+    assert sound_text(m, p) == "Its sound is muted here"
+    m.strips[1].mute = false
+    assert sound_text(m, p) == "Hearing its sound"
+    m.strips[0].routes = [4]
+    assert sound_text(m, p) == "Sound both ways"
+    assert sound_text(m, proto.Peer { id: "pc", name: "PC" }) == "Sending sound"
+    assert sound_text(proto.MixerConfig {}, proto.Peer { id: "pc", name: "PC" }) == ""
+}
