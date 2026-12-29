@@ -4,9 +4,11 @@ Free, open source audio and video routing for Windows (macOS next), in [Blood](h
 behind virtual devices, effects on every input and output, and sound and video between computers on the same
 network. A modern replacement for VoiceMeeter, light and quiet: two small programs and no Electron.
 
-The owner comes with ideas and tries what comes of them on another computer; this one is only for agents. So every
-idea becomes a branch, a pull request, and a build of it that the owner picks inside Relay. Do all of that without
-being asked, and never tell them to run a file from here.
+The owner comes with ideas and tries what comes of them on another computer; this one is only for agents. While
+Relay is still taking shape and shipped to nobody, work goes straight onto `main` in small, tested commits, and
+`bash tools/dev.sh` on `main` publishes the one build the owner tries, **main**, inside Relay. A branch and pull
+request only for an either/or the owner should compare, or when they ask. Do all of that without being asked, and
+never tell them to run a file from here.
 
 - Making a change: [.agents/skills/relay-change](.agents/skills/relay-change/SKILL.md)
 - Releasing: [.agents/skills/relay-release](.agents/skills/relay-release/SKILL.md). Only when the owner asks.
@@ -135,7 +137,7 @@ folder with each other, so one must cope with what another saved.
 ## macOS
 
 The engine, the window, the menu bar item, the network, the virtual devices and video run on the same shared
-packages. The Rust version, the reference for the port, is on `main` (`git show main:crates/...`).
+packages. The Rust version, the reference for the port, is in history (`git show 9de7184:crates/...`).
 
 - **Seams, not forks.** The engine and the window call `win` as before. `win.Os` also holds `mac.Api`, and the
   `win` functions the shared code calls (devices, streams, paths, processes) begin with

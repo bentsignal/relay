@@ -1,6 +1,6 @@
 ---
 name: relay-change
-description: How any idea for Relay becomes something the owner can try and then ship - branch, pull request, a build they pick inside Relay, feedback, "ship it". Use at the start of every feature, fix or tweak, when there is feedback on one, and when the owner says ship it, merge it or looks good.
+description: How any idea for Relay becomes something the owner can try - straight onto main, and the build main they pick inside Relay; a pull request only for an either/or. Use at the start of every feature, fix or tweak, when there is feedback on one, and when the owner says ship it, merge it or looks good.
 ---
 
 # Changing Relay
@@ -16,9 +16,10 @@ for a change, fix that; do not make another way in.
 
 ## Starting
 
-One idea, one branch, one pull request. Branch from an up-to-date `origin/main`; in a worktree when the main
-checkout has other work in it. Nothing is committed to `main` itself. An idea that needs another one that is
-not shipped yet branches from that one, and its pull request says so with its base.
+While Relay is shipped to nobody (the owner says when that changes), changes go straight onto `main`: pull,
+make the change in small working commits, push. Several agents at once each work in their own worktree on a
+branch of their own and the lead merges them into `main` quickly; nothing waits as a pull request. A pull request
+and its own build only for an either/or the owner should compare side by side, or when they ask for one.
 
 ## Making it
 
@@ -35,15 +36,13 @@ not shipped yet branches from that one, and its pull request says so with its ba
 
 ## Handing it over
 
-1. Commit, push, and open the pull request. **Its title is the name in the list of builds**: what is different,
-   in a few plain words, about 40 letters at most. "Quieter meters", not "Refactor meter.blood".
-2. `bash tools/dev.sh`. It tests, builds, signs and publishes this branch as a build to try, in a few minutes.
-   It takes the place of the branch's build before, and nobody else is offered it.
-3. Tell the owner, in a few lines: "Pick **<the title>** under Builds", what to try, and anything that is not
-   finished. Not what you did.
+1. On an up-to-date `main` with everything merged and pushed: `bash tools/dev.sh`. It tests, builds, signs and
+   publishes `main` as the build **main** to try, in a few minutes, and takes the place of the one before.
+2. Tell the owner, in a few lines: "Pick **main** under Builds" (or that Relay shows "New build"), what to try,
+   and anything that is not finished. Not what you did.
 
-Feedback goes on the same branch and pull request: change it, push, `bash tools/dev.sh` again. Relay then shows
-"New build" to them.
+For a pull request the owner asked for, its title is its name in the list of builds (a few plain words), and
+`bash tools/dev.sh` on its branch publishes it; feedback goes on the same branch.
 
 Builds to try keep their data in `%APPDATA%\Relay Dev` and share it with each other. So a build must cope with what
 another one saved: new fields with defaults, no new meaning for old ones. If a build cannot start or cannot get
@@ -52,10 +51,7 @@ publishing changes to starting up, updating, the link between the window and the
 
 ## Shipping
 
-"Ship it", "looks good" or "merge it" means: bring the branch up to date with `origin/main`, check and test
-again, and squash-merge the pull request with its branch deleted. Then, on an up-to-date `main`,
-`bash tools/dev.sh`: that takes the merged build off the list and makes `main` the build of everything shipped.
-Point pull requests that were based on this one at `main`, and remove the worktree.
+A pull request the owner likes ("ship it", "merge it"): bring it up to date with `origin/main`, test again, merge
+it, delete its branch, and `bash tools/dev.sh` on `main`.
 
-**Shipping is not releasing**: nobody else gets the change until a release, so do not start one, and say that it
-goes out with the next.
+**Shipping is not releasing**: nobody else gets the change until a release, so do not start one unless asked.
