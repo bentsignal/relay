@@ -31,6 +31,12 @@ pub fn BridgeTuning.device() -> BridgeTuning {
     BridgeTuning { margin_s: 0.0015, min_margin_s: 0.001, max_margin_s: 0.030, margin_step_s: 0.002, calm_period_s: 20.0 }
 }
 
+/// For Relay's virtual speakers, whose sound comes 10 ms at a time and now and then late: starting
+/// as small as a device's means a few gaps before the margin has grown.
+pub fn BridgeTuning.usb() -> BridgeTuning {
+    BridgeTuning { margin_s: 0.010, min_margin_s: 0.006, max_margin_s: 0.040, margin_step_s: 0.003, calm_period_s: 20.0 }
+}
+
 /// For network streams, which see much more jitter.
 pub fn BridgeTuning.network() -> BridgeTuning {
     BridgeTuning { margin_s: 0.008, min_margin_s: 0.003, max_margin_s: 0.250, margin_step_s: 0.005, calm_period_s: 15.0 }

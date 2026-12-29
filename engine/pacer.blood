@@ -23,3 +23,43 @@ pub layer WinPacer: mixer.Pacer needs { win.Os } {
         let _ = win.Api.close(timer)
     }
 }
+
+/// The virtual devices' URB timeline on Windows: sleeps like `WinPacer`'s, on `std.sys.Clock`'s clock.
+pub layer WinUsbRealtime: usbip.Realtime needs { win.Os, std.sys.Clock, std.os.Libc } {
+    fn promote() -> u64 {
+        let task: u32 = 0
+        win.Api.sound_thread(win.wide("Pro Audio").view_of(), mut task)
+    }
+    fn demote(token: u64) { if token != 0 { let _ = win.Api.end_sound_thread(token) } }
+    fn sleep_until(deadline_ns: u64) {
+        let now = std.sys.Clock.now()
+        if deadline_ns <= now { return }
+        // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS
+        let timer = win.Api.create_timer(0, 0, 2, 0x1f_0003)
+        if timer == 0 {
+            std.sys.Clock.sleep(std.time.nanos(deadline_ns - now))
+            return
+        }
+        // Negative: relative, in 100 ns units.
+        let due: i64 = 0 - ((deadline_ns - now) / 100).to_i64()
+        if win.Api.set_timer(timer, mut due, 0, 0, 0, 0) != 0 { let _ = win.Api.wait(timer, 1000) }
+        let _ = win.Api.close(timer)
+    }
+    // IPPROTO_TCP, TCP_NODELAY
+    fn no_delay(fd: std.os.Fd) { let _ = try std.os.set_option(fd, 6, 1, 1) }
+}
+
+/// Windows 11 throttles a process with no visible window: it ignores its 1 ms timer request, so
+/// every sleep can last 15.6 ms, and may run it slowly to save power. Relay's sound is paced by such
+/// sleeps (the virtual devices' USB timeline above all), so it asks to be left alone.
+pub fn keep_full_speed() needs { win.Os } {
+    // PROCESS_POWER_THROTTLING_STATE: version 1; control EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION;
+    // state 0, which turns both off.
+    let state: Vec<u8> = [1, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0]
+    let at = win.Api.calloc(1, 12)
+    if at == 0 { return }
+    let _ = win.Api.copy_in(at, state.view_of(), 12)
+    // The current process; ProcessPowerThrottling.
+    let _ = win.Api.process_information(std.u64.MAX, 4, at, 12)
+    win.Api.mem_free(at)
+}

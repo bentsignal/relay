@@ -1,0 +1,25 @@
+/// What keeps the URB timeline on time. Windows keeps only about 20 ms of a microphone's URBs
+/// waiting, so a completion sent late is a gap in what apps record. The default sleeps on
+/// `std.sys.Clock` and leaves sockets as they are; the engine gives precise sleeps, realtime
+/// scheduling and sockets that send at once.
+namespace usbip
+
+pub shareable service Realtime default Realtime.Std {
+    /// Asks for low-latency scheduling for the calling thread. Pass what it returns to `demote`.
+    fn promote() -> u64;
+    fn demote(token: u64);
+    /// Sleeps until `deadline_ns` on `std.sys.Clock`'s clock.
+    fn sleep_until(deadline_ns: u64);
+    /// Makes a connection send each reply at once instead of waiting to join it to the next.
+    fn no_delay(fd: std.os.Fd);
+}
+
+pub layer Realtime.Std: Realtime needs { std.sys.Clock } {
+    fn promote() -> u64 { 0 }
+    fn demote(token: u64) {}
+    fn sleep_until(deadline_ns: u64) {
+        let now = std.sys.Clock.now()
+        if deadline_ns > now { std.sys.Clock.sleep(std.time.nanos(deadline_ns - now)) }
+    }
+    fn no_delay(fd: std.os.Fd) {}
+}

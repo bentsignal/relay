@@ -110,7 +110,7 @@ priv fn client_script(va: VirtualAudio, port: u16) needs { std.sys.Net, std.sys.
 }
 
 test "a USB/IP client lists, imports and streams over loopback" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Realtime.Std } {
         let va = VirtualAudio.new(DEFAULT_PORT, [Identity { product: "Relay Blood", serial: "RB-1", product_id: 1 }], .None)
         let listener = listen(0)?
         defer std.sys.Net.close_quiet(move listener)
@@ -134,7 +134,7 @@ test "a USB/IP client lists, imports and streams over loopback" {
 }
 
 test "stopping ends a session the client keeps open" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Realtime.Std } {
         let va = VirtualAudio.new(DEFAULT_PORT, [Identity { product: "Relay Blood", serial: "RB-1", product_id: 1 }], .None)
         let listener = listen(0)?
         defer std.sys.Net.close_quiet(move listener)

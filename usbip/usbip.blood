@@ -85,7 +85,7 @@ pub fn VirtualAudio.connect_capture(va: VirtualAudio, index: u64) -> view Ring f
 
 /// Answers USB/IP on `listener` (from `listen`) until `stop`. Run it in a task of its own;
 /// stopping ends every connection, attached or not.
-pub fn VirtualAudio.serve(va: VirtualAudio, listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.Log, std.tasks.Tasks } {
+pub fn VirtualAudio.serve(va: VirtualAudio, listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.Log, std.tasks.Tasks, Realtime } {
     let conns: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(16)
     race { va.wait_stop(), va.accept_all(listener, conns) }
     std.sync.Channel.close_drain(move conns) { move fd => std.sys.Net.close_quiet(move fd) }
@@ -98,7 +98,7 @@ priv fn VirtualAudio.wait_stop(va: VirtualAudio) needs { std.sys.Clock } {
     while !va.stopping.load(.Relaxed) { std.sys.Clock.sleep(std.time.millis(20)) }
 }
 
-priv fn VirtualAudio.accept_all(va: VirtualAudio, listener: std.os.Fd, conns: std.sync.Channel<std.os.Fd>) needs { std.sys.Net, std.sys.Clock, std.Log, std.tasks.Tasks } {
+priv fn VirtualAudio.accept_all(va: VirtualAudio, listener: std.os.Fd, conns: std.sync.Channel<std.os.Fd>) needs { std.sys.Net, std.sys.Clock, std.Log, std.tasks.Tasks, Realtime } {
     // One worker per device for its session, and two for listings and retries.
     let n = va.devices.len() + 2
     scope {
@@ -106,6 +106,7 @@ priv fn VirtualAudio.accept_all(va: VirtualAudio, listener: std.os.Fd, conns: st
         loop {
             let fd = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => break }
             // Loopback only, enforced by the bind address.
+            Realtime.no_delay(fd)
             match conns.try_send(move fd) {
                 .Ok(()) => {}
                 .Err(e) => match move e {
@@ -120,7 +121,7 @@ priv fn VirtualAudio.accept_all(va: VirtualAudio, listener: std.os.Fd, conns: st
     }
 }
 
-priv fn VirtualAudio.work(va: VirtualAudio, conns: std.sync.Channel<std.os.Fd>) needs { std.sys.Net, std.sys.Clock, std.Log, std.tasks.Tasks } {
+priv fn VirtualAudio.work(va: VirtualAudio, conns: std.sync.Channel<std.os.Fd>) needs { std.sys.Net, std.sys.Clock, std.Log, std.tasks.Tasks, Realtime } {
     while (try conns.recv()).ok() is .Some(fd) {
         handle_conn(va, fd)
         std.sys.Net.close_quiet(move fd)
