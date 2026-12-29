@@ -52,6 +52,8 @@ Things that aren't obvious from the code.
 - Windows often puts the LAN in the **Public** firewall profile. The firewall rule covers every profile; pairing still needs an explicit Allow.
 - Without the rule, inbound traffic is blocked. Paired devices remember their last addresses and both ends keep dialing, which gets through firewalls that admit replies to outbound traffic. First discovery still needs the rule (the engine shows "Windows Firewall is blocking Relay" with a Fix button).
 - One UDP socket listens and dials, so the source address of an incoming connection is also where that device listens.
+- **Sharing sound** (`ShareSound`) routes this computer's own sound (Relay's speakers, programs, recorded outputs) to the bus for that computer and plays what it sends where this computer's sound is heard. A bus to a computer with nothing routed to it sends silence: that is why "Send sound" in 0.2.1 was silent. A route that would send a computer's sound back to it, directly or through a recorded output it plays on, is refused.
+- Audio packet numbers start at 0 again when the sending engine restarts, on a new session; the receiver keeps its strip, so it takes a packet far behind as a fresh start (`netaudio.lost_before`). Before, the subtraction overflowed and stopped the receiving engine.
 - Blood's `bind` on Windows asks for exclusive use of the port, which a shared port (the beacon's 47801, mDNS's 5353 that Windows' own responder holds) refuses. The engine binds the discovery sockets itself with `SO_REUSEADDR` (`engine/sockets.blood`).
 
 ## Sound shaping

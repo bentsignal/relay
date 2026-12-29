@@ -4,7 +4,7 @@
 #
 # What to publish ends up in FOLDER/release: Relay-Setup.pkg, the Velopack package and its feed,
 # releases.osx.json. With DEV_JSON, which says what build it is, it is a build to try: it goes beside
-# the programs as dev.json (ipc.dev_env).
+# the programs as dev.json (ipc.dev_env), a link to Contents/Resources/dev.json.
 #
 # Needs what scripts/mac/build-app.sh needs, and vpk (dotnet tool install -g vpk). Signing, named once
 # per checkout, is optional: without it everything is signed ad hoc, which only runs where macOS lets
@@ -28,7 +28,12 @@ notary="$(git config --get relay.notaryProfile || true)"
 RELAY_VERSION="$version" RELAY_SIGN="$identity" bash scripts/mac/build-app.sh >/dev/null
 app="$work/Relay.app"
 cp -R out/mac/Relay.app "$app"
-[[ -z "$dev" ]] || cp -- "$dev" "$app/Contents/MacOS/dev.json"
+# dev.json lives in Resources, linked from MacOS as vpk does sq.version: a plain file in MacOS keeps its
+# signature in extended attributes, which vpk's zip loses, and the bundle is then no longer sealed.
+if [[ -n "$dev" ]]; then
+  cp -- "$dev" "$app/Contents/Resources/dev.json"
+  ln -s ../Resources/dev.json "$app/Contents/MacOS/dev.json"
+fi
 cp LICENSE THIRD-PARTY-NOTICES.md "$app/Contents/Resources/"
 
 # vpk puts its updater (UpdateMac) and sq.version into the bundle, so it signs the bundle again: with

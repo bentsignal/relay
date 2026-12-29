@@ -39,8 +39,9 @@ rm -rf -- "$work"
 mkdir -p "$work"
 gh release view dev >/dev/null 2>&1 || gh release create dev --prerelease --latest=false --target main --title "Builds to try" \
   --notes "Not releases. Relay offers these under Settings, Builds, to those who turn on builds that are not released yet."
+assets="$(gh release view dev --json assets --jq '.assets[].name' | tr -d '\r')"
 for name in dev.json dev.osx.json; do
-  if gh release view dev --json assets --jq '.assets[].name' | tr -d '\r' | grep -qx "$name"; then
+  if grep -qx "$name" <<<"$assets"; then
     gh release download dev --pattern "$name" --dir "$work"
   fi
 done
@@ -57,6 +58,8 @@ gh release upload dev "$work/$list" --clobber
 other=dev.json; [[ "$list" != dev.json ]] || other=dev.osx.json
 gh release download dev --pattern "$other" --dir "$work" --clobber 2>/dev/null || true
 gh release view dev --json assets --jq '.assets[].name' | tr -d '\r' | { grep nupkg || true; } | while read -r name; do
-  cat "$work"/dev*.json | grep -qF "\"$name\"" || gh release delete-asset dev "$name" --yes
+  # grep reads the lists itself: piped from cat, an early match can kill cat, and with pipefail the
+  # build would be taken for unlisted and deleted.
+  grep -qF "\"$name\"" "$work"/dev*.json || gh release delete-asset dev "$name" --yes
 done
 "$py" tools/dev.py say "$work"

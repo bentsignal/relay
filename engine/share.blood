@@ -1,0 +1,200 @@
+/// Sharing sound with another computer: this computer's own sound sent there, and what it sends
+/// played here. Doing it on both computers lets either one's headphones hear both. Sound that came
+/// from a computer is never sent back to it.
+namespace engine
+
+/// What this computer plays: apps on Relay's speakers, one program, or an output recorded.
+pub fn is_own_sound(source: proto.Source) -> bool { source is .Virtual { .. } | .App { .. } | .Loopback { .. } }
+
+/// The output this computer's own sound is heard on, else the first speakers or headphones.
+pub fn listening_bus(m: proto.MixerConfig) -> Option<u32> {
+    for s in m.strips {
+        if !is_own_sound(s.source) { continue }
+        for b in m.buses { if b.sink is .Device { .. } && routes_to(s, b.id) { return .Some(b.id) } }
+    }
+    for b in m.buses { if b.sink is .Device { .. } { return .Some(b.id) } }
+    .None
+}
+
+/// Whether routing `strip` to `bus` would send a computer's sound back to it: sound that came from
+/// it, or a recording of an output that plays sound from it.
+pub fn sends_back(m: proto.MixerConfig, strip: proto.Strip, bus: proto.Bus) -> bool {
+    match bus.sink {
+        .Network { peer } => match strip.source {
+            .Network { peer: from, .. } => from == peer
+            .Loopback { key, .. } => plays_from(m, key, peer)
+            _ => false
+        }
+        .Device { key, .. } => match strip.source {
+            .Network { peer: from, .. } => recorded_to(m, key, from)
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Whether routing `strip` to `bus` would send a computer's sound back to it.
+pub fn Engine.sends_back(e: Engine, strip: u32, bus: u32) -> bool {
+    let m = e.cfg.mixer
+    for s in m.strips {
+        if s.id != strip { continue }
+        for b in m.buses { if b.id == bus { return sends_back(m, s, b) } }
+    }
+    false
+}
+
+priv fn routes_to(s: proto.Strip, bus: u32) -> bool {
+    for r in s.routes { if r == bus { return true } }
+    false
+}
+
+/// Whether sound from `peer` plays on the output device `key`.
+priv fn plays_from(m: proto.MixerConfig, key: str, peer: str) -> bool {
+    for s in m.strips {
+        if s.source is .Network { peer: from, .. } && from == peer {
+            for b in m.buses { if routes_to(s, b.id) && b.sink is .Device { key: k, .. } && k == key { return true } }
+        }
+    }
+    false
+}
+
+/// Whether a recording of the output device `key` is sent to `peer`.
+priv fn recorded_to(m: proto.MixerConfig, key: str, peer: str) -> bool {
+    for s in m.strips {
+        if s.source is .Loopback { key: k, .. } && k == key {
+            for b in m.buses { if routes_to(s, b.id) && b.sink is .Network { peer: to } && to == peer { return true } }
+        }
+    }
+    false
+}
+
+/// The bus that sends to `peer`, if there is one.
+pub fn network_bus(m: proto.MixerConfig, peer: str) -> Option<u32> {
+    for b in m.buses { if b.sink is .Network { peer: to } && to == peer { return .Some(b.id) } }
+    .None
+}
+
+/// A strip from `peer` whose stream ended, to take a new stream from it in place of a new strip.
+pub fn stale_strip(m: proto.MixerConfig, peer: str, live: [(str, u32)]) -> Option<u32> {
+    for s in m.strips {
+        if s.source is .Network { peer: from, stream } && from == peer {
+            let on = false
+            for x in live { if x.0 == peer && x.1 == stream { on = true } }
+            if !on { return .Some(s.id) }
+        }
+    }
+    .None
+}
+
+pub fn Engine.share_sound(mut e: Engine, peer: str, on: bool) needs { video.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
+    if !on {
+        while network_bus(e.cfg.mixer, peer) is .Some(id) { e.handle(.RemoveBus { id }) }
+        for id in strips_from(e.cfg.mixer, peer) { e.handle(.SetStripMute { id, mute: true }) }
+        return
+    }
+    // Send: this computer's own sound to the peer.
+    let bus = match network_bus(e.cfg.mixer, peer) {
+        .Some(id) => id
+        .None => {
+            e.handle(.AddBus { sink: .Network { peer: peer.clone() } })
+            e.cfg.mixer.buses[e.cfg.mixer.buses.len() - 1].id
+        }
+    }
+    let muted = false
+    for b in e.cfg.mixer.buses { if b.id == bus && b.mute { muted = true } }
+    if muted { e.handle(.SetBusMute { id: bus, mute: false }) }
+    let own: Vec<u32> = []
+    for s in e.cfg.mixer.strips { if is_own_sound(s.source) && !e.sends_back(s.id, bus) { own.push(s.id) } }
+    let speaker = false
+    for d in e.cfg.virtuals() { if d.kind == .Speaker && d.index == 0 { speaker = true } }
+    if own.is_empty() && speaker && e.virt_ready() {
+        e.handle(.AddStrip { source: .Virtual { index: 0 } })
+        own.push(e.cfg.mixer.strips[e.cfg.mixer.strips.len() - 1].id)
+    }
+    if own.is_empty() { e.notice("There's no input with this computer's sound to send", true) }
+    for id in own { e.handle(.SetRoute { strip: id, bus, on: true }) }
+    // Hear: what the peer sends, on the output this computer's sound plays on.
+    let streams: Vec<u32> = []
+    for p in e.network.peers {
+        if p.id != peer { continue }
+        for st in p.incoming { if st.kind == .Audio { streams.push(st.id) } }
+    }
+    for st in streams { e.hear_stream(peer, st) }
+    let listen = listening_bus(e.cfg.mixer)
+    for id in strips_from(e.cfg.mixer, peer) {
+        e.handle(.SetStripMute { id, mute: false })
+        let heard = false
+        for s in e.cfg.mixer.strips {
+            if s.id != id { continue }
+            for b in e.cfg.mixer.buses { if routes_to(s, b.id) && b.sink is .Device { .. } { heard = true } }
+        }
+        if !heard && listen is .Some(l) { e.handle(.SetRoute { strip: id, bus: l, on: true }) }
+    }
+}
+
+priv fn strips_from(m: proto.MixerConfig, peer: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for s in m.strips { if s.source is .Network { peer: from, .. } && from == peer { out.push(s.id) } }
+    out
+}
+
+/// A sound stream arriving from `peer`: played on a strip of its own, or on the strip of one that
+/// ended, which keeps its settings (a computer that stops and shares again sends a new stream).
+pub fn Engine.hear_stream(mut e: Engine, peer: str, stream: u32) needs { video.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
+    let src = proto.Source.Network { peer: peer.clone(), stream }
+    for s in e.cfg.mixer.strips { if s.source == src { return } }
+    let stale = stale_strip(e.cfg.mixer, peer, e.streams_in.view_of())
+    match stale {
+        .Some(id) => e.handle(.SetStripSource { id, source: src })
+        .None => e.handle(.AddStrip { source: src })
+    }
+}
+
+test "sound from a computer is never sent back to it" {
+    let m = proto.MixerConfig {
+        strips: [
+            proto.Strip { id: 1, name: "From PC", source: .Network { peer: "pc", stream: 7 }, routes: [10] }
+            proto.Strip { id: 2, name: "Headphones", source: .Loopback { key: "hp", name: "Headphones" } }
+            proto.Strip { id: 3, name: "Computer sound", source: .Virtual { index: 0 }, routes: [10] }
+        ]
+        buses: [
+            proto.Bus { id: 10, name: "Headphones", sink: .Device { key: "hp", name: "Headphones" } }
+            proto.Bus { id: 11, name: "To PC", sink: .Network { peer: "pc" } }
+            proto.Bus { id: 12, name: "To Mac", sink: .Network { peer: "mac" } }
+        ]
+    }
+    assert sends_back(m, m.strips[0], m.buses[1])
+    assert !sends_back(m, m.strips[0], m.buses[2])
+    // The headphones play the PC's sound, so recording them and sending that to the PC echoes.
+    assert sends_back(m, m.strips[1], m.buses[1])
+    assert !sends_back(m, m.strips[1], m.buses[2])
+    assert !sends_back(m, m.strips[2], m.buses[1])
+    // And the other way: once the recording goes to the PC, the PC's sound can't play there.
+    m.strips[0].routes = []
+    m.strips[1].routes = [11]
+    assert sends_back(m, m.strips[0], m.buses[0])
+}
+
+test "a computer's sound plays where this computer's own sound does" {
+    let m = proto.MixerConfig {
+        strips: [proto.Strip { id: 1, name: "Computer sound", source: .Virtual { index: 0 }, routes: [3] }]
+        buses: [
+            proto.Bus { id: 2, name: "Speakers", sink: .Device { key: "spk", name: "Speakers" } }
+            proto.Bus { id: 3, name: "Headphones", sink: .Device { key: "hp", name: "Headphones" } }
+        ]
+    }
+    assert listening_bus(m) == .Some(3)
+    m.strips[0].routes = []
+    assert listening_bus(m) == .Some(2)
+    assert listening_bus(proto.MixerConfig {}) == .None
+}
+
+test "a new stream from a computer takes the strip of one that ended" {
+    let m = proto.MixerConfig {
+        strips: [proto.Strip { id: 1, name: "PC", source: .Network { peer: "pc", stream: 7 } }]
+    }
+    assert stale_strip(m, "pc", [("pc", 7)]) == .None
+    assert stale_strip(m, "pc", []) == .Some(1)
+    assert stale_strip(m, "mac", []) == .None
+    assert network_bus(proto.MixerConfig { buses: [proto.Bus { id: 4, name: "To PC", sink: .Network { peer: "pc" } }] }, "pc") == .Some(4)
+}
