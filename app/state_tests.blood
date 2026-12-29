@@ -39,14 +39,37 @@ test "meters jump up and fall at 24 dB a second" {
     assert std.f32.abs(dsp.gain_to_db(d.l) + 12.0) < 0.01 && d.red == 0.0
 }
 
-test "the mixer moves by whole cards and stays on them" {
+test "the mixer slides by points, eases a wheel's notch there and stays in bounds" {
     let s = sample()
-    // Mic; the empty Computer sound; A and B, both what you hear; the empty Apps hear.
-    assert s.cards() == 5
-    s.first = 4
-    // Four groups, each empty: four cards.
-    s.take_state(proto.EngineState {})
-    assert s.cards() == 4 && s.first == 0
+    // A trackpad moves it at once.
+    s.scroll_by(30.0, 500.0, false)
+    assert s.scroll_x == 30.0 && s.scroll_to == 30.0 && !s.tick(0)
+    // A notch eases: part of the way each turn, landing on it, and then nothing moves.
+    s.scroll_by(96.0, 500.0, true)
+    assert s.scroll_to == 126.0 && s.scroll_x == 30.0
+    assert s.tick(SECOND / 60) && s.scroll_x > 30.0 && s.scroll_x < 126.0
+    // Notches in quick succession add up from where it was heading.
+    s.scroll_by(96.0, 500.0, true)
+    assert s.scroll_to == 222.0
+    let turns: u64 = 0
+    while s.tick(s.now + SECOND / 60) { turns += 1 }
+    assert s.scroll_x == 222.0 && turns > 3 && turns < 40
+    // Never past either end, even when the room changed.
+    s.scroll_by(1000.0, 300.0, true)
+    assert s.scroll_to == 300.0 && s.scroll_x <= 300.0
+    s.scroll_by(-1000.0, 100.0, false)
+    assert s.scroll_x == 0.0
+}
+
+priv fn scroll_of(m: Msg) -> (f32, bool) { if m is .Scroll { by, smooth, .. } { (by, smooth) } else { (0.0, false) } }
+
+test "a notch eases most of a card along, a trackpad as far as it went, and the bar follows the pointer" {
+    assert scroll_of(wheel_scroll(24.0, false, 500.0)) == (96.0, true)
+    assert scroll_of(wheel_scroll(-48.0, false, 500.0)) == (-192.0, true)
+    assert scroll_of(wheel_scroll(5.5, false, 500.0)) == (5.5, false)
+    assert scroll_of(wheel_scroll(24.0, true, 500.0)) == (24.0, false)
+    // A thumb half the bar wide: its middle at the pointer.
+    assert bar_to_scroll(0.5, 0.5, 400.0) == 200.0 && bar_to_scroll(0.1, 0.5, 400.0) == 0.0 && bar_to_scroll(0.9, 0.5, 400.0) == 400.0
 }
 
 test "every demo state reads" {

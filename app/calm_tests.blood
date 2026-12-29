@@ -34,7 +34,7 @@ test "each app's slider and mute change its volume, from the panel under Compute
         let p = Post { mail: std.sync.Mutex.new(Mail {}) }
         let (s, w) = calm_window()
         calm_step(mut w, s)
-        let card = ui.key("window").child("root").child("mixer").child("cards").child("computer").child("list").child("s4").child("card")
+        let card = cards_key().child("computer").child("list").child("s4").child("card")
         let .Some(link) = w.rect_of(card.child("status").child("apps")) else { assert false; return }
         w.input_with(mut s, .Down { x: link.x + 8.0, y: link.y + 8.0 }, draw, calm_on)
         w.input_with(mut s, .Up { x: link.x + 8.0, y: link.y + 8.0 }, draw, calm_on)

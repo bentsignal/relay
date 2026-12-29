@@ -132,6 +132,8 @@ pub struct AppVolume {
     pub muted: bool = false
     /// Playing now, rather than only holding its sound open.
     pub playing: bool = false
+    /// The program's full path, which the window shows the icon of; empty when unknown.
+    pub path: str = ""
 }
 
 @derive(Eq, std.Json)

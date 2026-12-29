@@ -7,7 +7,21 @@ namespace app
 /// A program's slider being dragged.
 @derive(Eq) pub struct AppDrag { pub key: str, pub process: str }
 
-pub struct AppsUi { pub drag: Option<AppDrag> = .None }
+pub struct AppsUi {
+    pub drag: Option<AppDrag> = .None
+    /// Programs' icons by path, asked for once each.
+    pub icons: Vec<AppIcon> = []
+}
+
+/// A program's icon in the window: none until it arrives, and when the program has none.
+pub struct AppIcon { pub path: str, pub image: ui.ImageId = ui.ImageId.none() }
+
+/// A program's icon as `fetch_icons` read it: `w` by `h` straight RGBA, or no pixels for none.
+pub struct IconPixels { pub path: str, pub w: u64 = 0, pub h: u64 = 0, pub rgba: Vec<u8> = [] }
+
+/// How many pixels across an icon is read: twice its size on screen, so it stays sharp at 200%.
+priv const ICON_PX: u32 = 48
+priv const ICON_PT: f32 = 24.0
 
 pub enum AppMsg {
     /// The slider was pressed at `at`, from 0 at its left end to 1 at its right.
@@ -35,6 +49,51 @@ pub fn apps_on(s: State, key: str) -> Vec<proto.AppVolume> {
     for a in s.engine.app_volumes { if a.key == key { out.push(a.clone()) } }
     out.sort_by { a, b => if a.playing != b.playing { if a.playing { .Less } else { .Greater } } else { std.text.lower(a.name).cmp(std.text.lower(b.name)) } }
     out
+}
+
+/// Asks for the icons of programs not seen before.
+pub fn State.want_icons(mut s: State, p: Post) {
+    let asks: Vec<str> = []
+    for a in s.engine.app_volumes {
+        if a.path.is_empty() || asks.contains(a.path) || s.apps_ui.icons.any({ i => i.path == a.path }) { continue }
+        asks.push(a.path.clone())
+    }
+    if asks.is_empty() { return }
+    for a in asks { s.apps_ui.icons.push(AppIcon { path: a.clone() }) }
+    p.mail.with { mut b => for a in asks { b.icons_wanted.push(a.clone()) } }
+}
+
+/// Keeps an icon that arrived, uploaded as `image`.
+pub fn State.got_icon(mut s: State, path: str, image: ui.ImageId) {
+    for i in mut s.apps_ui.icons { if i.path == path { i.image = image } }
+}
+
+pub fn State.icon_of(s: State, path: str) -> ui.ImageId {
+    for i in s.apps_ui.icons { if i.path == path { return i.image } }
+    ui.ImageId.none()
+}
+
+/// Reads programs' icons for the window, away from its thread, until it closes.
+pub fn fetch_icons(p: Post) needs { win.Os, std.Unsafe } {
+    if std.os.target() is .Windows { let _ = win.Api.co_initialize(0, 2) }
+    loop {
+        let (next, quit) = p.mail.with { mut b =>
+            let next = Option<str>.None
+            if !b.icons_wanted.is_empty() {
+                next = .Some(b.icons_wanted[0].clone())
+                b.icons_wanted = b.icons_wanted[1..b.icons_wanted.len()].to_vec()
+            }
+            (next, b.quit)
+        }
+        if quit { return }
+        let .Some(path) = next else { win.nap(100); continue }
+        let found = IconPixels { path: path.clone() }
+        let read: Option<win.Picture> = try { .Some(win.program_icon(path, ICON_PX)?) } catch { win.Error { .. } => .None }
+        if read is .Some(pic) {
+            found = IconPixels { path: path.clone(), w: pic.w.to_u64(), h: pic.h.to_u64(), rgba: pic.rgba.clone() }
+        }
+        p.mail.with { mut b => b.icons_found.push(found.clone()) }
+    }
 }
 
 /// "3 apps": how many programs play on what a strip records.
@@ -153,17 +212,22 @@ pub fn apps_panel(s: State, strip: u32, x: f32, y: f32, w: f32, h: f32, mut v: u
     }
 }
 
-/// One program: its initial, its name, its slider, how loud, and its mute.
+/// One program: its icon, its name, its slider, how loud, and its mute.
 priv fn app_row(s: State, a: proto.AppVolume, mut v: ui.View<Msg>) {
     let t = s.theme
-    let initial = if a.name.is_empty() { "?" } else { std.text.ascii_upper_str(a.name[0..a.name.floor_char_boundary(1)].clone()) }
-    let c = app_color(t, a.process)
-    v.row("face", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(tint(c, 0.2)) }) }) { mut v =>
-        v.decorative()
-        v.text("letter", initial, v.style(ui.Style { font: ui.Font.aligned(T_SMALL, ui.FACE_BOLD, .Center), color: .Some(c) }))
+    let image = s.icon_of(a.path)
+    if !image.is_none() {
+        v.image_styled("icon", ui.Size { w: ICON_PT, h: ICON_PT }, image, v.style(ui.Style { opacity: if a.playing { 1.0 } else { 0.6 } }))
+    } else {
+        // None yet, or none at all: its initial in a quiet circle.
+        let initial = if a.name.is_empty() { "?" } else { std.text.ascii_upper_str(a.name[0..a.name.floor_char_boundary(1)].clone()) }
+        v.row("face", ui.Box { w: .Fixed(ICON_PT), h: .Fixed(ICON_PT), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(t.raised) }) }) { mut v =>
+            v.decorative()
+            v.text("letter", initial, v.style(ui.Style { font: ui.Font.aligned(T_SMALL, ui.FACE_SEMIBOLD, .Center), color: .Some(t.muted) }))
+        }
     }
-    // The panel's padding, the initial, the slider, the value, the mute and the gaps between them.
-    let name_w = APPS_W - 24.0 - 24.0 - SLIDER_W - 36.0 - 26.0 - 5.0 * 10.0
+    // The panel's padding, the icon, the slider, the value, the mute and the gaps between them.
+    let name_w = APPS_W - 24.0 - ICON_PT - SLIDER_W - 36.0 - 26.0 - 5.0 * 10.0
     v.row("name", ui.Box { w: .Fixed(name_w), h: .Fixed(APP_ROW), align: .Center }) { mut v =>
         say_fit(mut v, "text", a.name, name_w, T_LABEL, ui.FACE_MEDIUM, if a.playing { t.text } else { t.muted })
     }
@@ -227,12 +291,4 @@ priv fn mute_icon(mut v: ui.View<Msg>, muted: bool, color: ui.Color) {
             c.arc(at(k, 0.52, 0.5), k * 0.34, 0.0 - 0.8, 0.8, pen)
         }
     }
-}
-
-/// A colour for a program's initial, the same each time.
-priv fn app_color(t: Theme, process: str) -> ui.Color {
-    let n: u64 = 0
-    let low = std.text.lower(process)
-    for i in 0..low.len() { n = (n * 31 + low.byte(i).to_u64()) % 1_000_003 }
-    match n % 5 { 0 => t.tag_a, 1 => t.tag_b, 2 => t.tag_n, 3 => t.good, _ => t.warn }
 }

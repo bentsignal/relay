@@ -27,7 +27,7 @@ pub fn Engine.poll_app_volumes(mut e: Engine) needs { video.Os, std.Unsafe } {
     let found: Vec<proto.AppVolume> = []
     for key in e.app_volume_keys() {
         for a in win.app_volumes(key) {
-            found.push(proto.AppVolume { key: key.clone(), process: a.process.clone(), name: a.name.clone(), percent: std.f32.round(a.scalar * 100.0), muted: a.muted, playing: a.playing })
+            found.push(proto.AppVolume { key: key.clone(), process: a.process.clone(), name: a.name.clone(), percent: std.f32.round(a.scalar * 100.0), muted: a.muted, playing: a.playing, path: a.path.clone() })
         }
     }
     if found != e.app_volumes {

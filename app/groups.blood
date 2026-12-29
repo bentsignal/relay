@@ -45,16 +45,21 @@ pub fn group_key(g: Group) -> str {
     match g { .Mics => "mics", .Computer => "computer", .FromNet => "from-net", .YouHear => "you-hear", .AppsHear => "apps-hear", .ToNet => "to-net" }
 }
 
-/// The line under a group's title. `mic` is what Windows calls Relay's microphone.
-pub fn group_hint(g: Group, mic: str) -> str {
+/// The line under a group's title.
+pub fn group_hint(g: Group) -> str {
     match g {
         .Mics => "Your microphones"
         .Computer => "Apps, games and videos"
         .FromNet => "Sound they send you"
         .YouHear => "Speakers and headphones"
-        .AppsHear => "Pick ${mic} as the mic in Discord or OBS"
+        .AppsHear => "Mics for Discord or OBS"
         .ToNet => "Sound you send them"
     }
+}
+
+/// What resting on a group's title explains, or "". `mic` is what Windows calls Relay's microphone.
+pub fn group_tip(g: Group, mic: str) -> str {
+    if g == .AppsHear { "Pick ${mic} as the mic in Discord or OBS" } else { "" }
 }
 
 /// What the group's empty card offers.

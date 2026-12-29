@@ -5,6 +5,12 @@ namespace win
 pub fn window_program(hwnd: u64) -> str needs { Os } {
     let pid: u32 = 0
     let _ = Api.window_process(hwnd, mut pid)
+    process_path(pid)
+}
+
+/// The program process `pid` runs, as a full path; empty when Windows will not say.
+pub fn process_path(pid: u32) -> str needs { Os } {
+    if std.os.target() is .MacOs || pid == 0 { return "" }
     // PROCESS_QUERY_LIMITED_INFORMATION: allowed even for games behind an anti-cheat.
     let process = Api.open_process(0x1000, 0, pid)
     if process == 0 { return "" }

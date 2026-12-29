@@ -158,11 +158,17 @@ pub fn receiving_text(r: proto.VideoReceive, label: str) -> str {
 
 pub fn stats_lines(p: proto.Peer) -> Vec<str> {
     let s = p.stats
-    [
-        "Round trip ${fixed(s.rtt_ms, 1)} ms · jitter ${fixed(s.jitter_ms, 1)} ms"
-        "Loss ${fixed(s.loss_pct, 1)}% · buffer ${fixed(s.buffer_ms, 0)} ms · glitches ${s.glitches}"
-        "Up ${fixed(s.send_kbps, 0)} kb/s · down ${fixed(s.recv_kbps, 0)} kb/s"
-        "${std.text.join(p.addresses, ", ")} · Relay ${p.version}"
-        "ID ${p.id}"
-    ]
+    let lines: Vec<str> = []
+    // How the link is doing means nothing while there is none.
+    if is_live(p.state) {
+        lines.push("Round trip ${fixed(s.rtt_ms, 1)} ms · jitter ${fixed(s.jitter_ms, 1)} ms")
+        lines.push("Loss ${fixed(s.loss_pct, 1)}% · buffer ${fixed(s.buffer_ms, 0)} ms · glitches ${s.glitches}")
+        lines.push("Up ${fixed(s.send_kbps, 0)} kb/s · down ${fixed(s.recv_kbps, 0)} kb/s")
+    }
+    let version = if p.version.is_empty() { "" } else { "Relay ${p.version}" }
+    let place = std.text.join(p.addresses, ", ")
+    let both = if place.is_empty() { version } else if version.is_empty() { place } else { "${place} · ${version}" }
+    if !both.is_empty() { lines.push(both) }
+    lines.push("ID ${p.id}")
+    lines
 }

@@ -37,3 +37,11 @@ test "the settings page says where updates and the engine are" {
     let bands = [dsp.EqBand { kind: .HighPass, freq: 90.0 }, dsp.EqBand { freq: 3200.0, gain_db: 5.0 }, dsp.EqBand { enabled: false }]
     assert bands_text(bands) == "HP 90  ·  3.2k +5.0"
 }
+
+test "a computer's details leave out a link it doesn't have" {
+    let off = proto.Peer { id: "5a5a", name: "Travel", platform: .Macos, version: "0.2.0", state: .Offline }
+    assert stats_lines(off) == ["Relay 0.2.0", "ID 5a5a"]
+    let live = proto.Peer { id: "b71c", name: "Laptop", platform: .Macos, version: "0.2.0", state: .Live, addresses: ["192.168.1.24:47100"] }
+    let lines = stats_lines(live)
+    assert lines.len() == 5 && lines[3] == "192.168.1.24:47100 · Relay 0.2.0"
+}

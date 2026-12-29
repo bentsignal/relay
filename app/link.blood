@@ -11,6 +11,9 @@ pub struct Mail {
     /// The engine closed the connection, or none could be made.
     pub lost: bool = false
     pub quit: bool = false
+    /// Programs whose icons the window wants (`appmix.blood`), and the icons read.
+    pub icons_wanted: Vec<str> = []
+    pub icons_found: Vec<IconPixels> = []
 }
 
 pub struct Post { pub mail: std.sync.Mutex<Mail> }
