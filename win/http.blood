@@ -1,11 +1,12 @@
 /// Downloads over HTTPS with Windows' own client, which brings the certificates and proxy
-/// settings with it.
+/// settings with it; on a Mac, with macOS's (`mac/http.blood`).
 namespace win
 
 pub struct Download { session: u64, connect: u64, request: u64 }
 
 /// Starts fetching `https://host/path`, following redirects.
 pub fn Download.open(host: str, path: str) -> Download needs { Os } fails { Error } {
+    if std.os.target() is .MacOs { return mac_download(host, path)? }
     let session = some(Api.http_open(wide("Relay").view_of(), 4, 0, 0, 0), "use the network")?
     // WINHTTP_FLAG_SECURE
     let connect = Api.http_connect(session, wide(host).view_of(), 443, 0)
@@ -27,6 +28,7 @@ pub fn Download.open(host: str, path: str) -> Download needs { Os } fails { Erro
 
 /// Reads up to `into.len()` bytes; 0 at the end.
 pub fn Download.read(d: Download, mut into: Vec<u8>) -> u64 needs { Os } fails { Error } {
+    if std.os.target() is .MacOs { return mac_download_read(d.request, mut into)? }
     let got: u32 = 0
     let n = into.len().to_u32()
     if Api.http_read(d.request, mut into.view_of_mut(), n, mut got) == 0 { fail Error { what: "finish a download", hr: Api.last_error() } }
@@ -37,5 +39,9 @@ pub fn Download.read(d: Download, mut into: Vec<u8>) -> u64 needs { Os } fails {
 pub fn Error.http_status(e: Error) -> u32 { if e.what.contains("(HTTP ") { e.hr } else { 0 } }
 
 pub fn Download.close(d: Download) needs { Os } {
+    if std.os.target() is .MacOs {
+        let f = mac.Fetch { handle: d.request }
+        return f.close()
+    }
     for h in [d.request, d.connect, d.session] { if h != 0 { let _ = Api.http_close(h) } }
 }

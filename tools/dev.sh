@@ -4,9 +4,10 @@
 # Relay lists it under Settings, Builds, by the title of the branch's pull request, in place of the one
 # before. On `main` it is the build of everything that is shipped and not released. All of them are files of
 # one prerelease on GitHub called `dev`, with the list, `dev.json`; copies that look for updates never see it.
-# Builds of pull requests that are no longer open are taken off the list.
+# Builds of pull requests that are no longer open are taken off the list. On a Mac it publishes the Mac's
+# build, on the list `dev.osx.json`; each computer publishes its own.
 #
-# Needs gh, and what pack.sh needs.
+# Needs gh, python, and what pack.sh needs.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -20,6 +21,9 @@ if [[ "$branch" == main ]]; then pr=0; else
 fi
 
 bash tools/test.sh
+py="$(command -v python3 || command -v python)"
+if [[ "$(uname)" == Darwin ]]; then list=dev.osx.json; os=-osx; else list=dev.json; os=; fi
+export RELAY_DEV_LIST="$list"
 
 # One at a time: other worktrees publish too, and all of them change the same list.
 lock="$(git rev-parse --path-format=absolute --git-common-dir)/relay-dev.lock"
@@ -32,19 +36,24 @@ rm -rf -- "$work"
 mkdir -p "$work"
 gh release view dev >/dev/null 2>&1 || gh release create dev --prerelease --latest=false --target main --title "Builds to try" \
   --notes "Not releases. Relay offers these under Settings, Builds, to those who turn on builds that are not released yet."
-if gh release view dev --json assets --jq '.assets[].name' | grep -qx dev.json; then
-  gh release download dev --pattern dev.json --dir "$work"
-fi
+for name in dev.json dev.osx.json; do
+  if gh release view dev --json assets --jq '.assets[].name' | tr -d '\r' | grep -qx "$name"; then
+    gh release download dev --pattern "$name" --dir "$work"
+  fi
+done
 gh pr list --state open --limit 200 --json number,title > "$work/open.json"
 
-version="$(python tools/dev.py begin "$work" "$pr")"
+version="$("$py" tools/dev.py begin "$work" "$pr")"
 bash pack.sh "$version" "$work/build" "$work/this.json"
-python tools/dev.py list "$work" "$pr" "$version" "$work/build/release/Relay-$version-full.nupkg"
+package="$work/build/release/Relay-$version$os-full.nupkg"
+"$py" tools/dev.py list "$work" "$pr" "$version" "$package"
 
-# The build first, then the list that names it, and only then away with what the list no longer names.
-gh release upload dev "$work/build/release/Relay-$version-full.nupkg"
-gh release upload dev "$work/dev.json" --clobber
+# The build first, then the list that names it, and only then away with what neither list names.
+gh release upload dev "$package"
+gh release upload dev "$work/$list" --clobber
+other=dev.json; [[ "$list" != dev.json ]] || other=dev.osx.json
+gh release download dev --pattern "$other" --dir "$work" --clobber 2>/dev/null || true
 gh release view dev --json assets --jq '.assets[].name' | tr -d '\r' | { grep nupkg || true; } | while read -r name; do
-  grep -qF "\"$name\"" "$work/dev.json" || gh release delete-asset dev "$name" --yes
+  cat "$work"/dev*.json | grep -qF "\"$name\"" || gh release delete-asset dev "$name" --yes
 done
-python tools/dev.py say "$work"
+"$py" tools/dev.py say "$work"

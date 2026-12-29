@@ -152,7 +152,14 @@ packages. The Rust version, the reference for the port, is on `main` (`git show 
   once and finds it from the pointer the server hands back on every call (`mac_virt_task` is the engine's side).
 - **One engine per user** is a `flock` on `<ipc name>.lock` in the data folder; a second window brings the first
   forward through another lock that holds the window's process ID.
-- The menu bar item replaces the tray; the window's process is the Dock app. Updates aren't offered on macOS yet.
+- The menu bar item replaces the tray; the window's process is the Dock app.
+- **Updates** work as on Windows, from Velopack's `osx` channel: `releases.osx.json` in the latest release,
+  `dev.osx.json` for builds to try, the packages in `~/Library/Caches/Relay/packages`, and Velopack's `UpdateMac`
+  in `Contents/MacOS` swapping the bundle (`mac/http.blood` fetches through `NSURLSession`). `pack.sh` hands over
+  to `scripts/mac/pack.sh` on a Mac, so `tools/dev.sh` publishes the Mac's build to try and `tools/release.sh`,
+  at a release's tag, adds the Mac's files to the release Windows made. Without `git config relay.macSign` (a
+  Developer ID Application identity in the keychain; `relay.macInstallerSign` and `relay.notaryProfile` beside
+  it) everything is signed ad hoc and runs only on the Mac that built it.
 - **Building**: `bash scripts/mac/build-app.sh` makes `out/mac/Relay.app` (window, engine, driver, signed ad hoc,
   or with the identity `RELAY_SIGN` names); `bash scripts/mac/build-driver.sh` only the driver, and
   `bash scripts/mac/install-driver.sh` installs it, which needs an administrator's password.

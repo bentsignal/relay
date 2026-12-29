@@ -92,6 +92,30 @@ int32_t relay_spawn(const char *path, const char *a, const char *b) {
     return pid;
 }
 
+// Starts `path` with the arguments in `args`, one per line, and doesn't wait. Its pid, or 0.
+int32_t relay_spawn_list(const char *path, const char *args) {
+    char *copy = strdup(args);
+    char *argv[32] = {(char *)path};
+    int n = 1;
+    for (char *line = strtok(copy, "\n"); line && n < 31; line = strtok(NULL, "\n")) argv[n++] = line;
+    argv[n] = NULL;
+    pid_t pid = 0;
+    int r = posix_spawn(&pid, path, NULL, NULL, argv, *_NSGetEnviron());
+    free(copy);
+    return r == 0 ? pid : 0;
+}
+
+// The user's caches folder, ~/Library/Caches, into `out`. Its length, or 0.
+int32_t relay_caches_dir(char *out, int32_t size) {
+    NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+    if (dirs.count == 0) return 0;
+    const char *s = [dirs[0] fileSystemRepresentation];
+    size_t n = strlen(s);
+    if ((int32_t)n >= size) return 0;
+    memcpy(out, s, n + 1);
+    return (int32_t)n;
+}
+
 // Waits for `pid` to end: its exit status, or -1.
 int32_t relay_wait(int32_t pid) {
     int status = 0;

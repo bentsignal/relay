@@ -1,12 +1,19 @@
 /// Updates, as Vial does them. Releases are on GitHub, packed by Velopack: the newest release's feed lists its
 /// package, and Velopack's `Update.exe`, which the installer put next to Relay's folder, swaps one in and starts
-/// Relay again. Prereleases are never offered as updates. Builds to try are in `builds.blood`.
+/// Relay again. On a Mac the feed and package are the `osx` ones, and `UpdateMac`, inside Relay.app beside the
+/// programs, swaps the whole bundle. Prereleases are never offered as updates. Builds to try are in
+/// `builds.blood`.
 namespace engine
 
 priv const HOST: str = "github.com"
 priv const RELEASES: str = "/bentsignal/relay/releases"
-/// Lists the package of the newest release. Prereleases do not count.
+/// Lists the package of the newest release, for this system. Prereleases do not count.
 pub const FEED: str = "/latest/download/releases.win.json"
+pub const MAC_FEED: str = "/latest/download/releases.osx.json"
+pub fn feed_path() -> str { if std.os.target() is .MacOs { MAC_FEED } else { FEED } }
+
+/// `a` and `b` as a path: Windows' paths in this file are written with `\`.
+priv fn joined(a: str, b: str) -> str { if std.os.target() is .MacOs { "${a}/${b}" } else { "${a}\\${b}" } }
 /// How often the engine looks for a new release.
 pub const CHECK_EVERY_MS: u64 = 30 * 60 * 1000
 
@@ -57,17 +64,29 @@ priv fn parts(v: str) -> [u64; 3] {
     out
 }
 
-/// The folder Velopack keeps this installation in, or empty when Relay was not installed by it.
+/// The folder Velopack keeps this installation in, or empty when Relay was not installed by it. On a Mac,
+/// Relay.app, with `UpdateMac` and `sq.version` beside the programs in `Contents/MacOS`.
 pub fn install_root() -> str needs { win.Os, std.sys.Fs } {
     let here = win.folder_of(win.program_path())
+    if std.os.target() is .MacOs {
+        let there = try { std.sys.Fs.exists(joined(here, "sq.version"))? && std.sys.Fs.exists(joined(here, "UpdateMac"))? } catch { std.sys.IoError { .. } => false }
+        return if there && here.ends_with(".app/Contents/MacOS") { win.folder_of(win.folder_of(here)) } else { "" }
+    }
     let there = try { std.sys.Fs.exists("${here}\\sq.version")? && std.sys.Fs.exists("${win.folder_of(here)}\\Update.exe")? } catch { std.sys.IoError { .. } => false }
     if there { win.folder_of(here) } else { "" }
+}
+
+/// Where downloaded packages wait: Velopack's own folder on Windows; on a Mac, outside the bundle, which
+/// the update replaces.
+pub fn packages_dir() -> str needs { win.Os, std.sys.Fs } {
+    if std.os.target() is .MacOs { return "${mac.caches_dir()}/Relay/packages" }
+    "${install_root()}\\packages"
 }
 
 /// The installed version, from the manifest Velopack puts beside the program; empty when not installed.
 pub fn installed_version() -> str needs { win.Os, std.sys.Fs } {
     if install_root().len() == 0 { return "" }
-    let text = try { std.sys.Fs.read_text("${win.folder_of(win.program_path())}\\sq.version")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return "" }
+    let text = try { std.sys.Fs.read_text(joined(win.folder_of(win.program_path()), "sq.version"))? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return "" }
     version_in(text)
 }
 
@@ -82,6 +101,12 @@ pub fn version_in(text: str) -> str {
 pub fn trouble(e: win.Error, of: str) -> str {
     let status = e.http_status()
     if status != 0 { return "GitHub answered HTTP ${status} when asked for ${of}" }
+    if e.what.starts_with("reach") && std.os.target() is .MacOs {
+        // NSURLErrorNotConnectedToInternet, TimedOut, CannotFindHost, CannotConnectToHost, NetworkConnectionLost
+        let code = e.hr.cast_signed()
+        if code == -1009 || code == -1001 || code == -1003 || code == -1004 || code == -1005 { return "Couldn't reach github.com for ${of}. Is this computer online?" }
+        return "Couldn't reach github.com for ${of} (error ${code})"
+    }
     if e.what.starts_with("reach") {
         // ERROR_WINHTTP_NAME_NOT_RESOLVED, _CANNOT_CONNECT, _TIMEOUT, _CONNECTION_ERROR
         if e.hr == 12007 || e.hr == 12029 || e.hr == 12002 || e.hr == 12030 { return "Couldn't reach github.com for ${of}. Is this computer online?" }
@@ -95,7 +120,7 @@ pub fn trouble(e: win.Error, of: str) -> str {
 /// (GitHub has no feed for it then). A build to try stays until the user picks another. Fails with what went
 /// wrong, said for the user.
 pub fn check(current: str) -> Option<Release> needs { win.Os } fails { Trouble } {
-    let .Some(feed) = text_or_missing(FEED, "the list of releases")? else { return .None }
+    let .Some(feed) = text_or_missing(feed_path(), "the list of releases")? else { return .None }
     try { newest(feed, current)? } catch { std.json.Bad { .. } => fail Trouble { why: "GitHub's list of releases couldn't be read" } }
 }
 
@@ -128,10 +153,10 @@ pub fn download_text(path: str) -> str needs { win.Os } fails { win.Error } {
 /// Downloads a release and checks it. `progress` gets the bytes so far, and stops it with false. Fails with
 /// what went wrong, said for the user.
 pub fn fetch(r: Release, progress: |u64| -> bool) -> str needs { win.Os, std.sys.Fs } fails { Trouble } {
-    let dir = "${install_root()}\\packages"
+    let dir = packages_dir()
     let made = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
     if !made { fail Trouble { why: "Couldn't make the folder for updates, ${dir}" } }
-    let path = "${dir}\\${r.file}"
+    let path = joined(dir, r.file)
     let all: Vec<u8> = Vec.with_capacity(r.bytes)
     try {
         let d = win.Download.open(HOST, "${RELEASES}/download/${r.tag}/${r.file}")?
@@ -148,7 +173,7 @@ pub fn fetch(r: Release, progress: |u64| -> bool) -> str needs { win.Os, std.sys
     if hex(std.crypto.sha256(all.view_of())) != r.sha256 { fail Trouble { why: "Relay ${r.version} downloaded, but isn't what GitHub's list says it should be. Try again." } }
     // Only the newest package stays; changing between builds would gather them.
     let old = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
-    for e in old { if e.name.ends_with(".nupkg") { let _ = try { std.sys.Fs.remove("${dir}\\${e.name}")?; true } catch { std.sys.IoError { .. } => false } } }
+    for e in old { if e.name.ends_with(".nupkg") { let _ = try { std.sys.Fs.remove(joined(dir, e.name))?; true } catch { std.sys.IoError { .. } => false } } }
     let saved = try { std.sys.Fs.write(path, all)?; true } catch { std.sys.IoError { .. } => false }
     if !saved { fail Trouble { why: "Couldn't save the update to ${path}. Is the disk full?" } }
     path
@@ -163,7 +188,11 @@ priv fn hex(bytes: [u8]) -> str {
 /// Hands over to `Update.exe`, which waits for this program to end, installs, and starts Relay again. The
 /// caller then quits.
 pub fn install(package: str) needs { win.Os } {
-    if std.os.target() is .MacOs { return }
+    if std.os.target() is .MacOs {
+        let update = joined(win.folder_of(win.program_path()), "UpdateMac")
+        let _ = mac.spawn_args(update, ["--silent", "apply", "--waitPid", "${win.process_id()}", "--package", package.clone()])
+        return
+    }
     let update = "${win.folder_of(win.folder_of(win.program_path()))}\\Update.exe"
     win.open_path(update, "--silent apply --waitPid ${win.process_id()} --package ${win.quoted(package)}")
 }
@@ -194,7 +223,9 @@ test "the version comes out of sq.version" {
 
 test "what failed is said plainly" {
     assert trouble(win.Error { what: "get what it needs from github.com (HTTP 503)", hr: 503 }, "the list of releases") == "GitHub answered HTTP 503 when asked for the list of releases"
-    assert trouble(win.Error { what: "reach github.com", hr: 12007 }, "the list of releases").contains("online")
+    // ERROR_WINHTTP_NAME_NOT_RESOLVED, or on a Mac NSURLErrorNotConnectedToInternet.
+    let offline: u32 = if std.os.target() is .MacOs { (-1009i32).cast_unsigned() } else { 12007 }
+    assert trouble(win.Error { what: "reach github.com", hr: offline }, "the list of releases").contains("online")
     assert trouble(win.Error { what: "reach github.com", hr: 12175 }, "the list of builds").contains("12175")
     assert win.Error { what: "get what it needs from github.com (HTTP 404)", hr: 404 }.http_status() == 404
     assert win.Error { what: "reach github.com", hr: 404 }.http_status() == 0

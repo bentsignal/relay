@@ -121,3 +121,23 @@ pub fn nap(ms: u32) needs { Os } { if std.os.target() is .MacOs { mac.sleep_ms(m
 
 /// This process's ID, on either system.
 pub fn process_id() -> u32 needs { Os } { if std.os.target() is .MacOs { mac.pid() } else { Api.process_id() } }
+
+/// `Download.open` on a Mac: the fetch is kept where Windows keeps its request. A failure to reach the
+/// server carries the NSURLError code, negative, in `hr`.
+pub fn mac_download(host: str, path: str) -> Download needs { Os } fails { Error } {
+    match mac.http_open("https://${host}${path}") {
+        .Unreachable { error } => fail Error { what: "reach ${host}", hr: error.cast_unsigned() }
+        .Answered { fetch, status } => {
+            if status != 200 { fetch.close(); fail Error { what: "get what it needs from ${host} (HTTP ${status})", hr: status } }
+            Download { session: 0, connect: 0, request: fetch.handle }
+        }
+    }
+}
+
+pub fn mac_download_read(handle: u64, mut into: Vec<u8>) -> u64 needs { Os } fails { Error } {
+    let f = mac.Fetch { handle }
+    match f.read(mut into) {
+        .Ok(n) => n
+        .Err(code) => fail Error { what: "finish a download", hr: code.cast_unsigned() }
+    }
+}

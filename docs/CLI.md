@@ -184,7 +184,7 @@ relayctl start                          # starts Relay in the background
 relayctl quit                           # stops it
 ```
 
-Only a copy installed with `Relay-Setup.exe` can update itself or change builds.
+Only a copy installed with `Relay-Setup.exe` (`Relay-Setup.pkg` on a Mac) can update itself or change builds.
 
 ## Anything else
 

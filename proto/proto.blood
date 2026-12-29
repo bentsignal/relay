@@ -164,6 +164,8 @@ pub enum Platform { Windows, Macos, Linux, Other }
 pub fn os_name() -> str { if std.os.target() is .MacOs { "macOS" } else { "Windows" } }
 /// Whose a setting is: "Windows'", "the Mac's"; `os_owner_cap` begins a sentence.
 pub fn os_owner() -> str { if std.os.target() is .MacOs { "the Mac's" } else { "Windows'" } }
+/// What installs Relay on this system, as the release names it.
+pub fn installer_name() -> str { if std.os.target() is .MacOs { "Relay-Setup.pkg" } else { "Relay-Setup.exe" } }
 pub fn os_owner_cap() -> str { if std.os.target() is .MacOs { "The Mac's" } else { "Windows'" } }
 
 @derive(Eq, std.Json)

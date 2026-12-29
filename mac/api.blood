@@ -66,6 +66,12 @@ pub shareable extern service Api {
     fn open_app(@ptr path: [u8]) -> i32 = "relay_open_app";
     fn spawn(@ptr path: [u8], @ptr a: [u8], @ptr b: [u8]) -> i32 = "relay_spawn";
     fn wait_pid(pid: i32) -> i32 = "relay_wait";
+    fn spawn_list(@ptr path: [u8], @ptr args: [u8]) -> i32 = "relay_spawn_list";
+    fn caches_dir(@ptr mut out: [u8], size: i32) -> i32 = "relay_caches_dir";
+    fn http_open(@ptr url: [u8], mut status: i32, mut error: i32) -> u64 = "relay_http_open";
+    fn http_read(h: u64, @ptr mut buf: [u8], size: i64) -> i64 = "relay_http_read";
+    fn http_error(h: u64) -> i32 = "relay_http_error";
+    fn http_close(h: u64) = "relay_http_close";
     fn exec_with_env(@ptr name: [u8], @ptr value: [u8]) -> i32 = "relay_exec_with_env";
     fn pid_alive(pid: i32) -> i32 = "relay_pid_alive";
     fn activate_self() = "relay_activate_self";

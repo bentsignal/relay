@@ -33,6 +33,12 @@ Things that aren't obvious from the code.
   beacons and the window says where to turn it on. Unsigned programs started from a terminal are
   refused too, so two engines on one Mac talk over `RELAY_PEER_HINT=127.0.0.1:PORT`.
 
+## macOS updates
+
+- Velopack 1.2 packs a `.app` for the `osx` channel: `Relay-V-osx-full.nupkg`, `releases.osx.json` and `Relay-osx-Setup.pkg` (renamed `Relay-Setup.pkg`). It adds `UpdateMac` and `sq.version` (a link into `Resources`) to `Contents/MacOS` and so signs the bundle again; `--signAppIdentity -` keeps an ad hoc seal, with Relay's entitlements under the hardened runtime.
+- The nupkg stores links as `NAME.__symlink` files, and unzipping it loses the execute bits; `UpdateMac` restores both. `scripts/mac/pack.sh` checks the seal on its own unzipped copy.
+- `UpdateMac --silent apply --waitPid PID --package FILE` swaps the bundle in place for any version, older too (tried 0.2.0 → 0.2.1 → 0.2.0); the bundle stays sealed. NSURLError codes -1009, -1001, -1003, -1004 and -1005 read as offline.
+
 ## macOS video
 
 - Screens come from ScreenCaptureKit, cameras from AVFoundation. Each keeps only the newest picture; the capture task takes it, and sends the last one again after 500 ms of stillness or when the viewer asks for a keyframe. Asleep displays are still listed (`CGGetOnlineDisplayList`), mirrors aren't.
