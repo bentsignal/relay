@@ -120,6 +120,18 @@ pub fn Biquad.reset(mut b: Biquad) {
 /// Flushes a denormal that accumulates in silence.
 priv fn flush(v: f32) -> f32 { if std.f32.abs(v) < 1e-20 { 0.0 } else { v } }
 
+/// One stereo sample through the section.
+pub fn Biquad.tick(mut b: Biquad, l: f32, r: f32) -> (f32, f32) {
+    let c = b.coeffs
+    let yl = c.b0 * l + b.zl0
+    b.zl0 = c.b1 * l - c.a1 * yl + b.zl1
+    b.zl1 = c.b2 * l - c.a2 * yl
+    let yr = c.b0 * r + b.zr0
+    b.zr0 = c.b1 * r - c.a1 * yr + b.zr1
+    b.zr1 = c.b2 * r - c.a2 * yr
+    (yl, yr)
+}
+
 pub fn Biquad.process(mut b: Biquad, mut left: [f32], mut right: [f32]) {
     let c = b.coeffs
     let z0 = b.zl0

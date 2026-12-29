@@ -42,6 +42,14 @@ pub struct Distortion {
     priv drive: f64 = 1.0
     priv hard: f64 = 0.0
     priv bias: f64 = 0.0
+    // Drive, shape, bias and tone glide to what was set over about 10 ms, as a jump would click.
+    priv drive_db: f32 = 0.0
+    priv tone_oct: f32 = 13.0
+    priv drive_t: f32 = 0.0
+    priv hard_t: f64 = 0.0
+    priv bias_t: f64 = 0.0
+    priv tone_t: f32 = 13.0
+    priv gliding: bool = false
     priv offset: f64 = 0.0
     priv norm: f64 = 1.0
     priv prev_l: f64 = 0.0
@@ -70,12 +78,39 @@ pub fn Distortion.new(rate: f32) -> Distortion {
 
 pub fn Distortion.set_params(mut d: Distortion, p: DistortionParams) {
     d.params = p
-    d.drive = db_to_gain(std.f32.clamp(p.drive_db, 0.0, 48.0)).to_f64()
-    d.hard = std.f32.clamp(p.shape, 0.0, 1.0).to_f64()
-    d.bias = std.f32.clamp(p.bias, 0.0, 1.0).to_f64() * 0.5
+    d.drive_t = std.f32.clamp(p.drive_db, 0.0, 48.0)
+    d.hard_t = std.f32.clamp(p.shape, 0.0, 1.0).to_f64()
+    d.bias_t = std.f32.clamp(p.bias, 0.0, 1.0).to_f64() * 0.5
+    d.tone_t = std.f32.log2(std.f32.clamp(p.tone_hz, 500.0, d.rate * 0.45))
+    d.gliding = true
+    // Silent, it can jump.
+    if d.on <= 0.0 {
+        d.drive_db = d.drive_t
+        d.hard = d.hard_t
+        d.bias = d.bias_t
+        d.tone_oct = d.tone_t
+        d.gliding = false
+    }
+    d.derive()
+}
+
+priv fn Distortion.derive(mut d: Distortion) {
+    d.drive = db_to_gain(d.drive_db).to_f64()
     d.offset = bend(d.bias, d.hard)
     d.norm = norm(d.drive, d.hard)
-    d.tone.coeffs = BiquadCoeffs.design(.LowPass, std.f32.clamp(p.tone_hz, 500.0, d.rate * 0.45), 0.707, 0.0, d.rate)
+    d.tone.coeffs = BiquadCoeffs.design(.LowPass, std.f32.exp2(d.tone_oct), 0.707, 0.0, d.rate)
+}
+
+/// One sample's step toward the settings; the anti-aliasing's last area is redone for a new shape.
+priv fn Distortion.glide(mut d: Distortion) {
+    d.drive_db += std.f32.clamp(d.drive_t - d.drive_db, -0.1, 0.1)
+    d.hard += std.f64.clamp(d.hard_t - d.hard, -0.002, 0.002)
+    d.bias += std.f64.clamp(d.bias_t - d.bias, -0.001, 0.001)
+    d.tone_oct += std.f32.clamp(d.tone_t - d.tone_oct, -0.01, 0.01)
+    d.gliding = d.drive_db != d.drive_t || d.hard != d.hard_t || d.bias != d.bias_t || d.tone_oct != d.tone_t
+    d.derive()
+    d.area_l = bend_area(d.prev_l, d.hard)
+    d.area_r = bend_area(d.prev_r, d.hard)
 }
 
 pub fn Distortion.is_active(d: Distortion) -> bool { d.params.enabled || d.on > 0.0 }
@@ -108,8 +143,9 @@ pub fn Distortion.process(mut d: Distortion, mut left: [f32], mut right: [f32]) 
     let wet_t = level_gain(d.params.wet_db)
     let on_t: f32 = if d.params.enabled { 1.0 } else { 0.0 }
     let step = 1.0 / DIST_FADE
-    let c = d.tone.coeffs
     for i in 0..left.len() {
+        if d.gliding { d.glide() }
+        let c = d.tone.coeffs
         let xl = left[i]
         let xr = right[i]
         let ul = d.drive * xl.to_f64() + d.bias

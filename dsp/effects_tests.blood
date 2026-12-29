@@ -55,11 +55,10 @@ priv fn fx_step(x: [f32]) -> f32 {
 }
 
 test "pitch shift moves a tone by the ratio its semitones and cents say" {
-    for (semi, cents, acc) in [(12.0f32, 0.0f32, Accuracy.Medium), (-5.0, 0.0, Accuracy.High), (7.0, 50.0, Accuracy.Low), (-12.0, -30.0, Accuracy.Medium)] {
+    for (semi, cents, acc) in [(12.0f32, 0.0f32, Accuracy.Medium), (-5.0, 0.0, Accuracy.High), (7.0, 50.0, Accuracy.Low), (7.0, 0.0, Accuracy.Low), (-12.0, -30.0, Accuracy.Medium)] {
         let p = PitchShifter.new(48000.0)
         p.set_params(PitchParams { enabled: true, semitones: semi, cents, accuracy: acc })
-        // The short window of Low smears a low tone's spectrum; a voice's partials are higher.
-        let f: f32 = if acc == .Low { 900.0 } else { 220.0 }
+        let f: f32 = 220.0
         let x = fx_sine(f, 48000, 0.5)
         let (l, _) = fx_blocks(x, { mut a, mut b => p.process(mut a, mut b) })
         let want = f * pitch_ratio(semi, cents)
@@ -82,16 +81,19 @@ test "the pitch shifter keeps a tone's level" {
 
 test "pitch switches on and off without a click" {
     let p = PitchShifter.new(48000.0)
-    let x = fx_sine(200.0, 24000, 0.5)
+    let x = fx_sine(200.0, 36000, 0.5)
     let natural = fx_step(x)
     let n: u64 = 0
     let (l, _) = fx_blocks(x, { mut a, mut b =>
-        if n == 20 { p.set_params(PitchParams { enabled: true, semitones: 5.0 }) }
-        if n == 60 { p.set_params(PitchParams { enabled: false, semitones: 5.0 }) }
+        if n == 20 { p.set_params(PitchParams { enabled: true, semitones: 5.0, accuracy: .High }) }
+        if n == 60 { p.set_params(PitchParams { enabled: true, semitones: -3.0, accuracy: .Low }) }
+        if n == 100 { p.set_params(PitchParams { enabled: false, semitones: 0.0, accuracy: .Medium }) }
         p.process(mut a, mut b)
         n += 1
     })
     assert fx_step(l) < natural * 2.0
+    // A click bends the wave by a tenth or more; a new pitch kinks it by under 0.005.
+    assert fx_bend(l, 0, l.len()) < 0.01
 }
 
 /// The energy of each 10 ms of `x`, in dB.
@@ -253,4 +255,39 @@ test "distortion switches on without a click, and dry and wet mix" {
     let (l2, _) = fx_blocks(x, { mut a, mut b => off.process(mut a, mut b) })
     // Fully dry, once faded in: the sound itself.
     for i in 4800..24000u64 { assert std.f32.abs(l2[i] - x[i]) < 1e-6 }
+}
+
+test "the EQ switches on, changes curve and switches off without a click" {
+    let e = Equalizer.new(48000.0)
+    e.set_enabled(false)
+    let x = fx_sine(200.0, 48000, 0.5)
+    let natural = fx_bend(x, 0, x.len())
+    let n: u64 = 0
+    let (l, _) = fx_blocks(x, { mut a, mut b =>
+        if n == 20 {
+            e.set_bands([EqBand { enabled: true, kind: .HighPass, freq: 400.0, q: 0.707 }])
+            e.set_enabled(true)
+        }
+        if n == 60 { e.set_bands([EqBand { enabled: true, kind: .LowPass, freq: 120.0, q: 0.707 }, EqBand { enabled: true, kind: .Peak, freq: 2000.0, q: 1.0, gain_db: -6.0 }]) }
+        if n == 100 { e.set_enabled(false) }
+        e.process(mut a, mut b)
+        n += 1
+    })
+    assert fx_bend(l, 0, l.len()) < natural * 3.0
+}
+
+test "distortion changes settings and switches off without a click" {
+    let d = Distortion.new(48000.0)
+    let x = fx_sine(200.0, 36000, 0.5)
+    let n: u64 = 0
+    let (l, _) = fx_blocks(x, { mut a, mut b =>
+        if n == 20 { d.set_params(DistortionParams { enabled: true, drive_db: 12.0, shape: 0.1, bias: 0.3, tone_hz: 2000.0, dry_db: -6.0, wet_db: -3.0 }) }
+        if n == 60 { d.set_params(DistortionParams { enabled: true, drive_db: 24.0, shape: 0.8, bias: 0.0, tone_hz: 1500.0, dry_db: -60.0 }) }
+        if n == 100 { d.set_params(DistortionParams {}) }
+        d.process(mut a, mut b)
+        n += 1
+    })
+    // Each change bends the wave no more than the steady sound on either side of it does.
+    let steady = std.f32.max(fx_bend(l, 40 * 240, 60 * 240), fx_bend(l, 80 * 240, 100 * 240))
+    for at in [20u64, 60, 100] { assert fx_bend(l, at * 240 - 480, at * 240 + 1200) <= steady * 1.2 }
 }

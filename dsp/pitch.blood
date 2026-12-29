@@ -13,7 +13,7 @@ priv const MIN_DELAY: f32 = 2.0
 
 /// The window, how far a jump may search, and how much is compared, in ms.
 pub fn accuracy_ms(a: Accuracy) -> (f32, f32, f32) {
-    match a { .Low => (20.0, 0.0, 0.0), .Medium => (30.0, 6.0, 5.0), .High => (50.0, 10.0, 10.0) }
+    match a { .Low => (20.0, 4.0, 3.0), .Medium => (30.0, 6.0, 5.0), .High => (50.0, 10.0, 10.0) }
 }
 
 /// How much later the shifted sound comes out, on average, in ms.
@@ -37,6 +37,8 @@ pub struct PitchShifter {
     priv off_b: f32 = 0.0
     priv ratio: f32 = 1.0
     priv window: f32 = 1440.0
+    /// The window a new accuracy wants; `window` glides to it, as a jump would click.
+    priv window_t: f32 = 1440.0
     priv search: u64 = 0
     priv compare: u64 = 0
     priv on: f32 = 0.0
@@ -60,7 +62,8 @@ pub fn PitchShifter.set_params(mut p: PitchShifter, x: PitchParams) {
     p.params = x
     p.ratio = std.f32.clamp(pitch_ratio(x.semitones, x.cents), 0.25, 4.0)
     let (w, s, c) = accuracy_ms(x.accuracy)
-    p.window = w * 0.001 * p.rate
+    p.window_t = w * 0.001 * p.rate
+    if p.on <= 0.0 { p.window = p.window_t }
     p.search = (s * 0.001 * p.rate).to_u64()
     p.compare = (c * 0.001 * p.rate).to_u64()
 }
@@ -120,19 +123,28 @@ priv fn hann(x: f32) -> f32 {
 
 pub fn PitchShifter.process(mut p: PitchShifter, mut left: [f32], mut right: [f32]) {
     if p.buf_l.len() == 0 { return }
-    if !p.params.enabled && p.on <= 0.0 { return }
-    if p.params.enabled && p.on <= 0.0 {
-        for x in mut p.buf_l { x = 0.0 }
-        for x in mut p.buf_r { x = 0.0 }
+    // Off, it only keeps the recent sound, so that switching on fades into it and not into silence.
+    if !p.params.enabled && p.on <= 0.0 {
+        for i in 0..left.len() {
+            p.buf_l[p.pos & PITCH_MASK] = left[i]
+            p.buf_r[p.pos & PITCH_MASK] = right[i]
+            p.pos += 1
+        }
+        p.window = p.window_t
+        return
+    }
+    if p.on <= 0.0 {
         p.phase = 0.0
         p.off_a = 0.0
         p.off_b = 0.0
     }
     let on_t: f32 = if p.params.enabled { 1.0 } else { 0.0 }
     let step = 1.0 / PITCH_FADE
-    let w = p.window
-    let rate = (1.0 - p.ratio) / w
     for i in 0..left.len() {
+        // 0.02 samples a sample: a 2% wobble while the accuracy changes, and no jump.
+        p.window += std.f32.clamp(p.window_t - p.window, -0.02, 0.02)
+        let w = p.window
+        let rate = (1.0 - p.ratio) / w
         let xl = left[i]
         let xr = right[i]
         p.buf_l[p.pos & PITCH_MASK] = xl

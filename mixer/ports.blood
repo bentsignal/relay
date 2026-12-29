@@ -112,7 +112,6 @@ impl Processor for NoProcessor {
 /// Per-strip and per-bus effect processors.
 pub struct EffectsRt {
     priv eq: dsp.Equalizer
-    priv eq_on: bool = false
     priv gate: dsp.Gate
     priv comp: dsp.Compressor
     priv limiter: dsp.Limiter
@@ -148,7 +147,7 @@ pub fn EffectsRt.idle() -> EffectsRt {
 /// Takes new settings without resetting filter state.
 pub fn EffectsRt.apply(mut e: EffectsRt, fx: proto.Effects) {
     e.eq.set_bands(fx.eq)
-    e.eq_on = fx.eq_enabled
+    e.eq.set_enabled(fx.eq_enabled)
     e.gate.set_params(fx.gate)
     e.comp.set_params(fx.compressor)
     e.limiter.set_params(fx.limiter)
@@ -161,7 +160,7 @@ pub fn EffectsRt.apply(mut e: EffectsRt, fx: proto.Effects) {
 /// compressor clean it up, then pitch, distortion and reverb shape it.
 pub fn EffectsRt.process(mut e: EffectsRt, mut l: [f32], mut r: [f32]) {
     e.gate.process(mut l, mut r)
-    if e.eq_on { e.eq.process(mut l, mut r) }
+    e.eq.process(mut l, mut r)
     e.comp.process(mut l, mut r)
     e.pitch.process(mut l, mut r)
     e.distortion.process(mut l, mut r)
