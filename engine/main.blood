@@ -40,11 +40,12 @@ pub fn main() -> u8 {
         if install_root().len() > 0 { set_autostart(true) }
         // Windows' timer ticks every 15.6 ms unless asked; the network task paces sound every millisecond.
         provide { Timing } { let _ = Timing.begin_period(1) }
+        keep_full_speed()
         // A build to try keeps its files apart from the released Relay's, and starts with a copy of them.
         let folder = win.folder_of(win.program_path())
         provide { std.sys.Env.Overlay(ipc.dev_env(folder)) } {
             if ipc.dev_build(folder).is_some() && ipc.data_dir() == ipc.dev_data_dir() { ipc.copy_released_settings(ipc.released_data_dir(), ipc.dev_data_dir()) }
-            provide { FileLog(log_file(ipc.data_dir())), WinPacer, WinSockets } { run(first != "--background") }
+            provide { FileLog(log_file(ipc.data_dir())), WinPacer, WinUsbRealtime, WinSockets } { run(first != "--background") }
         }
     } }
 }
@@ -70,7 +71,7 @@ pub struct Shared {
     pub dev_data: str = ""
 }
 
-priv fn run(open_window: bool) -> u8 needs { video.Os, win.Opened, win.Spawn, Proc, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Poll, std.tasks.Tasks, codec.Native, std.Log, mixer.Pacer, net.SocketOptions } {
+priv fn run(open_window: bool) -> u8 needs { video.Os, win.Opened, win.Spawn, Proc, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Poll, std.tasks.Tasks, codec.Native, std.Log, mixer.Pacer, usbip.Realtime, net.SocketOptions } {
     let _ = win.Api.co_initialize(0, 2)
     let hwnd = create_window()
     let token = try { ipc.new_token()? } catch { std.os.Errno { .. } => return 1 }
@@ -191,7 +192,7 @@ priv fn open_network(data: str, cfg: Config) -> net.Service needs { std.sys.Net,
 }
 
 /// The virtual devices' task, or with `idle` one that only says there are none.
-priv fn virt_or_idle(idle: bool, ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.sync.Channel<VirtJob>, client: Option<str>, mic_terminal: u16) needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.Log, std.tasks.Tasks, mixer.Pacer, codec.Native } {
+priv fn virt_or_idle(idle: bool, ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.sync.Channel<VirtJob>, client: Option<str>, mic_terminal: u16) needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.Log, std.tasks.Tasks, mixer.Pacer, usbip.Realtime, codec.Native } {
     if !idle { return virt_task(ctl, jobs, client, mic_terminal) }
     std.sync.Shared.with_mutex(ctl) { mut v => v.state = .Unsupported }
     while !std.sync.Shared.with_mutex(ctl, { mut v => v.quit }) {

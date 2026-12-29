@@ -20,13 +20,13 @@ priv layer Print: std.Log needs { std.sys.Stdio } {
 
 pub fn main() -> u8 {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.PoolTasks } {
-        provide { Print } { run() }
+        provide { Print, usbip.Realtime.Std } { run() }
     }
 }
 
 priv fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$s\n")) }
 
-priv fn run() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Env, std.sys.Stdio, std.Log, std.tasks.Tasks } {
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Env, std.sys.Stdio, std.Log, std.tasks.Tasks, usbip.Realtime } {
     let args = std.os.args()
     let secs: u64 = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 30 } else { 30 }
     say("driver installed: ${usbip.driver_installed()}, running: ${usbip.driver_running()}")

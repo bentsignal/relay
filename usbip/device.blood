@@ -115,6 +115,9 @@ pub fn Device.set_hub_port(d: Device, port: Option<u8>) {
     d.hub_port.store(match port { .Some(p) => p.to_u32() + 1, .None => 0 }, .Relaxed)
 }
 
+/// Whether Windows is recording from the device now.
+pub fn Device.capturing(d: Device) -> bool { d.stats.capture_active.load(.Relaxed) }
+
 pub fn Device.usb(d: Device) -> UsbState {
     UsbState { configuration: d.configuration.load(.Relaxed), playback_alt: d.playback_alt.load(.Relaxed), capture_alt: d.capture_alt.load(.Relaxed) }
 }

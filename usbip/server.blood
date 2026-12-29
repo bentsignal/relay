@@ -68,7 +68,7 @@ priv fn read_request(fd: std.os.Fd) -> (Vec<u8>, Vec<u8>, Inbox) needs { std.sys
 priv fn conn_ended(e: str) needs { std.Log } { std.Log.log(.Debug, "usbip", "usbip connection ended: $e") }
 
 /// Serves one connection until it ends.
-priv fn handle_conn(va: VirtualAudio, fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.Log, std.tasks.Tasks } {
+priv fn handle_conn(va: VirtualAudio, fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.Log, std.tasks.Tasks, Realtime } {
     let op: Result<(Vec<u8>, Vec<u8>, Inbox), str> = try {
         .Ok(read_request(fd)?)
     } catch {
@@ -139,7 +139,7 @@ priv fn write_record(mut out: std.bytes.Bytes, d: Device, desc: Descriptors) {
     for b in [dd[4], dd[5], dd[6], 1, dd[17], desc.interfaces()] { out.push_byte(b) }
 }
 
-priv fn VirtualAudio.import(va: VirtualAudio, fd: std.os.Fd, mut r: Inbox, busid: str) needs { std.sys.Net, std.sys.Clock, std.Log, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn VirtualAudio.import(va: VirtualAudio, fd: std.os.Fd, mut r: Inbox, busid: str) needs { std.sys.Net, std.sys.Clock, std.Log, std.tasks.Tasks, Realtime } fails { std.sys.IoError } {
     let refused = std.bytes.Bytes.new()
     op_header(mut refused, OP_REP_IMPORT, 1)
     let found: Option<u64> = .None
@@ -151,7 +151,7 @@ priv fn VirtualAudio.import(va: VirtualAudio, fd: std.os.Fd, mut r: Inbox, busid
     va.import_device(va.devices[i], fd, mut r, refused)?
 }
 
-priv fn VirtualAudio.import_device(va: VirtualAudio, dev: Device, fd: std.os.Fd, mut r: Inbox, refused: [u8]) needs { std.sys.Net, std.sys.Clock, std.Log, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn VirtualAudio.import_device(va: VirtualAudio, dev: Device, fd: std.os.Fd, mut r: Inbox, refused: [u8]) needs { std.sys.Net, std.sys.Clock, std.Log, std.tasks.Tasks, Realtime } fails { std.sys.IoError } {
     let busid = dev.busid
     if !dev.claim() {
         std.Log.log(.Warn, "usbip", "rejected duplicate import of $busid")
@@ -178,7 +178,7 @@ priv fn VirtualAudio.import_device(va: VirtualAudio, dev: Device, fd: std.os.Fd,
 }
 
 /// Runs an imported device until the connection ends; the reason it ended, if not a stop.
-priv fn run_session(va: VirtualAudio, dev: Device, fd: std.os.Fd, mut r: Inbox) -> Option<str> needs { std.sys.Net, std.sys.Clock, std.Log, std.tasks.Tasks } {
+priv fn run_session(va: VirtualAudio, dev: Device, fd: std.os.Fd, mut r: Inbox) -> Option<str> needs { std.sys.Net, std.sys.Clock, std.Log, std.tasks.Tasks, Realtime } {
     let s = Session { queues: std.sync.Mutex.new(Queues {}), wake: std.sync.Semaphore.new(0), writer: std.sync.Mutex.new(0u64) }
     let result: Option<str> = .None
     scope {
@@ -198,7 +198,10 @@ priv fn run_session(va: VirtualAudio, dev: Device, fd: std.os.Fd, mut r: Inbox) 
     result
 }
 
-priv fn reader(va: VirtualAudio, s: Session, dev: Device, fd: std.os.Fd, mut r: Inbox) needs { std.sys.Net, std.sys.Clock, std.Log } fails { std.sys.IoError, WireError } {
+priv fn reader(va: VirtualAudio, s: Session, dev: Device, fd: std.os.Fd, mut r: Inbox) needs { std.sys.Net, std.sys.Clock, std.Log, Realtime } fails { std.sys.IoError, WireError } {
+    // Windows sends the next URB as one completes; take it at once.
+    let token = Realtime.promote()
+    defer Realtime.demote(token)
     loop {
         if va.stopping.load(.Relaxed) { return }
         let head = r.take(fd, URB_HEAD)?
@@ -224,7 +227,9 @@ priv fn reader(va: VirtualAudio, s: Session, dev: Device, fd: std.os.Fd, mut r: 
 }
 
 /// Completes URBs as their slots end, until the session closes.
-priv fn scheduler(s: Session, dev: Device, fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.Log } {
+priv fn scheduler(s: Session, dev: Device, fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.Log, Realtime } {
+    let token = Realtime.promote()
+    defer Realtime.demote(token)
     loop {
         let now = std.sys.Clock.now()
         let (closed, due, next) = s.queues.with { mut q =>
@@ -239,7 +244,7 @@ priv fn scheduler(s: Session, dev: Device, fd: std.os.Fd) needs { std.sys.Net, s
             match next {
                 .None => { let _ = s.wake.acquire_timeout(1, std.time.millis(100)) }
                 // Each endpoint's queue is in deadline order; look again at least every 2 ms.
-                .Some(t) => sleep_until(std.num.min(t, now + 2 * MS))
+                .Some(t) => Realtime.sleep_until(std.num.min(t, now + 2 * MS))
             }
             continue
         }
@@ -248,9 +253,4 @@ priv fn scheduler(s: Session, dev: Device, fd: std.os.Fd) needs { std.sys.Net, s
             if !ok { return }
         }
     }
-}
-
-priv fn sleep_until(t: u64) needs { std.sys.Clock } {
-    let now = std.sys.Clock.now()
-    if t > now { std.sys.Clock.sleep(std.time.nanos(t - now)) }
 }
