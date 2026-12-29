@@ -3,7 +3,7 @@ namespace win
 // Reads Windows itself: every output's volume is within its range, and setting one and putting it
 // back leaves it as it was.
 test "outputs' volumes read back as they were set" {
-    provide { std.Unsafe } { provide { Api, Call } {
+    provide { std.Unsafe } { provide { Api, Call, mac.Api } {
         for e in endpoints(.Render) {
             if e.is_relay { continue }
             let v = try { device_volume(e.key)? } catch { Error { .. } => continue }

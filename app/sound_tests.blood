@@ -29,7 +29,7 @@ priv fn with_post(body: |Post| -> ()) {
 }
 
 test "a typed number is used on Enter, kept in range, and text that isn't one changes nothing" {
-    provide { std.Unsafe } { provide { win.Api, win.Call, std.sys.Host } { with_post { p =>
+    provide { std.Unsafe } { provide { win.Api, win.Call, mac.Api, std.sys.Host } { with_post { p =>
         let s = editing()
         let key = FieldKey.Param { f: .CompThreshold }
         s.on(p, .Sound { m: .Type { key, text: "-30" } })
@@ -61,7 +61,7 @@ test "a typed number is used on Enter, kept in range, and text that isn't one ch
 }
 
 test "turning an effect off keeps its settings" {
-    provide { std.Unsafe } { provide { win.Api, win.Call, std.sys.Host } { with_post { p =>
+    provide { std.Unsafe } { provide { win.Api, win.Call, mac.Api, std.sys.Host } { with_post { p =>
         let s = editing()
         s.on(p, .Sound { m: .Type { key: .Param { f: .GateRange }, text: "30" } })
         s.on(p, .Sound { m: .Commit { key: .Param { f: .GateRange } } })
@@ -74,7 +74,7 @@ test "turning an effect off keeps its settings" {
 }
 
 test "a preset changes the bands here and is sent as a preset; Reset EQ and Reset all go back" {
-    provide { std.Unsafe } { provide { win.Api, win.Call, std.sys.Host } { with_post { p =>
+    provide { std.Unsafe } { provide { win.Api, win.Call, mac.Api, std.sys.Host } { with_post { p =>
         let s = editing()
         s.on(p, .Sound { m: .Preset { name: "Voice clarity" } })
         let fx = s.effects_of(.Strip { id: 1 }) ?? proto.Effects {}
@@ -113,7 +113,7 @@ test "the mic setup's steps follow the takes" {
 }
 
 test "the level check asks how loud only after the test sound, and not after Good" {
-    provide { std.Unsafe } { provide { win.Api, win.Call, std.sys.Host } { with_post { p =>
+    provide { std.Unsafe } { provide { win.Api, win.Call, mac.Api, std.sys.Host } { with_post { p =>
         let s = editing()
         s.on(p, level_check_msg(1))
         assert !s.sound.tested
@@ -131,7 +131,7 @@ test "the level check asks how loud only after the test sound, and not after Goo
 }
 
 test "typing into a setting's box and pressing Enter sets it" {
-    provide { std.Unsafe } { provide { win.Api, win.Call, std.sys.Host } {
+    provide { std.Unsafe } { provide { win.Api, win.Call, mac.Api, std.sys.Host } {
         let p = Post { mail: std.sync.Mutex.new(Mail {}) }
         let (s, w) = default_window()
         let mic = Target.Strip { id: 3 }
