@@ -89,6 +89,8 @@ test "menus offer new virtual devices, and renaming and removing the one a strip
     }
     assert found
     assert labels_of(menu_items(s, .BusSink { id: 2 })).contains("Remove this virtual mic")
+    // Changing what a strip takes doesn't offer making a device.
+    assert !labels_of(strip).contains("New virtual speaker")
     s.begin_rename(.Virtual { kind: .Mic, index: 1 })
     assert s.naming is .Some(n) && n.text == "Chat"
 }

@@ -168,9 +168,9 @@ pub fn menu_items(s: State, kind: MenuKind) -> Vec<Item> {
             for g in [Group.Mics, Group.Computer, Group.FromNet] {
                 let part: Vec<Item> = []
                 for it in move sources_for(s, g, false) {
-                    // Turns "add a strip" into "change this strip".
+                    // Turns "add a strip" into "change this strip"; making a new device has no place here.
                     let msg: Msg = match it.msg { .Cmd { command: .AddStrip { source } } => .Cmd { command: .SetStripSource { id, source: source.clone() } }, _ => .CloseMenu }
-                    part.push(Item { label: it.label.clone(), msg, heading: it.heading })
+                    if it.heading || !(msg is .CloseMenu) { part.push(Item { label: it.label.clone(), msg, heading: it.heading }) }
                 }
                 // Computer sound brings headings of its own.
                 section(mut items, if g == .Computer { "" } else { group_title(g) }, part)
@@ -185,7 +185,7 @@ pub fn menu_items(s: State, kind: MenuKind) -> Vec<Item> {
                 let part: Vec<Item> = []
                 for it in move sinks_for(s, g, false) {
                     let msg: Msg = match it.msg { .Cmd { command: .AddBus { sink } } => .Cmd { command: .SetBusSink { id, sink: sink.clone() } }, _ => .CloseMenu }
-                    part.push(Item { label: it.label.clone(), msg })
+                    if !(msg is .CloseMenu) { part.push(Item { label: it.label.clone(), msg }) }
                 }
                 section(mut items, group_title(g), part)
             }
