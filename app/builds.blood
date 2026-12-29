@@ -156,7 +156,7 @@ priv fn note_row(mut v: ui.View<Msg>, key: str, text: str, t: Theme) {
     }
 }
 
-/// One build. `here` when it is what runs now, or an earlier build of the same is.
+/// One build. `here` when it is what runs now, or another build of the same is.
 priv fn build_row(s: State, key: str, title: str, note: str, version: str, here: bool, command: proto.Command, mut v: ui.View<Msg>) {
     let t = s.theme
     let u = s.engine.update
@@ -164,9 +164,9 @@ priv fn build_row(s: State, key: str, title: str, note: str, version: str, here:
         if u.fetching == version {
             let done = match u.state { .Downloading { done } => done, _ => 0.0 }
             say(mut v, "coming", percent(done), 13.0, ui.FACE_MEDIUM, t.text)
-        } else if here && !version_after(version, u.current) {
+        } else if here && version == u.current {
             say(mut v, "here", "Running", 13.0, ui.FACE_REGULAR, t.muted)
-        } else if here {
+        } else if here && version_after(version, u.current) {
             primary_button(mut v, "try", "Update", t, .Cmd { command: command.clone() })
         } else {
             button(mut v, "try", "Switch", t, .Cmd { command: command.clone() })
