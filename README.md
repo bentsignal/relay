@@ -3,8 +3,8 @@
 Free, open source audio and video routing for Windows and macOS. A modern replacement for VoiceMeeter that also sends audio and video between your devices on the same network.
 
 - **Virtual devices.** Apps play to *Relay* and record from Relay's mic (*Line (Relay)* on Windows, so Windows doesn't apply voice processing to it). Relay mixes everything behind them.
-- **Mixer.** Inputs (mics, apps, devices, other computers) feed outputs (speakers, headphones, Relay Mic, other computers), each with EQ, gate, compressor, limiter and noise suppression.
-- **Your devices, connected.** Other computers running Relay show up on their own. Click Connect, allow it once on the other device, and they reconnect by themselves from then on. Connection health is always visible.
+- **Mixer.** Inputs (your microphones, the sound of your computer or of one app, other computers) are sent to outputs grouped by who hears them: *You hear* (speakers and headphones, tagged A1, A2…), *Apps hear* (Relay Mic, what Discord or OBS use as their microphone: B1…) and other computers (N1…). Each has EQ, gate, compressor, limiter and noise suppression.
+- **Your devices, connected.** Other computers running Relay show up under *Other computers*. Click Connect, allow it once on the other device, and they reconnect by themselves from then on.
 - **Video.** Send a screen or camera to another device. It opens in a low-latency viewer, and on Windows it's also a webcam (*Relay Camera*) for OBS, Discord and others.
 - **Updates.** Relay updates itself. Pick *Stable* or *Dev* in Settings; a bad update rolls back automatically.
 

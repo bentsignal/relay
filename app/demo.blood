@@ -1,8 +1,10 @@
 /// A developer switch for trying the window without an engine. `RELAY_DEMO_STATE=<file>` shows
 /// the `proto.EngineState` in that JSON file, with levels that move. `RELAY_DEMO_VIEW` opens parts
-/// of the window, comma separated: `settings`, `fx:strip:<id>`, `fx:bus:<id>`, `menu:add-strip`,
-/// `menu:add-bus`, `menu:strip:<id>`, `menu:bus:<id>`, `menu:share:<peer>`, `peer:<id>`,
-/// `rename:device`, `rename:strip:<id>`, `notice:<text>`, `error:<text>` and `scroll:<cards>`.
+/// of the window, comma separated: `settings`, `network`, `status`, `lost`, `lost:fresh`,
+/// `tip:<text>`, `fx:strip:<id>`, `fx:bus:<id>`, `menu:add:<group>` (`mics`, `computer`, `from-net`,
+/// `you-hear`, `apps-hear`, `to-net`), `menu:strip:<id>`, `menu:bus:<id>`, `menu:share:<peer>`,
+/// `peer:<id>`, `rename:device`, `rename:strip:<id>`, `notice:<text>`, `error:<text>` and
+/// `scroll:<cards>`.
 /// `RELAY_DEMO_LOG=<file>` collects the commands the window sends, one JSON line each.
 namespace app
 
@@ -31,6 +33,11 @@ priv fn State.open_demo(mut s: State, part: str) {
     let id = if bits.len() > 2 { (std.num.parse_u64(bits[2]) ?? 0).to_u32() } else { (std.num.parse_u64(arg) ?? 0).to_u32() }
     let rest = if part.len() > what.len() + 1 { part[what.len() + 1..].clone() } else { "" }
     if what == "settings" { s.page = .Settings }
+    else if what == "network" { s.page = .Network }
+    else if what == "status" { s.status_open = true }
+    // The engine stopped; `lost:fresh` before it ever sent anything.
+    else if what == "lost" { s.connected = false; if arg == "fresh" { s.has_state = false } }
+    else if what == "tip" { s.tip = .Some(Tip { text: rest, x: 200.0, y: 300.0, since: 0, shown: true }) }
     else if what == "fx" { s.fx = .Some(if arg == "bus" { Target.Bus { id } } else { Target.Strip { id } }) }
     else if what == "peer" { s.expanded = rest }
     else if what == "notice" { s.tell(rest, false) }
@@ -38,9 +45,16 @@ priv fn State.open_demo(mut s: State, part: str) {
     else if what == "scroll" { s.first = std.num.parse_u64(arg) ?? 0 }
     else if what == "rename" { s.begin_rename(if arg == "strip" { Naming.Strip { id } } else if arg == "bus" { Naming.Bus { id } } else { Naming.Device }) }
     else if what == "menu" {
-        let kind = if arg == "add-strip" { MenuKind.AddStrip } else if arg == "add-bus" { MenuKind.AddBus } else if arg == "strip" { MenuKind.StripSource { id } } else if arg == "bus" { MenuKind.BusSink { id } } else { MenuKind.ShareVideo { peer: if bits.len() > 2 { bits[2].clone() } else { "" } } }
+        let kind = if arg == "add" { MenuKind.AddTo { group: demo_group(bits) } } else if arg == "strip" { MenuKind.StripSource { id } } else if arg == "bus" { MenuKind.BusSink { id } } else { MenuKind.ShareVideo { peer: if bits.len() > 2 { bits[2].clone() } else { "" } } }
         s.menu = .Some(Menu { kind, x: 180.0, y: 130.0 })
     }
+}
+
+/// The group named after `menu:add:`.
+priv fn demo_group(bits: [str]) -> Group {
+    let name = if bits.len() > 2 { bits[2].clone() } else { "" }
+    for g in all_groups() { if group_key(g) == name { return g } }
+    .Mics
 }
 
 /// Levels that rise and fall, so the meters can be seen. Muted strips and buses are silent.

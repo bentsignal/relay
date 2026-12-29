@@ -96,6 +96,7 @@ priv fn now_ns() -> u64 needs { video.Os } { win.now().to_u64() * 100 }
 pub fn Engine.new(move cfg: Config, data: str, move graph: mixer.GraphHandle<mixer.NoProcessor>, move jobs: std.sync.Sink<Job>, move virt_jobs: std.sync.Sink<VirtJob>, move virt: std.sync.Shared<std.sync.Mutex<VirtShared>>, move chores: std.sync.Sink<Chore>, move net_jobs: std.sync.Sink<NetAudioJob>, move video_jobs: std.sync.Sink<VideoJob>, net_on: bool) -> Engine needs { video.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
     let devices = list_devices()
     if !cfg.initialized { first_run_layout(mut cfg, devices) }
+    rename_old(mut cfg)
     let watcher: Option<win.Watcher> = try { .Some(win.Watcher.open()?) } catch { win.Error { .. } => .None }
     let installed = installed_version()
     let now = now_ns()
@@ -405,10 +406,9 @@ pub fn Engine.notice(mut e: Engine, text: str, error: bool) { e.notices.push((te
 pub fn Engine.handle(mut e: Engine, cmd: proto.Command) needs { video.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
     match cmd {
         .AddStrip { source } => {
-            // To the first bus, unless that would play an output's own sound back into it.
             let routes: Vec<u32> = []
-            if !e.cfg.mixer.buses.is_empty() && !feeds_itself(source, e.cfg.mixer.buses[0].sink) { routes.push(e.cfg.mixer.buses[0].id) }
-            let strip = e.cfg.new_strip(source_name(source), source.clone(), routes)
+            if default_route(source, e.cfg.mixer.buses) is .Some(bus) { routes.push(bus) }
+            let strip = e.cfg.new_strip(e.source_display_name(source), source.clone(), routes)
             let id = strip.id
             e.cfg.mixer.strips.push(strip)
             e.build_strip(id)
@@ -749,6 +749,17 @@ priv fn Engine.sink_display_name(e: Engine, sink: proto.Sink) -> str {
             "Network"
         }
         _ => sink_name(sink)
+    }
+}
+
+/// Like `source_name`, but names sound from the network after the device it comes from.
+priv fn Engine.source_display_name(e: Engine, source: proto.Source) -> str {
+    match source {
+        .Network { peer, .. } => {
+            let name = e.peer_name(peer)
+            if name.is_empty() { "Network" } else { "From ${name}" }
+        }
+        _ => source_name(source)
     }
 }
 
