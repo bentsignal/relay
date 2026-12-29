@@ -158,7 +158,8 @@ pub fn update_lines(u: proto.Update) -> Vec<str> {
     }
     out.push("Relay ${u.current}, ${what}")
     out.push("Updates: ${update_state_text(u)}")
-    out.push("Offer builds that are not released yet: ${if u.offer_builds { "on" } else { "off" }}")
+    // A build to try offers them anyway.
+    if u.dev.is_none() { out.push("Offer builds that are not released yet: ${if u.offer_builds { "on" } else { "off" }}") }
     if u.released is .Some(r) { out.push("Released: Relay ${r.version}") }
     if !u.builds.is_empty() {
         out.push("Builds to try (relayctl updates switch <main|#N|released>):")

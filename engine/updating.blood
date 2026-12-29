@@ -67,8 +67,8 @@ priv fn Engine.switch_build(mut e: Engine, pr: Option<u64>) needs { std.sys.Fs }
     }
     let .Some(r) = found else {
         let why = match pr {
-            .Some(n) => "There is no build of ${build_name(n)} to change to. Look up the builds first (ListBuilds)."
-            .None => "Nothing is released yet, or the builds weren't looked up (ListBuilds)."
+            .Some(n) => "There is no build of ${build_name(n)} to change to right now."
+            .None => "Nothing is released yet."
         }
         e.notice(why, true)
         return
