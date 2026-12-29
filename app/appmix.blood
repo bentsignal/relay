@@ -112,9 +112,9 @@ pub fn apps_link(s: State, x: proto.Strip, w: f32, mut v: ui.View<Msg>) {
     })
 }
 
-priv const APPS_W: f32 = 340.0
+priv const APPS_W: f32 = 360.0
 priv const APP_ROW: f32 = 40.0
-priv const SLIDER_W: f32 = 120.0
+priv const SLIDER_W: f32 = 110.0
 
 /// The panel of a strip's programs, opened below `x`, `y`. A press outside closes it.
 pub fn apps_panel(s: State, strip: u32, x: f32, y: f32, w: f32, h: f32, mut v: ui.View<Msg>) {
@@ -162,10 +162,12 @@ priv fn app_row(s: State, a: proto.AppVolume, mut v: ui.View<Msg>) {
         v.decorative()
         v.text("letter", initial, v.style(ui.Style { font: ui.Font.aligned(T_SMALL, ui.FACE_BOLD, .Center), color: .Some(c) }))
     }
-    let name_w = APPS_W - 24.0 - 24.0 - SLIDER_W - 36.0 - 26.0 - 4.0 * 10.0
-    say_fit(mut v, "name", a.name, name_w, T_LABEL, ui.FACE_MEDIUM, if a.playing { t.text } else { t.muted })
+    // The panel's padding, the initial, the slider, the value, the mute and the gaps between them.
+    let name_w = APPS_W - 24.0 - 24.0 - SLIDER_W - 36.0 - 26.0 - 5.0 * 10.0
+    v.row("name", ui.Box { w: .Fixed(name_w), h: .Fixed(APP_ROW), align: .Center }) { mut v =>
+        say_fit(mut v, "text", a.name, name_w, T_LABEL, ui.FACE_MEDIUM, if a.playing { t.text } else { t.muted })
+    }
     hover_tip(mut v, if a.playing { a.process.clone() } else { "${a.process}, not playing now" })
-    v.space()
     app_slider(s, a, mut v)
     v.row("value", ui.Box { w: .Fixed(36.0), justify: .End }) { mut v =>
         say(mut v, "text", "${std.f32.round(a.percent).to_u64()}", T_SMALL, ui.FACE_REGULAR, if a.muted { t.faint } else { t.muted })

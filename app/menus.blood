@@ -21,14 +21,22 @@ priv fn heading(text: str) -> Item { Item { label: text.clone(), msg: .CloseMenu
 
 priv fn heading_with(text: str, icon: Icon, tip: str) -> Item { Item { label: text.clone(), msg: .CloseMenu, heading: true, icon: .Some(icon), tip: tip.clone() } }
 
-/// "Speakers (Realtek Audio)" as "Speakers" and "Realtek Audio", as Windows builds its names.
+/// "Speakers (Realtek Audio)" as "Speakers" and "Realtek Audio", as Windows builds its names: the
+/// last bracket, which may hold brackets of its own, is the device.
 pub fn split_name(name: str) -> (str, str) {
     if !name.ends_with(")") { return (name.clone(), "") }
-    let at: Option<u64> = try { .Some(name.find(" (")?) } catch { std.NotFound {} => .None }
-    match at {
-        .Some(i) => if i > 0 { (name[0..i].clone(), name[i + 2..name.len() - 1].clone()) } else { (name.clone(), "") }
-        .None => (name.clone(), "")
+    let depth: u64 = 0
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        let c = name.byte(i)
+        if c == 0x29 { depth += 1 } else if c == 0x28 {
+            depth -= 1
+            if depth == 0 { break }
+        }
     }
+    if depth != 0 || i < 2 || name.byte(i - 1) != 0x20 { return (name.clone(), "") }
+    (name[0..i - 1].clone(), name[i + 1..name.len() - 1].clone())
 }
 
 /// What Windows calls Relay's virtual speaker `index`, what apps play to: "Speakers (Relay Speakers)".

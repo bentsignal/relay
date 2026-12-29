@@ -130,5 +130,5 @@ test "programs are found by file name or name, once each" {
     e.app_volumes = list.clone()
     let lines = app_lines(e)
     assert lines[0] == "Spotify  80 %  playing  on S2719DGF (NVIDIA High Definition Audio)  (Spotify.exe)"
-    assert lines[2] == "Discord  muted  on S2719DGF (NVIDIA High Definition Audio)  (Discord.exe)"
+    assert lines[2] == "Discord  100 %, muted  on S2719DGF (NVIDIA High Definition Audio)  (Discord.exe)"
 }

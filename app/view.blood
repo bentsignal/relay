@@ -282,7 +282,8 @@ priv fn menu_row(mut v: ui.View<Msg>, it: Item, first: bool, indent: bool, t: Th
         return
     }
     let left = if indent { MENU_INDENT } else { 10.0 }
-    let room = MENU_W - 8.0 - left - 10.0 - (if it.on { 22.0 } else { 0.0 })
+    // Less the scroll's padding, and the mark with the gaps around it.
+    let room = MENU_W - 8.0 - left - 10.0 - (if it.on { 40.0 } else { 4.0 })
     let st = v.style(ui.Style { radius: 6.0, bg: .Some(if it.on { tint(t.accent, 0.12) } else { ui.Color.clear() }), hover_bg: .Some(t.raised) })
     v.row("item", ui.Box { h: .Fixed(MENU_ROW), align: .Center, gap: 8.0, pad: ui.Insets { left, top: 0.0, right: 10.0, bottom: 0.0 }, style: st }) { mut v =>
         v.on_click(it.msg.clone())

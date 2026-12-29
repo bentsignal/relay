@@ -1,0 +1,86 @@
+namespace app
+
+priv fn calm_on(mut s: State, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.messages.push(m)
+    move cmds
+}
+
+priv fn calm_window() -> (State, ui.Scene<Msg>) needs { std.sys.Fs } {
+    let s = State { connected: true, ever: true }
+    if read_demo("app/demo/default.json") is .Some(e) { s.take_state(e.clone()) }
+    (s, ui.Scene.open<Msg>(4096, 1120.0, 700.0))
+}
+
+priv fn calm_step(mut w: ui.Scene<Msg>, s: State) {
+    w.invalidate()
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+}
+
+priv fn calm_settle(mut s: State, p: Post) needs { win.Os } {
+    for m in move std.mem.take(mut s.messages) { s.on(p, m) }
+}
+
+/// Rests the pointer on the middle of `id` and says what the tooltip says.
+priv fn rest_on(mut w: ui.Scene<Msg>, mut s: State, p: Post, id: ui.Id) -> str needs { win.Os } {
+    let .Some(r) = w.rect_of(id) else { return "(not drawn)" }
+    w.input_with(mut s, .Move { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }, draw, calm_on)
+    calm_settle(mut s, p)
+    if s.tip is .Some(t) { t.text.clone() } else { "" }
+}
+
+test "each app's slider and mute change its volume, from the panel under Computer sound" {
+    provide { std.Unsafe } { provide { win.Api, win.Call, mac.Api, std.sys.Host } {
+        let p = Post { mail: std.sync.Mutex.new(Mail {}) }
+        let (s, w) = calm_window()
+        calm_step(mut w, s)
+        let card = ui.key("window").child("root").child("mixer").child("cards").child("computer").child("list").child("s4").child("card")
+        let .Some(link) = w.rect_of(card.child("status").child("apps")) else { assert false; return }
+        w.input_with(mut s, .Down { x: link.x + 8.0, y: link.y + 8.0 }, draw, calm_on)
+        w.input_with(mut s, .Up { x: link.x + 8.0, y: link.y + 8.0 }, draw, calm_on)
+        calm_settle(mut s, p)
+        assert s.menu is .Some(Menu { kind: .Apps { strip: 4 }, .. })
+        calm_step(mut w, s)
+        // Those playing come first, by name: Firefox, then Spotify. A press at a quarter of its slider sets 25.
+        let row = ui.key("window").child("apps").child("place").child("panel").child("list").index(0)
+        let .Some(r) = w.rect_of(row.child("slider")) else { assert false; return }
+        w.input_with(mut s, .Down { x: r.x + r.w * 0.25, y: r.y + r.h / 2.0 }, draw, calm_on)
+        calm_settle(mut s, p)
+        assert s.engine.app_volumes[1].process == "firefox.exe" && s.engine.app_volumes[1].percent == 25.0
+        calm_step(mut w, s)
+        w.input_with(mut s, .Move { x: r.x + r.w * 0.6, y: r.y + r.h / 2.0 }, draw, calm_on)
+        w.input_with(mut s, .Up { x: r.x + r.w * 0.6, y: r.y + r.h / 2.0 }, draw, calm_on)
+        calm_settle(mut s, p)
+        assert s.engine.app_volumes[1].percent == 60.0 && s.apps_ui.drag.is_none()
+        calm_step(mut w, s)
+        let .Some(m) = w.rect_of(row.child("mute")) else { assert false; return }
+        w.input_with(mut s, .Down { x: m.x + 5.0, y: m.y + 5.0 }, draw, calm_on)
+        w.input_with(mut s, .Up { x: m.x + 5.0, y: m.y + 5.0 }, draw, calm_on)
+        calm_settle(mut s, p)
+        assert s.engine.app_volumes[1].muted && !s.engine.app_volumes[0].muted
+        let Post { mail } = move p
+        let _ = mail.into_inner()
+    } }
+}
+
+test "a menu line explains itself beside the menu, and a setting while the pointer rests on it" {
+    provide { std.Unsafe } { provide { win.Api, win.Call, mac.Api, std.sys.Host } {
+        let p = Post { mail: std.sync.Mutex.new(Mail {}) }
+        let (s, w) = calm_window()
+        s.menu = .Some(Menu { kind: .StripSource { id: 4 }, x: 200.0, y: 120.0 })
+        calm_step(mut w, s)
+        let items = menu_items(s, .StripSource { id: 4 })
+        let at = items.find_index({ it => it.label == "Spotify" }) ?? 0
+        let line = ui.key("window").child("menu").child("place").child("panel").child("items").index(at).child("item")
+        assert rest_on(mut w, mut s, p, line) == "Only Spotify's sound, wherever it plays"
+        // Beside the menu, not over the lines under it.
+        assert s.tip is .Some(t) && t.x > 200.0 + 290.0
+        s.menu = .None
+        s.page = .Settings
+        calm_step(mut w, s)
+        let quit = ui.key("window").child("root").child("settings").child("quit")
+        assert rest_on(mut w, mut s, p, quit).starts_with("Stops the mixer")
+        let Post { mail } = move p
+        let _ = mail.into_inner()
+    } }
+}

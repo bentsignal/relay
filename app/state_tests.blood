@@ -105,7 +105,8 @@ priv fn labels_of(items: [Item]) -> Vec<str> {
 test "device names split as Windows builds them" {
     assert split_name("Speakers (Realtek(R) Audio)") == ("Speakers", "Realtek(R) Audio")
     assert split_name("S2719DGF (NVIDIA High Definition Audio)") == ("S2719DGF", "NVIDIA High Definition Audio")
-    assert split_name("Headphones") == ("Headphones", "") && split_name("(odd)") == ("(odd)", "")
+    assert split_name("Digital Audio (S/PDIF) (High Definition Audio Device)") == ("Digital Audio (S/PDIF)", "High Definition Audio Device")
+    assert split_name("Headphones") == ("Headphones", "") && split_name("(odd)") == ("(odd)", "") && split_name("a b)") == ("a b)", "")
 }
 
 test "each app's volume: listed under what a strip records, playing first, and changed at once" {

@@ -15,7 +15,7 @@ pub fn app_lines(e: proto.EngineState) -> Vec<str> {
     for a in e.app_volumes {
         let on = "an output"
         for d in e.devices.outputs { if d.key == a.key { on = d.name.clone() } }
-        let level = if a.muted { "muted" } else { "${std.text.fmt_f32_fixed(a.percent, 0)} %" }
+        let level = "${std.text.fmt_f32_fixed(a.percent, 0)} %${if a.muted { ", muted" } else { "" }}"
         out.push("${a.name}  ${level}${if a.playing { "  playing" } else { "" }}  on ${on}  (${a.process})")
     }
     out
