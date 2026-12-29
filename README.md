@@ -14,7 +14,7 @@ Download the latest build from [Releases](https://github.com/bentsignal/relay/re
 
 **Windows 10 and 11:** run `Relay-Setup.exe`. Relay installs for your user, adds itself to the Start menu and starts with Windows. It lives in the tray: click the icon to open the window, and closing the window leaves Relay running. The first time, it asks once for administrator rights to install its audio driver and firewall rule.
 
-**macOS 14.2+ (Apple Silicon):** the macOS build is still the earlier Rust version while it is ported. Unzip `relay-macos-arm64.zip` and move *Relay* to Applications. The first time, open it from *System Settings → Privacy & Security → Open Anyway*. Relay asks once for your password to install its audio device.
+**macOS:** being ported to Blood; not available yet.
 
 Pick *Stable* or *Dev* updates in Settings.
 
@@ -34,8 +34,6 @@ Relay is written in [Blood](https://blood-lang.org). Each folder is a package (`
 | `video` | Screen, window and camera capture, hardware H.264 encode and decode, the viewer, the Relay Camera. |
 | `win` | Windows: audio devices, COM, Media Foundation, the shell. |
 | `proto`, `ipc` | What the window and the engine say to each other, and how. |
-
-The Rust code under `apps/` and `crates/` is the macOS version until it is ported, and the reference for that port.
 
 ## Build (Windows)
 

@@ -1,28 +1,27 @@
 # Porting Relay to Blood
 
-Relay is being rewritten from Rust in [Blood](https://blood-lang.org) 0.0.23, Windows first. On Windows
-the Blood version does everything the Rust one did: the mixer, virtual devices, devices on the network,
-video, the Relay Camera, updates and the tray. macOS comes next, on the same shared packages; the Rust
-code under `apps/`, `crates/` and `tools/` is its reference and is deleted once macOS is ported too.
+Relay was rewritten from Rust in [Blood](https://blood-lang.org) 0.0.23. On Windows the Blood version
+does everything the Rust one did: the mixer, virtual devices, devices on the network, video, the Relay
+Camera, updates and the tray. macOS is ported next, on the same shared packages. The Rust code is gone
+from this branch; `main` still has it (`git show main:crates/...`) as the reference for the macOS port.
 
 ## Toolchain
 
-- Blood 0.0.23 in `S:\dev\tools\blood-0.0.23\bin`, its LLVM in `S:\dev\tools\blood-llvm\bin`. In Git Bash:
-  `export PATH="/s/dev/tools/blood-0.0.23/bin:/s/dev/tools/blood-llvm/bin:$PATH"`.
-- The Blood language skill: `S:\dev\blood\skills\blood\SKILL.md` and its `references/`. The compiler
-  and every library are in `S:\dev\blood` (`std/`, `pkg/`). `blood guide <topic>` and
+- Blood 0.0.23 and its LLVM on `PATH`.
+- The Blood language skill: `skills/blood/SKILL.md` in the Blood repository, and its `references/`. The
+  compiler and every library are there too (`std/`, `pkg/`). `blood guide <topic>` and
   `blood map --sig 'std.*name*'` answer most questions.
 - Iterate with `blood test <package>`; finish with `blood check <package> --all-errors`.
 - Several agents work in this checkout at once. Give each its own store:
   `blood --db .blood/db-<package> test <package>`.
 
-## Prior art on this machine
+## Prior art
 
-- `S:\dev\vial`: a Windows app in Blood by the same owner. Win32, COM, WASAPI (`win/audio.blood`),
+- Vial: a Windows app in Blood by the same owner. Win32, COM, WASAPI (`win/audio.blood`),
   D3D11 and desktop capture, Media Foundation encoding, the tray, a `pkg/ui` window, Velopack updates
   and signing. Relay's `win` package started as a copy of Vial's. Vial is on Blood 0.0.19, so its
   syntax can be a little older.
-- `S:\dev\spectrum-blood`: a larger Blood app (macOS and Windows), ported from Rust the same way.
+- spectrum-blood: a larger Blood app (macOS and Windows), ported from Rust the same way.
 
 ## Layout
 
