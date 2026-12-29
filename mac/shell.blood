@@ -147,6 +147,12 @@ pub fn pump(ms: u32) -> Chosen needs { Os } {
     }
 }
 
+/// Seconds since 1970.
+pub fn unix_time() -> i64 needs { Os } {
+    let t: Vec<i64> = [0]
+    Api.time(mut t.view_of_mut())
+}
+
 /// The local time as `2026-12-22 21.03.11`, as `win.time_stamp` writes it.
 pub fn time_stamp() -> str needs { Os } {
     let t: Vec<i64> = [0]

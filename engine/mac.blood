@@ -125,7 +125,7 @@ pub layer MacSockets: net.SocketOptions needs { std.os.Libc } {
 /// microphone. The task runs both sides and every millisecond moves sound between them and the
 /// mixer's pipes, as `virt_task` does with the USB/IP device.
 pub fn mac_virt_task(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.sync.Channel<VirtJob>) needs { mac.Os, std.sys.Clock, std.Log, mixer.Pacer, codec.Native } {
-    let ends = Ends { buf: Vec.filled(9600, 0.0f32) }
+    let ends = Ends.new()
     loop {
         take_jobs(jobs, mut ends)
         if std.sync.Shared.with_mutex(ctl, { mut v => v.quit }) { break }
@@ -141,10 +141,10 @@ pub fn mac_virt_task(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std
         }
         mac_run_devices(ctl, jobs, mut ends)
     }
-    let Ends { play, mic, clean, .. } = ends
-    close_writer(move play)
-    close_reader(move mic)
-    clean.close()
+    let Ends { plays, mics, cleans, .. } = ends
+    plays.drain_with { move w => close_writer(move w) }
+    mics.drain_with { move r => close_reader(move r) }
+    cleans.drain_with { move c => c.close() }
 }
 
 pub fn mac_driver_installed() -> bool needs { mac.Os } { mac.file_exists("${MAC_HAL_DIR}/${MAC_DRIVER}/Contents/Info.plist") }
@@ -173,7 +173,7 @@ priv fn mac_run_devices(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: 
         let next = mixer.Pacer.now_ns()
         loop {
             take_jobs(jobs, mut ends)
-            let (stop, denoise) = std.sync.Shared.with_mutex(ctl) { mut v => (v.quit || v.recheck, v.denoise) }
+            let (stop, denoise) = std.sync.Shared.with_mutex(ctl) { mut v => (v.quit || v.recheck, v.denoise & 1 == 1) }
             if stop || from_apps.changed() || to_mic.changed() { break }
             mac_move_sound(from_apps, to_mic, mut ends, denoise)
             next += 1_000_000
@@ -192,17 +192,17 @@ priv const MAC_MIC_AHEAD: u64 = 3 * 256
 
 priv fn mac_move_sound(from_apps: mac.Stream, to_mic: mac.Stream, mut ends: Ends, denoise: bool) needs { mac.Os, codec.Native } {
     let room = ends.buf.len()
-    let play = std.mem.replace(mut ends.play, .None)
+    let play = std.mem.replace(mut ends.plays[0], .None)
     match move play {
         .Some(w) => {
             let got = from_apps.take(mut ends.buf.slice_mut(0, room))
-            if got > 0 { ends.clean.pass(ends.buf[0..got * 2], denoise) { y => { let _ = w.write_interleaved(y) } } }
-            close_writer(std.mem.replace(mut ends.play, .Some(move w)))
+            if got > 0 { ends.cleans[0].pass(ends.buf[0..got * 2], denoise) { y => { let _ = w.write_interleaved(y) } } }
+            close_writer(std.mem.replace(mut ends.plays[0], .Some(move w)))
         }
         // Nobody listens: keep the ring empty so it starts fresh.
         .None => { let _ = from_apps.take(mut ends.buf.slice_mut(0, room)) }
     }
-    let mic = std.mem.replace(mut ends.mic, .None)
+    let mic = std.mem.replace(mut ends.mics[0], .None)
     match move mic {
         .Some(r) => {
             let have = to_mic.queued()
@@ -214,7 +214,7 @@ priv fn mac_move_sound(from_apps: mac.Stream, to_mic: mac.Stream, mut ends: Ends
                     if got > 0 { let _ = to_mic.give(ends.buf[0..got * 2]) }
                 }
             }
-            close_reader(std.mem.replace(mut ends.mic, .Some(move r)))
+            close_reader(std.mem.replace(mut ends.mics[0], .Some(move r)))
         }
         .None => {}
     }

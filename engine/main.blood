@@ -22,7 +22,7 @@ pub fn main() -> u8 {
         // The installer runs the program around installs and expects it to finish at once.
         if first.starts_with("--veloapp-") {
             if first == "--veloapp-install" || first == "--veloapp-updated" { set_autostart(true) }
-            if first == "--veloapp-uninstall" { set_autostart(false) }
+            if first == "--veloapp-uninstall" { set_autostart(false); take_off_path(win.folder_of(win.program_path())) }
             if first == "--veloapp-uninstall" || first == "--veloapp-obsolete" { let _ = ask(ASK_QUIT) }
             return 0
         }
@@ -45,7 +45,12 @@ pub fn main() -> u8 {
         if install_root().len() > 0 { set_autostart(true) }
         // Windows' timer ticks every 15.6 ms unless asked; the network task paces sound every millisecond.
         provide { Timing } { let _ = Timing.begin_period(1) }
-        provide { FileLog(log_file(ipc.data_dir())), WinPacer, WinSockets } { run(first != "--background") }
+        // A build to try keeps its files apart from the released Relay's, and starts with a copy of them.
+        let folder = win.folder_of(win.program_path())
+        provide { std.sys.Env.Overlay(ipc.dev_env(folder)) } {
+            if ipc.dev_build(folder).is_some() && ipc.data_dir() == ipc.dev_data_dir() { ipc.copy_released_settings(ipc.released_data_dir(), ipc.dev_data_dir()) }
+            provide { FileLog(log_file(ipc.data_dir())), WinPacer, WinSockets } { run(first != "--background") }
+        }
     } }
 }
 
@@ -62,7 +67,13 @@ pub struct Control {
     pub stop: bool = false
 }
 
-pub struct Shared { pub control: std.sync.Mutex<Control>, pub hwnd: u64 }
+pub struct Shared {
+    pub control: std.sync.Mutex<Control>
+    pub hwnd: u64
+    /// A build to try's data folder, which the released Relay empties before it changes to one; empty when
+    /// `RELAY_DATA_DIR` points elsewhere.
+    pub dev_data: str = ""
+}
 
 priv fn run(open_window: bool) -> u8 needs { video.Os, win.Opened, win.Spawn, Proc, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Poll, std.tasks.Tasks, codec.Native, std.Log, mixer.Pacer, net.SocketOptions } {
     if std.os.target() is .Windows { let _ = win.Api.co_initialize(0, 2) }
@@ -72,8 +83,13 @@ priv fn run(open_window: bool) -> u8 needs { video.Os, win.Opened, win.Spawn, Pr
     let data = ipc.data_dir()
     let file = ipc.address_file()
     let cfg = Config.load(data, host_name())
+    // Once, so that `relayctl` works in any terminal.
+    if install_root().len() > 0 && !cfg.on_path {
+        put_on_path(win.folder_of(win.program_path()))
+        cfg.on_path = true
+    }
     let client = usbip.find_client()
-    let ids = virt_identities(usbip.mic_terminal_type())
+    let mic_terminal = usbip.mic_terminal_type()
     // For trying two engines on one computer: only one can have the virtual devices.
     let no_virtual = std.sys.Env.var_non_empty("RELAY_NO_VIRTUAL").is_some()
     let svc = try { open_network(data, cfg)? } catch {
@@ -86,13 +102,14 @@ priv fn run(open_window: bool) -> u8 needs { video.Os, win.Opened, win.Spawn, Pr
     let net_stop = std.sync.Atomic.new(false)
     let video_jobs: std.sync.Channel<VideoJob> = std.sync.Channel.new(16)
     let owner = video.CameraOwner.new()
-    let s = Shared { control: std.sync.Mutex.new(Control {}), hwnd }
+    let s = Shared { control: std.sync.Mutex.new(Control {}), hwnd, dev_data: if data == ipc.released_data_dir() { ipc.dev_data_dir() } else { "" } }
     let jobs: std.sync.Channel<Job> = std.sync.Channel.new(64)
     let virt_jobs: std.sync.Channel<VirtJob> = std.sync.Channel.new(16)
     let chores: std.sync.Channel<Chore> = std.sync.Channel.new(16)
     let done: std.sync.Channel<ChoreDone> = std.sync.Channel.new(256)
     let graphs: std.sync.Channel<mixer.Graph<mixer.NoProcessor>> = std.sync.Channel.new(1)
     let virt = std.sync.Shared.new_mutex(VirtShared {})
+    virt_set_devices(virt, cfg.virtuals())
     let mixer_stop = std.sync.Atomic.new(false)
     {
         std.Log.log(.Info, "engine", "Relay ${VERSION} starting")
@@ -102,7 +119,7 @@ priv fn run(open_window: bool) -> u8 needs { video.Os, win.Opened, win.Spawn, Pr
             let viewers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
             for _ in 0..VIDEO_WORKERS { viewers.push_linear(fork { video_worker(video_jobs, owner) }) }
             let mix = fork { mixer_task(graphs, mixer_stop) }
-            let devices = fork { virt_or_idle(no_virtual, virt, virt_jobs, client, ids) }
+            let devices = fork { virt_or_idle(no_virtual, virt, virt_jobs, client, mic_terminal) }
             let chore = fork { chore_worker(chores, done) }
             let netio = fork { svc.run() }
             let netsound = fork { net_audio_task(svc, net_jobs, net_stop) }
@@ -179,8 +196,8 @@ priv fn open_network(data: str, cfg: Config) -> net.Service needs { std.sys.Net,
 }
 
 /// The virtual devices' task, or with `idle` one that only says there are none.
-priv fn virt_or_idle(idle: bool, ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.sync.Channel<VirtJob>, client: Option<str>, ids: Vec<usbip.Identity>) needs { mac.Os, std.sys.Process, std.sys.Clock, std.sys.Net, std.Log, std.tasks.Tasks, mixer.Pacer, codec.Native } {
-    if !idle { return if std.os.target() is .MacOs { mac_virt_task(ctl, jobs) } else { virt_task(ctl, jobs, client, ids) } }
+priv fn virt_or_idle(idle: bool, ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.sync.Channel<VirtJob>, client: Option<str>, mic_terminal: u16) needs { mac.Os, std.sys.Process, std.sys.Clock, std.sys.Net, std.Log, std.tasks.Tasks, mixer.Pacer, codec.Native } {
+    if !idle { return if std.os.target() is .MacOs { mac_virt_task(ctl, jobs) } else { virt_task(ctl, jobs, client, mic_terminal) } }
     std.sync.Shared.with_mutex(ctl) { mut v => v.state = .Unsupported }
     while !std.sync.Shared.with_mutex(ctl, { mut v => v.quit }) {
         loop {
@@ -262,9 +279,12 @@ priv fn messages(s: Shared, hwnd: u64) needs { video.Os, std.Unsafe } {
         }
     }
     tray.remove()
-    // Quitting means all of Relay, so its window goes too (WM_CLOSE).
-    let window = win.window_titled("BloodUiWindowClass", "Relay")
-    if window != 0 { let _ = win.Api.post_message(window, 0x10, 0, 0) }
+    // Quitting means all of Relay, so its window goes too (WM_CLOSE). Only this copy's: another Relay may run
+    // from another folder.
+    let app = app_path()
+    for window in win.windows_titled("BloodUiWindowClass", "Relay") {
+        if std.text.eq_ignore_ascii_case(win.window_program(window), app) { let _ = win.Api.post_message(window, 0x10, 0, 0) }
+    }
 }
 
 /// The engine's work: the connected windows, the mixer's settings, devices and chores.
@@ -286,6 +306,7 @@ priv fn serve(s: Shared, token: str, file: str, data: str, cfg: Config, jobs: st
     }
     let e = Engine.new(cfg.clone(), data, move handle, jobs.sink(), virt_jobs.sink(), virt.share(), chores.sink(), net_jobs.sink(), video_jobs.sink(), true)
     e.network = svc.network()
+    e.dev_data = s.dev_data.clone()
     let last_meters = win.now()
     let last_ping = last_meters
     let last_tick = last_meters
@@ -319,6 +340,7 @@ priv fn serve(s: Shared, token: str, file: str, data: str, cfg: Config, jobs: st
                 .Changed => {
                     let firewall = e.network.firewall_blocked
                     e.network = svc.network()
+    e.dev_data = s.dev_data.clone()
                     e.network.firewall_blocked = firewall
                     e.dirty = true
                 }
@@ -384,7 +406,7 @@ priv fn drop_job(move j: Job) needs { video.Os, std.Unsafe } {
 
 priv fn drop_virt_job(move j: VirtJob) {
     match move j {
-        .Playback { writer } => writer.close()
-        .Mic { reader } => reader.close()
+        .Playback { writer, .. } => writer.close()
+        .Mic { reader, .. } => reader.close()
     }
 }

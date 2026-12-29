@@ -1,0 +1,13 @@
+/// `videodemo`: small programs that try the video package by itself: capture, the camera, and a loopback
+/// through the encoder and decoder. Build them with `blood build video.demo.main -o videodemo.exe`.
+Package {
+    name: "videodemo"
+    entry: "video.demo.main"
+    deps: [
+        Dep { name: "proto" }
+        Dep { name: "win", allow_ffi: true }
+        Dep { name: "mac", allow_ffi: true }
+        Dep { name: "video", allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["*", "@indirect"] }
+}

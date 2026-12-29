@@ -1,0 +1,41 @@
+namespace ipc
+
+test "a build to try keeps its files in a folder of its own" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("APPDATA", "roaming")
+        assert data_dir() == std.path.join("roaming", "Relay")
+        assert dev_data_dir() == "${std.path.join("roaming", "Relay")} Dev"
+        // The released Relay: nothing changes.
+        std.sys.Fs.make_dir_all("app")?
+        assert dev_build("app").is_none() && dev_env("app").is_empty()
+        std.sys.write_text("app/dev.json", "{\"pr\": 12, \"title\": \"Quieter meters\"}")?
+        assert dev_build("app") == .Some(proto.DevBuild { pr: 12, title: "Quieter meters" })
+        provide { std.sys.Env.Overlay(dev_env("app")) } { assert data_dir() == dev_data_dir() }
+        // A folder given for tests wins.
+        std.sys.Env.Test.set("RELAY_DATA_DIR", "mine")
+        assert dev_env("app").is_empty()
+        // A broken dev.json still makes it a build to try.
+        std.sys.write_text("app/dev.json", "{")?
+        assert dev_build("app") == .Some(proto.DevBuild {})
+    }
+}
+
+test "a build to try starts with a copy of the released settings, once" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("Relay")?
+        std.sys.write_text("Relay/config.json", "{\"device_name\": \"Den\"}")?
+        std.sys.write_text("Relay/noise.key", "key")?
+        copy_released_settings("Relay", "Relay Dev")
+        assert std.sys.Fs.read_text("Relay Dev/config.json")? == "{\"device_name\": \"Den\"}"
+        assert std.sys.Fs.read_text("Relay Dev/noise.key")? == "key"
+        // What it changes stays its own.
+        std.sys.write_text("Relay Dev/config.json", "{}")?
+        copy_released_settings("Relay", "Relay Dev")
+        assert std.sys.Fs.read_text("Relay Dev/config.json")? == "{}"
+        // Until the released Relay changes to a build to try again.
+        forget_dev_settings("Relay Dev")
+        copy_released_settings("Relay", "Relay Dev")
+        assert std.sys.Fs.read_text("Relay Dev/config.json")? == "{\"device_name\": \"Den\"}"
+        assert std.sys.Fs.read_text("Relay/config.json")? == "{\"device_name\": \"Den\"}"
+    }
+}

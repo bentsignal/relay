@@ -19,6 +19,8 @@ pub struct Viewer {
     priv close_asked: Atomic<bool> = Atomic.new(false)
     priv need_key: Atomic<bool> = Atomic.new(false)
     priv camera: Atomic<bool> = Atomic.new(false)
+    /// 1 to take the Relay Camera, 2 to give it up.
+    priv camera_ask: Atomic<u8> = Atomic.new(0)
     priv fullscreen: Atomic<bool> = Atomic.new(false)
     priv window: Atomic<u64> = Atomic.new(0)
     priv width: Atomic<u32> = Atomic.new(0)
@@ -54,6 +56,11 @@ pub fn Viewer.push(v: Viewer, move f: EncodedVideo) -> bool needs { Os } {
 pub fn Viewer.is_open(v: Viewer) -> bool { !v.closed.load(.Acquire) }
 /// This stream is what the Relay Camera shows.
 pub fn Viewer.is_camera(v: Viewer) -> bool { v.camera.load(.Relaxed) }
+/// Makes this stream the Relay Camera, or stops it being that.
+pub fn Viewer.ask_camera(v: Viewer, on: bool) needs { Os } {
+    v.camera_ask.store(if on { 1 } else { 2 }, .Relaxed)
+    if std.os.target() is .Windows { let _ = win.Api.set_event(v.wake) }
+}
 /// True, once, after the viewer had to drop frames and needs a keyframe.
 pub fn Viewer.take_keyframe_request(v: Viewer) -> bool { v.need_key.swap(false, .Relaxed) }
 pub fn Viewer.is_fullscreen(v: Viewer) -> bool { v.fullscreen.load(.Relaxed) }
@@ -263,6 +270,11 @@ priv fn run_viewer(title: str, v: Viewer, owner: CameraOwner) needs { Os, std.Un
                     }
                 }
                 if redraw && !claimed { owner.claim(cam); claimed = true }
+            }
+            match v.camera_ask.swap(0, .Relaxed) {
+                1 => { owner.claim(cam); claimed = true }
+                2 => owner.give_up(cam)
+                _ => {}
             }
             let is_camera = claimed && owner.check(cam)
             v.camera.store(is_camera, .Relaxed)

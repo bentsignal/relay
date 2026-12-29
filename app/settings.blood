@@ -12,7 +12,7 @@ pub fn settings_page(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
     v.scroll("settings", ui.Box { h: .Fixed(h), gap: 6.0, style: v.style(ui.Style { pad: ui.Insets { left: side, top: 8.0, right: side, bottom: 32.0 } }) }) { mut v =>
         settings_heading(mut v, "sound", "Sound", t)
         let relay_default = e.virtual_audio.is_default
-        row(mut v, "default", "Use Relay as the Windows sound device", "Apps play to ${speaker_name(s, 0)} and hear ${mic_name(s, 0)} as the microphone, unless you choose otherwise in them.", t) { mut v =>
+        row(mut v, "default", "Use Relay as the Windows sound device", "Apps play to ${speaker_name(s, first_virtual(s, .Speaker))} and hear ${mic_name(s, first_virtual(s, .Mic))} as the microphone, unless you choose otherwise in them.", t) { mut v =>
             toggle(mut v, "on", "Use Relay as the Windows sound device", relay_default, t, .Cmd { command: .MakeRelayDefault { on: !relay_default } })
         }
         settings_heading(mut v, "network", "Other computers", t)
@@ -23,7 +23,7 @@ pub fn settings_page(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
         row(mut v, "me", "This computer's name", e.network.this_name, t) { mut v =>
             button(mut v, "rename", "Rename", t, .StartRename { what: .Device })
         }
-        updates_section(s, mut v)
+        updates_section(s, SETTINGS_W, mut v)
         settings_heading(mut v, "relay", "Relay", t)
         row(mut v, "quit", "Quit Relay", "Stops the mixer and Relay's audio devices. Closing the window keeps Relay running in the notification area.", t) { mut v =>
             button(mut v, "quit", "Quit Relay", t, .QuitRelay)
@@ -31,25 +31,8 @@ pub fn settings_page(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
     }
 }
 
-/// The update channel and version, on their own.
-priv fn updates_section(s: State, mut v: ui.View<Msg>) {
-    let t = s.theme
-    let e = s.engine
-    settings_heading(mut v, "updates", "Updates", t)
-    row(mut v, "channel", "Update channel", "Stable gets tested releases. Dev gets every new build.", t) { mut v =>
-        segmented(mut v, "pick", ["Stable", "Dev"], if e.update.channel == .Dev { 1 } else { 0 }, t, { i => .Channel { channel: if i == 1 { .Dev } else { .Stable } } })
-    }
-    row(mut v, "version", "Version", update_text(e.update, e.version), t) { mut v =>
-        match e.update.state {
-            .Ready { .. } => primary_button(mut v, "apply", "Restart to update", t, .Cmd { command: .ApplyUpdate })
-            .Checking | .Downloading { .. } => {}
-            _ => button(mut v, "check", "Check now", t, .Cmd { command: .CheckForUpdates })
-        }
-    }
-}
-
 /// A group of settings: its name over them.
-priv fn settings_heading(mut v: ui.View<Msg>, key: str, text: str, t: Theme) {
+pub fn settings_heading(mut v: ui.View<Msg>, key: str, text: str, t: Theme) {
     v.col(key, ui.Box { w: .Fixed(SETTINGS_W), pad: ui.Insets { left: 0.0, top: 22.0, right: 0.0, bottom: 2.0 } }) { mut v =>
         say(mut v, "text", text, T_TITLE, ui.FACE_SEMIBOLD, t.text)
     }

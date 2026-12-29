@@ -22,6 +22,7 @@ test "ports of our server are found in usbip port output" {
     assert parse_ports(text, 3250) == [1, 10]
     assert parse_ports(text, 3251) == []
     assert parse_ports("", 3250) == []
+    assert parse_imports(text, 3250) == [(1u8, "1-1"), (10u8, "1-2")]
 }
 
 test "paths join and split on either separator" {

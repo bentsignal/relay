@@ -1,17 +1,17 @@
-/// Updates. Releases are on GitHub, packed by Velopack. Each channel has a feed listing its packages, kept on
-/// the fixed release `channels`; each package is a file of the release `v<version>`. Velopack's `Update.exe`,
-/// which the installer put next to Relay's folder, swaps a package in and starts Relay again.
+/// Updates, as Vial does them. Releases are on GitHub, packed by Velopack: the newest release's feed lists its
+/// package, and Velopack's `Update.exe`, which the installer put next to Relay's folder, swaps one in and starts
+/// Relay again. Prereleases are never offered as updates. Builds to try are in `builds.blood`.
 namespace engine
 
 priv const HOST: str = "github.com"
 priv const RELEASES: str = "/bentsignal/relay/releases"
+/// Lists the package of the newest release. Prereleases do not count.
+pub const FEED: str = "/latest/download/releases.win.json"
 /// How often the engine looks for a new release.
 pub const CHECK_EVERY_MS: u64 = 30 * 60 * 1000
 
-/// The Velopack channel a Relay channel is packed into.
-pub fn feed_name(c: proto.Channel) -> str { match c { .Stable => "win", .Dev => "win-dev" } }
-
-pub fn feed_path(c: proto.Channel) -> str { "/download/channels/releases.${feed_name(c)}.json" }
+/// Why an update or a list couldn't be had, said for the user.
+pub struct Trouble { pub why: str }
 
 pub struct Release {
     pub version: str, pub file: str, pub sha256: str, pub bytes: u64
@@ -19,21 +19,16 @@ pub struct Release {
     pub tag: str
 }
 
-/// The release to move to from `current`: the newest full package in the feed. Normally only a newer one counts;
-/// after the user changes channel, any version other than `current` does, so leaving the dev channel goes back
-/// to the newest stable release.
-pub fn pick(feed: str, current: str, changed_channel: bool) -> Option<Release> fails { std.json.Bad } {
+/// The newest full package in a feed that is newer than `current`.
+pub fn newest(feed: str, current: str) -> Option<Release> fails { std.json.Bad } {
     let best: Option<Release> = .None
-    let have = "0.0.0"
+    let have = current.clone()
     for a in std.json.decode<Feed>(feed)?.Assets {
-        if a.Type != "Full" || !safe_name(a.FileName) || a.SHA256.len() != 64 { continue }
-        if best.is_some() && !newer(a.Version, have) { continue }
+        if a.Type != "Full" || !newer(a.Version, have) || !safe_name(a.FileName) || a.SHA256.len() != 64 { continue }
         have = a.Version.clone()
         best = .Some(Release { version: a.Version.clone(), file: a.FileName.clone(), sha256: std.text.ascii_lower_str(a.SHA256), bytes: a.Size, tag: "v${a.Version}" })
     }
-    let .Some(r) = best else { return .None }
-    let wanted = if changed_channel { r.version != current } else { newer(r.version, current) }
-    if wanted { .Some(r) } else { .None }
+    best
 }
 
 @derive(std.Json) struct Feed { Assets: Vec<Asset> = [] }
@@ -83,12 +78,36 @@ pub fn version_in(text: str) -> str {
     if to <= from + 9 { "" } else { text[from + 9..to].trim().clone() }
 }
 
-/// Looks for a release to move to. Only an installed Relay updates itself.
-pub fn check(c: proto.Channel, changed_channel: bool) -> Option<Release> needs { win.Os, std.sys.Fs } fails { win.Error } {
-    let current = installed_version()
-    if current.len() == 0 { return .None }
-    let feed = download_text(feed_path(c))?
-    try { pick(feed, current, changed_channel)? } catch { std.json.Bad { .. } => fail win.Error { what: "read the list of releases", hr: 0 } }
+/// What failed, in words the user can act on. `of` is what was being fetched: "the list of releases".
+pub fn trouble(e: win.Error, of: str) -> str {
+    let status = e.http_status()
+    if status != 0 { return "GitHub answered HTTP ${status} when asked for ${of}" }
+    if e.what.starts_with("reach") {
+        // ERROR_WINHTTP_NAME_NOT_RESOLVED, _CANNOT_CONNECT, _TIMEOUT, _CONNECTION_ERROR
+        if e.hr == 12007 || e.hr == 12029 || e.hr == 12002 || e.hr == 12030 { return "Couldn't reach github.com for ${of}. Is this computer online?" }
+        return "Couldn't reach github.com for ${of} (WinHTTP error ${e.hr})"
+    }
+    if e.what.starts_with("finish") { return "The connection to GitHub broke off while downloading ${of}" }
+    "Couldn't get ${of}: ${e.what}"
+}
+
+/// Looks for a release newer than this one. `.None` when there is none, also when nothing is released yet
+/// (GitHub has no feed for it then). A build to try stays until the user picks another. Fails with what went
+/// wrong, said for the user.
+pub fn check(current: str) -> Option<Release> needs { win.Os } fails { Trouble } {
+    let .Some(feed) = text_or_missing(FEED, "the list of releases")? else { return .None }
+    try { newest(feed, current)? } catch { std.json.Bad { .. } => fail Trouble { why: "GitHub's list of releases couldn't be read" } }
+}
+
+/// A small file from the releases, or `.None` when GitHub has no such file. Fails with what went wrong.
+pub fn text_or_missing(path: str, of: str) -> Option<str> needs { win.Os } fails { Trouble } {
+    try { .Some(download_text(path)?) } catch {
+        win.Error { what, hr } => {
+            let e = win.Error { what: what.clone(), hr }
+            if e.http_status() == 404 { return .None }
+            fail Trouble { why: trouble(e, of) }
+        }
+    }
 }
 
 /// A small file from the releases.
@@ -101,31 +120,37 @@ pub fn download_text(path: str) -> str needs { win.Os } fails { win.Error } {
         let n = d.read(mut part)?
         if n == 0 { break }
         feed.push_bytes(part[0..n])
-        if feed.len() > 4_000_000 { fail win.Error { what: "read the list of releases", hr: 0 } }
+        if feed.len() > 4_000_000 { fail win.Error { what: "read the list of releases, which is far too long", hr: 0 } }
     }
     std.text.from_utf8_lossy(feed.view_of())
 }
 
-/// Downloads a release and checks it. `progress` gets the bytes so far, and stops it with false.
-pub fn fetch(r: Release, progress: |u64| -> bool) -> str needs { win.Os, std.sys.Fs } fails { win.Error, std.sys.IoError } {
+/// Downloads a release and checks it. `progress` gets the bytes so far, and stops it with false. Fails with
+/// what went wrong, said for the user.
+pub fn fetch(r: Release, progress: |u64| -> bool) -> str needs { win.Os, std.sys.Fs } fails { Trouble } {
     let dir = "${install_root()}\\packages"
-    std.sys.Fs.make_dir_all(dir)?
+    let made = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !made { fail Trouble { why: "Couldn't make the folder for updates, ${dir}" } }
     let path = "${dir}\\${r.file}"
-    let d = win.Download.open(HOST, "${RELEASES}/download/${r.tag}/${r.file}")?
-    defer d.close()
     let all: Vec<u8> = Vec.with_capacity(r.bytes)
-    let part = Vec.zeroed_u8(262_144)
-    loop {
-        let n = d.read(mut part)?
-        if n == 0 { break }
-        all.push_bytes(part[0..n])
-        if all.len() > r.bytes || !progress(all.len()) { break }
-    }
-    if all.len() != r.bytes || hex(std.crypto.sha256(all.view_of())) != r.sha256 { fail win.Error { what: "download the update whole", hr: 0 } }
-    // Only the newest package stays; changing between channels would gather them.
+    try {
+        let d = win.Download.open(HOST, "${RELEASES}/download/${r.tag}/${r.file}")?
+        defer d.close()
+        let part = Vec.zeroed_u8(262_144)
+        loop {
+            let n = d.read(mut part)?
+            if n == 0 { break }
+            all.push_bytes(part[0..n])
+            if all.len() > r.bytes || !progress(all.len()) { break }
+        }
+    } catch { win.Error { what, hr } => fail Trouble { why: trouble(win.Error { what: what.clone(), hr }, "Relay ${r.version}") } }
+    if all.len() != r.bytes { fail Trouble { why: "Relay ${r.version} downloaded only in part (${all.len()} of ${r.bytes} bytes). Try again." } }
+    if hex(std.crypto.sha256(all.view_of())) != r.sha256 { fail Trouble { why: "Relay ${r.version} downloaded, but isn't what GitHub's list says it should be. Try again." } }
+    // Only the newest package stays; changing between builds would gather them.
     let old = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
     for e in old { if e.name.ends_with(".nupkg") { let _ = try { std.sys.Fs.remove("${dir}\\${e.name}")?; true } catch { std.sys.IoError { .. } => false } } }
-    std.sys.Fs.write(path, all)?
+    let saved = try { std.sys.Fs.write(path, all)?; true } catch { std.sys.IoError { .. } => false }
+    if !saved { fail Trouble { why: "Couldn't save the update to ${path}. Is the disk full?" } }
     path
 }
 
@@ -149,18 +174,12 @@ fn asset(v: str, kind: str) -> str {
 
 test "the newest full package wins, by number and not by text" {
     let feed = "{\"Assets\":[${asset("0.1.9", "Full")},${asset("0.1.10", "Full")},${asset("0.1.11", "Delta")}]}"
-    let .Some(r) = pick(feed, "0.1.8", false)? else { assert false; return }
+    let .Some(r) = newest(feed, "0.1.8")? else { assert false; return }
     assert r.version == "0.1.10" && r.bytes == 7 && r.sha256.ends_with("cdef") && r.tag == "v0.1.10"
-    assert pick(feed, "0.1.10", false)?.is_none()
-    assert pick(feed, "0.2.0", false)?.is_none()
-}
-
-test "changing channel can go back to an older version" {
-    let feed = "{\"Assets\":[${asset("0.3.0", "Full")}]}"
-    assert pick(feed, "0.3.4", false)?.is_none()
-    let .Some(r) = pick(feed, "0.3.4", true)? else { assert false; return }
-    assert r.version == "0.3.0"
-    assert pick(feed, "0.3.0", true)?.is_none()
+    assert newest(feed, "0.1.10")?.is_none()
+    assert newest(feed, "0.2.0")?.is_none()
+    // Anything released, for a build to try that changes back.
+    assert newest(feed, "0")?.is_some()
 }
 
 test "a package name cannot leave the packages folder" {
@@ -171,4 +190,12 @@ test "a package name cannot leave the packages folder" {
 test "the version comes out of sq.version" {
     assert version_in("<package><metadata><id>Relay</id><version>0.2.1</version></metadata></package>") == "0.2.1"
     assert version_in("nothing") == ""
+}
+
+test "what failed is said plainly" {
+    assert trouble(win.Error { what: "get what it needs from github.com (HTTP 503)", hr: 503 }, "the list of releases") == "GitHub answered HTTP 503 when asked for the list of releases"
+    assert trouble(win.Error { what: "reach github.com", hr: 12007 }, "the list of releases").contains("online")
+    assert trouble(win.Error { what: "reach github.com", hr: 12175 }, "the list of builds").contains("12175")
+    assert win.Error { what: "get what it needs from github.com (HTTP 404)", hr: 404 }.http_status() == 404
+    assert win.Error { what: "reach github.com", hr: 404 }.http_status() == 0
 }

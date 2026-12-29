@@ -1,0 +1,21 @@
+/// One program for the demos: `videodemo.exe capture|camera|loopback ...`. Only a program's own
+/// `main` may use `std.Unsafe`, so they share this one.
+namespace video.demo
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { win.Api, win.Call, mac.Api, video.Sys, video.Late, video.Procs, std.sys.Host, std.tasks.PoolTasks } {
+        demo()
+    } }
+}
+
+priv fn demo() -> u8 needs { video.Os, std.Unsafe, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    let args = std.os.args()
+    let which = args.get_cloned(0) ?? ""
+    let rest: Vec<str> = []
+    for i in 1..args.len() { rest.push(args[i].clone()) }
+    if which == "capture" { return video.demo.capture.run(rest) }
+    if which == "camera" { return video.demo.camera.run(rest) }
+    if which == "loopback" { return video.demo.loopback.run(rest) }
+    say("videodemo.exe capture|camera|loopback ...")
+    2
+}

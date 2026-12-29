@@ -1,10 +1,15 @@
-/// Relay's virtual devices: "Speakers (Relay)", whose sound becomes the Computer sound strip, and "Line (Relay)",
-/// which the Relay Mic bus feeds. They are USB audio devices served over USB/IP (`usbip`). One task runs
-/// them: it waits for the driver, plugs the devices in, and every millisecond moves sound between their
-/// rings and the mixer's pipes.
+/// Relay's virtual devices: speakers whose sound comes into Relay ("Speakers (Relay Speakers)"), and
+/// microphones that buses feed ("Microphone (Relay Mic)"). Each is a USB audio device of its own,
+/// served over USB/IP (`usbip`). One task runs them: it waits for the driver, starts the server and
+/// every millisecond moves sound between the devices' rings and the mixer's pipes, while a helper plugs
+/// in, renames and unplugs devices as the engine asks.
 namespace engine
 
-/// How much the line input may hold ahead of Windows reading it: Windows takes 10 ms at a time, so a
+/// How many of each kind there may be. Speakers take slots 0 to 3, microphones 4 to 7.
+pub const MOST_VIRTUAL: u64 = 4
+priv const SLOTS: u64 = MOST_VIRTUAL * 2
+
+/// How much a microphone may hold ahead of Windows reading it: Windows takes 10 ms at a time, so a
 /// little more than that, and more if it takes more. The rest waits in the mixer's pipe, where the
 /// bus's clock bridge sees it.
 priv const MIC_AHEAD: u64 = 576
@@ -16,17 +21,18 @@ pub struct VirtShared {
     pub quit: bool = false
     /// Look at the driver again: it was just installed.
     pub recheck: bool = false
-    /// Noise suppression on the Computer sound strip.
-    pub denoise: bool = false
+    /// Noise suppression, by speaker (bit n = speaker n).
+    pub denoise: u64 = 0
+    /// The name of the device each slot should have, empty for none.
+    pub wanted: Vec<str> = []
 }
-
 
 /// A pipe end for the task to feed or drain.
 pub linear enum VirtJob {
-    /// Apps' sound to the mixer (a Computer sound strip).
-    Playback { writer: mixer.PipeWriter }
-    /// The mixer's sound to the line input (the Relay Mic bus).
-    Mic { reader: mixer.PipeReader }
+    /// Apps' sound to the mixer (a strip on speaker `index`).
+    Playback { index: u8, writer: mixer.PipeWriter }
+    /// The mixer's sound to microphone `index` (a bus).
+    Mic { index: u8, reader: mixer.PipeReader }
 }
 
 pub fn virt_state(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>) -> proto.VirtualAudioState { std.sync.Shared.with_mutex(ctl) { mut v => v.state.clone() } }
@@ -35,23 +41,67 @@ pub fn virt_recheck(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>) { std.sync
 
 pub fn virt_quit(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>) { std.sync.Shared.with_mutex(ctl) { mut v => v.quit = true } }
 
-pub fn virt_set_denoise(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, on: bool) { std.sync.Shared.with_mutex(ctl) { mut v => v.denoise = on } }
+pub fn virt_set_denoise(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, index: u8, on: bool) {
+    let bit = 1u64 << index.to_u64()
+    std.sync.Shared.with_mutex(ctl) { mut v => v.denoise = if on { v.denoise | bit } else { v.denoise & (std.u64.MAX ^ bit) } }
+}
 
-/// The device's identity: what Windows calls it.
-pub fn virt_identities(mic_terminal: u16) -> Vec<usbip.Identity> {
-    [usbip.Identity { product: "Relay", serial: "RELAY-0001", product_id: 1, mic_terminal }]
+/// The devices to have, as (kind, index, name).
+pub fn virt_set_devices(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, devices: [proto.VirtualDevice]) {
+    let wanted: Vec<str> = []
+    for _ in 0..SLOTS { wanted.push("") }
+    for d in devices {
+        if d.index.to_u64() < MOST_VIRTUAL { wanted[virt_slot(d.kind, d.index)] = d.name.clone() }
+    }
+    std.sync.Shared.with_mutex(ctl) { mut v => v.wanted = wanted.clone() }
+}
+
+pub fn virt_slot(kind: proto.VirtualKind, index: u8) -> u64 {
+    match kind { .Speaker => index.to_u64(), .Mic => MOST_VIRTUAL + index.to_u64() }
+}
+
+/// What Windows learns about the device in `slot`. The serial follows the name, because Windows keeps
+/// the name it first saw for a serial: a renamed device is a new one to it, and an old name comes back
+/// as the device it was.
+pub fn virt_identity(slot: u64, name: str, mic_terminal: u16) -> usbip.Identity {
+    let speaker = slot < MOST_VIRTUAL
+    let serial = "RELAY-${if speaker { "S" } else { "M" }}-${hex32(fnv32(name))}"
+    usbip.Identity { product: name.clone(), serial, product_id: if speaker { 2 } else { 3 }, mic_terminal, playback: speaker, capture: !speaker }
+}
+
+priv fn fnv32(s: str) -> u32 {
+    let h: u32 = 0x811c_9dc5
+    for i in 0..s.len() { h = (h ^ s.byte(i).to_u32()).wrapping_mul(0x0100_0193) }
+    h
+}
+
+priv fn hex32(x: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let out: Vec<u8> = []
+    for k in 0..8u32 { out.push(digits.byte((x >> (28 - k * 4) & 0xf).to_u64())) }
+    std.text.from_utf8_lossy(out)
 }
 
 priv linear struct Ends {
-    priv play: Option<mixer.PipeWriter> = .None
-    priv mic: Option<mixer.PipeReader> = .None
-    priv clean: MaybeClean = MaybeClean {}
+    priv plays: Vec<Option<mixer.PipeWriter>>
+    priv mics: Vec<Option<mixer.PipeReader>>
+    priv cleans: Vec<MaybeClean>
     priv buf: Vec<f32>
 }
 
+pub fn Ends.new() -> Ends {
+    let e = Ends { plays: Vec.new_linear(), mics: Vec.new_linear(), cleans: Vec.new_linear(), buf: Vec.filled(9600, 0.0f32) }
+    for _ in 0..MOST_VIRTUAL {
+        e.plays.push_linear(.None)
+        e.mics.push_linear(.None)
+        e.cleans.push_linear(MaybeClean {})
+    }
+    e
+}
+
 /// Runs until `virt_quit`. `client` is usbip.exe, found before (the search needs the environment).
-pub fn virt_task(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.sync.Channel<VirtJob>, client: Option<str>, ids: Vec<usbip.Identity>) needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.Log, std.tasks.Tasks, mixer.Pacer, codec.Native } {
-    let ends = Ends { buf: Vec.filled(9600, 0.0f32) }
+pub fn virt_task(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.sync.Channel<VirtJob>, client: Option<str>, mic_terminal: u16) needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.Log, std.tasks.Tasks, mixer.Pacer, codec.Native } {
+    let ends = Ends.new()
     loop {
         take_jobs(jobs, mut ends)
         if std.sync.Shared.with_mutex(ctl, { mut v => v.quit }) { break }
@@ -65,12 +115,12 @@ pub fn virt_task(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.syn
             idle(ctl, jobs, mut ends, 5000)
             continue
         }
-        run_devices(ctl, jobs, mut ends, client, ids)
+        run_devices(ctl, jobs, mut ends, client, mic_terminal)
     }
-    let Ends { play, mic, clean, .. } = ends
-    close_writer(move play)
-    close_reader(move mic)
-    clean.close()
+    let Ends { plays, mics, cleans, .. } = ends
+    plays.drain_with { move w => close_writer(move w) }
+    mics.drain_with { move r => close_reader(move r) }
+    cleans.drain_with { move c => c.close() }
 }
 
 priv fn set_state(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, s: proto.VirtualAudioState) {
@@ -87,8 +137,8 @@ priv fn idle(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.sync.Ch
     }
 }
 
-priv fn run_devices(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.sync.Channel<VirtJob>, mut ends: Ends, client: Option<str>, ids: Vec<usbip.Identity>) needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.Log, std.tasks.Tasks, mixer.Pacer, codec.Native } {
-    let va = usbip.VirtualAudio.new(usbip.DEFAULT_PORT, ids.clone(), client.clone())
+priv fn run_devices(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.sync.Channel<VirtJob>, mut ends: Ends, client: Option<str>, mic_terminal: u16) needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.Log, std.tasks.Tasks, mixer.Pacer, codec.Native } {
+    let va = usbip.VirtualAudio.slots(usbip.DEFAULT_PORT, SLOTS, client.clone())
     if !va.client_found() {
         set_state(ctl, .Error { why: "Relay's USB/IP client is missing. Reinstall Relay." })
         idle(ctl, jobs, mut ends, 10000)
@@ -104,26 +154,28 @@ priv fn run_devices(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.
         }
     }
     set_state(ctl, .Starting)
+    let done = Atomic.new(false)
     scope {
         let server = fork { va.serve(listener) }
-        let failed = try { va.attach_all()?; "" } catch { usbip.AttachError { why } => why }
-        if failed.is_empty() {
-            std.Log.log(.Info, "virtual", "Relay's devices are plugged in")
-            set_state(ctl, .Ready)
-        } else {
-            std.Log.log(.Error, "virtual", "couldn't plug in Relay's devices: ${failed}")
-            set_state(ctl, .Error { why: "Couldn't plug in Relay's devices: ${failed}" })
-        }
+        let plugger = fork { keep_plugged(ctl, va, mic_terminal, done) }
         let next = mixer.Pacer.now_ns()
         loop {
             take_jobs(jobs, mut ends)
-            let (stop, denoise) = std.sync.Shared.with_mutex(ctl) { mut v => (v.quit || v.recheck, v.denoise) }
+            let (stop, denoise, present) = std.sync.Shared.with_mutex(ctl) { mut v =>
+                let stop = v.quit || v.recheck
+                v.recheck = false
+                let present: u64 = 0
+                for i in 0..v.wanted.len() { if !v.wanted[i].is_empty() { present = present | 1u64 << i } }
+                (stop, v.denoise, present)
+            }
             if stop { break }
-            move_sound(va, mut ends, denoise)
+            move_sound(va, mut ends, denoise, present)
             next += 1_000_000
             let now = mixer.Pacer.now_ns()
             if next < now { next = now } else { mixer.Pacer.sleep_until(next) }
         }
+        done.store(true, .Relaxed)
+        plugger.join_ok()
         va.detach_all()
         va.stop()
         server.join_ok()
@@ -131,49 +183,118 @@ priv fn run_devices(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.
     std.sys.Net.close_quiet(move listener)
 }
 
-/// Takes new pipe ends; each replaces the one before.
+/// Plugs in, renames and unplugs devices to match what the engine wants, until `done`.
+priv fn keep_plugged(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, va: usbip.VirtualAudio, mic_terminal: u16, done: Atomic<bool>) needs { std.sys.Process, std.sys.Clock, std.Log } {
+    let prepared = try { va.prepare()?; "" } catch { usbip.AttachError { why } => why }
+    if !prepared.is_empty() {
+        std.Log.log(.Error, "virtual", "couldn't plug in Relay's devices: ${prepared}")
+        set_state(ctl, .Error { why: "Couldn't plug in Relay's devices: ${prepared}" })
+        return
+    }
+    // The name each slot has in Windows now, and when a failed one may be tried again.
+    let have: Vec<str> = []
+    let retry_at: Vec<u64> = []
+    for _ in 0..SLOTS { have.push(""); retry_at.push(0) }
+    let first = true
+    while !done.load(.Relaxed) {
+        let wanted = std.sync.Shared.with_mutex(ctl) { mut v => v.wanted.clone() }
+        let now = std.sys.Clock.now()
+        let failed = ""
+        let changed = false
+        for slot in 0..std.num.min(SLOTS, wanted.len()) {
+            if done.load(.Relaxed) { break }
+            let retry = retry_at[slot] != 0 && now >= retry_at[slot]
+            if wanted[slot] == have[slot] && !retry { continue }
+            changed = true
+            if !have[slot].is_empty() || retry {
+                va.unplug(slot)
+                std.Log.log(.Info, "virtual", "unplugged '${have[slot]}'")
+            }
+            va.devices[slot].set_identity(.None)
+            have[slot] = ""
+            retry_at[slot] = 0
+            if wanted[slot].is_empty() { continue }
+            va.devices[slot].set_identity(.Some(virt_identity(slot, wanted[slot], mic_terminal)))
+            have[slot] = wanted[slot].clone()
+            let why = try { va.plug(slot)?; "" } catch { usbip.AttachError { why } => why }
+            if why.is_empty() {
+                std.Log.log(.Info, "virtual", "plugged in '${wanted[slot]}'")
+            } else {
+                std.Log.log(.Error, "virtual", "couldn't plug in '${wanted[slot]}': ${why}")
+                failed = why
+                retry_at[slot] = std.sys.Clock.now() + 10_000_000_000
+            }
+        }
+        if changed || first {
+            first = false
+            if failed.is_empty() {
+                set_state(ctl, .Ready)
+            } else {
+                // One that didn't plug in is tried again; the others work meanwhile.
+                let any = false
+                for slot in 0..SLOTS { if !have[slot].is_empty() && retry_at[slot] == 0 { any = true } }
+                set_state(ctl, if any { .Ready } else { .Error { why: "Couldn't plug in Relay's devices: ${failed}" } })
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+/// Takes new pipe ends; each replaces the one before for its device.
 priv fn take_jobs(jobs: std.sync.Channel<VirtJob>, mut ends: Ends) {
     loop {
         let got: Result<VirtJob, std.sync.TryRecvError> = jobs.try_recv()
         match move got {
             .Ok(job) => match move job {
-                .Playback { writer } => close_writer(std.mem.replace(mut ends.play, .Some(move writer)))
-                .Mic { reader } => close_reader(std.mem.replace(mut ends.mic, .Some(move reader)))
+                .Playback { index, writer } => {
+                    if index.to_u64() < MOST_VIRTUAL { close_writer(std.mem.replace(mut ends.plays[index.to_u64()], .Some(move writer))) } else { writer.close() }
+                }
+                .Mic { index, reader } => {
+                    if index.to_u64() < MOST_VIRTUAL { close_reader(std.mem.replace(mut ends.mics[index.to_u64()], .Some(move reader))) } else { reader.close() }
+                }
             }
             .Err(_) => return
         }
     }
 }
 
-priv fn move_sound(va: usbip.VirtualAudio, mut ends: Ends, denoise: bool) needs { codec.Native } {
+priv fn move_sound(va: usbip.VirtualAudio, mut ends: Ends, denoise: u64, present: u64) needs { codec.Native } {
     let room = ends.buf.len() / 2
-    let play = std.mem.replace(mut ends.play, .None)
-    match move play {
-        .Some(w) => {
-            let n = std.num.min(va.devices[0].playback.fill_frames(), room)
-            if n > 0 {
-                let got = va.devices[0].playback.read_interleaved(mut ends.buf[0..n * 2])
-                if got > 0 { ends.clean.pass(ends.buf[0..got * 2], denoise) { y => { let _ = w.write_interleaved(y) } } }
-            }
-            close_writer(std.mem.replace(mut ends.play, .Some(move w)))
-        }
-        .None => {}
-    }
-    let mic = std.mem.replace(mut ends.mic, .None)
-    match move mic {
-        .Some(r) => {
-            let have = va.devices[0].capture.fill_frames()
-            let ahead = std.num.max(MIC_AHEAD, va.devices[0].capture.max_read().to_u64() + MIC_MARGIN)
-            if have < ahead {
-                let n = std.num.min(std.num.min(ahead - have, r.fill_frames()), room)
-                if n > 0 {
-                    let got = r.read_interleaved(mut ends.buf[0..n * 2])
-                    if got > 0 { let _ = va.devices[0].capture.write_interleaved(ends.buf[0..got * 2]) }
+    for i in 0..MOST_VIRTUAL {
+        let play = std.mem.replace(mut ends.plays[i], .None)
+        match move play {
+            .Some(w) => {
+                // A removed speaker lets go of its strip's pipe.
+                if present >> i & 1 == 0 { w.close() } else {
+                    let n = std.num.min(va.devices[i].playback.fill_frames(), room)
+                    if n > 0 {
+                        let got = va.devices[i].playback.read_interleaved(mut ends.buf[0..n * 2])
+                        if got > 0 { ends.cleans[i].pass(ends.buf[0..got * 2], denoise >> i & 1 == 1) { y => { let _ = w.write_interleaved(y) } } }
+                    }
+                    close_writer(std.mem.replace(mut ends.plays[i], .Some(move w)))
                 }
             }
-            close_reader(std.mem.replace(mut ends.mic, .Some(move r)))
+            .None => {}
         }
-        .None => {}
+        let slot = MOST_VIRTUAL + i
+        let mic = std.mem.replace(mut ends.mics[i], .None)
+        match move mic {
+            .Some(r) => {
+                if present >> slot & 1 == 0 { r.close() } else {
+                    let have = va.devices[slot].capture.fill_frames()
+                    let ahead = std.num.max(MIC_AHEAD, va.devices[slot].capture.max_read().to_u64() + MIC_MARGIN)
+                    if have < ahead {
+                        let n = std.num.min(std.num.min(ahead - have, r.fill_frames()), room)
+                        if n > 0 {
+                            let got = r.read_interleaved(mut ends.buf[0..n * 2])
+                            if got > 0 { let _ = va.devices[slot].capture.write_interleaved(ends.buf[0..got * 2]) }
+                        }
+                    }
+                    close_reader(std.mem.replace(mut ends.mics[i], .Some(move r)))
+                }
+            }
+            .None => {}
+        }
     }
 }
 
@@ -189,4 +310,14 @@ priv fn close_reader(move r: Option<mixer.PipeReader>) {
         .Some(x) => x.close()
         .None => {}
     }
+}
+
+test "a device's serial follows its kind and name" {
+    let a = virt_identity(0, "Relay Speakers", 0x0603)
+    let b = virt_identity(4, "Relay Speakers", 0x0603)
+    assert a.serial != b.serial && a.serial.starts_with("RELAY-S-") && b.serial.starts_with("RELAY-M-")
+    assert a.serial == virt_identity(1, "Relay Speakers", 0x0603).serial
+    assert a.serial != virt_identity(0, "Game", 0x0603).serial
+    assert a.playback && !a.capture && !b.playback && b.capture && a.product == "Relay Speakers"
+    assert hex32(0x0012_abcf) == "0012ABCF"
 }

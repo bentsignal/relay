@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds Relay.app into out/mac: bash scripts/mac/build-app.sh
 #
-# Inside: the window (Contents/MacOS/Relay), the engine beside it (relay-engine), and the audio
+# Inside: the window (Contents/MacOS/Relay), the engine and relayctl beside it, and the audio
 # driver in Resources, which the engine installs when the user asks. Needs Blood 0.0.23 and the
 # Opus and RNNoise libraries (codec/native/build-macos.sh).
 #
@@ -21,6 +21,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 blood build app.main -o "$app/Contents/MacOS/Relay"
 blood build engine.main -o "$app/Contents/MacOS/relay-engine"
+blood build relayctl.main -o "$app/Contents/MacOS/relayctl"
 bash scripts/mac/build-driver.sh "$app/Contents/Resources" >/dev/null
 cp LICENSE THIRD-PARTY-NOTICES.md "$app/Contents/Resources/"
 
@@ -102,6 +103,7 @@ else
     sign=(codesign --force --sign - --timestamp=none)
 fi
 "${sign[@]}" --identifier io.github.bentsignal.relay.engine "$app/Contents/MacOS/relay-engine"
+"${sign[@]}" --identifier io.github.bentsignal.relay.relayctl "$app/Contents/MacOS/relayctl"
 "${sign[@]}" "$app"
 codesign --verify --strict --deep "$app"
 echo "$app"

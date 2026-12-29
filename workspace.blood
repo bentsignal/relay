@@ -1,4 +1,4 @@
 Workspace {
-    members: ["dsp", "mixer", "proto", "ipc", "usbip", "net", "codec", "win", "mac", "hal", "hal/check", "video", "engine", "app"]
+    members: ["dsp", "mixer", "proto", "ipc", "usbip", "net", "codec", "win", "mac", "hal", "hal/check", "video", "videodemo", "engine", "app", "cli"]
     toolchain: "0.0.23"
 }

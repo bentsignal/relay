@@ -1,4 +1,4 @@
-/// What the engine keeps between runs: the mixer, this device's name, the update channel and
+/// What the engine keeps between runs: the mixer, this device's name, whether to offer builds to try, and
 /// whether Relay's devices stay the Windows defaults. Saved as `config.json` in the data folder.
 namespace engine
 
@@ -8,13 +8,21 @@ pub struct Config {
     pub next_id: u32 = 1
     pub device_name: str = ""
     pub network_enabled: bool = true
-    pub channel: proto.Channel = .Stable
+    /// Offer builds that are not released yet (Settings, Updates).
+    pub offer_builds: bool = false
+    /// Read only, from versions that had a Stable and a Dev channel: Dev becomes `offer_builds`.
+    pub channel: str = ""
+    /// Relay's folder was put on the user's PATH once, for `relayctl`.
+    pub on_path: bool = false
     /// Keep Relay's virtual devices as the Windows defaults.
     pub relay_default: bool = true
     /// Set once the first-run layout has been made.
     pub initialized: bool = false
     /// Devices paired with this one.
     pub peers: Vec<net.Remembered> = []
+    /// Relay's virtual speakers and microphones. Settings from before there could be several have
+    /// none here and get one of each (`Config.settle_virtuals`).
+    pub virtual_devices: Option<Vec<proto.VirtualDevice>> = .None
 }
 
 pub fn config_file(data: str) -> str { std.path.join(data, "config.json") }
@@ -24,14 +32,23 @@ pub fn config_file(data: str) -> str { std.path.join(data, "config.json") }
 pub fn Config.load(data: str, host: str) -> Config needs { std.sys.Fs } {
     let path = config_file(data)
     let text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
-    let .Some(text) = text else { return Config { device_name: host.clone() } }
+    let .Some(text) = text else { return Config.fresh(host) }
     let c = try { std.json.decode<Config>(text)? } catch {
         std.json.Bad { .. } => {
             let _ = try { std.sys.write_text("${path}.bak", text)?; true } catch { std.sys.IoError { .. } => false }
-            return Config { device_name: host.clone() }
+            return Config.fresh(host)
         }
     }
     if c.device_name.is_empty() { c.device_name = host.clone() }
+    if c.channel == "Dev" { c.offer_builds = true }
+    c.channel = ""
+    c.settle_virtuals()
+    c
+}
+
+priv fn Config.fresh(host: str) -> Config {
+    let c = Config { device_name: host.clone() }
+    c.settle_virtuals()
     c
 }
 
@@ -41,6 +58,11 @@ pub fn Config.save(c: Config, data: str) needs { std.sys.Fs } fails { std.sys.Io
     let clean = c.clone()
     for s in mut clean.mixer.strips { s.status = .Idle }
     for b in mut clean.mixer.buses { b.status = .Idle }
+    if clean.virtual_devices is .Some(list) {
+        let bare = list.clone()
+        for d in mut bare { d.key = "" }
+        clean.virtual_devices = .Some(bare)
+    }
     let path = config_file(data)
     let tmp = "${path}.tmp"
     std.sys.write_text(tmp, std.json.format_pretty(std.json.encode(clean)) ?? std.json.encode(clean))?

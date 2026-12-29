@@ -1,0 +1,121 @@
+/// The engine's side of updates and builds to try: what the window and `relayctl` ask for, and what the chores
+/// bring back. A build to try stays until the user picks another; only the released Relay updates by itself.
+namespace engine
+
+/// `#12`, as GitHub calls the pull request, or `main`.
+pub fn build_name(pr: u64) -> str { if pr == 0 { "main" } else { "#${pr}" } }
+
+/// Something is being downloaded, or waits to be installed, so no other check starts.
+priv fn Engine.update_busy(e: Engine) -> bool { !e.update.fetching.is_empty() || !e.update_package.is_empty() }
+
+/// Every half hour, from 20 seconds after starting: a newer release, and the builds to try for those who see them.
+pub fn Engine.look_for_updates(mut e: Engine) {
+    if !e.installed || e.update_busy() { return }
+    if e.update.dev.is_none() { let _ = e.chores.send(.Update { current: e.update.current.clone(), download: true }) }
+    if e.update.dev.is_some() || e.cfg.offer_builds { let _ = e.chores.send(.ListBuilds) }
+}
+
+pub fn Engine.on_update_command(mut e: Engine, cmd: proto.Command) needs { video.Os, std.sys.Fs } {
+    match cmd {
+        .CheckForUpdates => {
+            if e.update_busy() { return }
+            if e.update.dev is .Some(d) {
+                e.list_builds()
+                e.notice("This is a build to try (${build_name(d.pr)}). It doesn't update to releases by itself: pick a build under Builds.", false)
+                return
+            }
+            // A copy that wasn't installed only looks.
+            let _ = e.chores.send(.Update { current: e.update.current.clone(), download: e.installed })
+        }
+        .ApplyUpdate => if !e.update_package.is_empty() {
+            install(e.update_package)
+            e.quit = true
+        }
+        .SetOfferBuilds { on } => {
+            e.cfg.offer_builds = on
+            e.update.offer_builds = on
+            if on { e.list_builds() }
+            e.dirty = true
+            e.save_due = true
+        }
+        .ListBuilds => e.list_builds()
+        .SwitchBuild { pr } => e.switch_build(pr)
+        _ => {}
+    }
+}
+
+priv fn Engine.list_builds(mut e: Engine) {
+    e.update.builds_note = "Looking for builds"
+    let _ = e.chores.send(.ListBuilds)
+    e.dirty = true
+}
+
+/// Downloads a build and installs it in place of this one, older or newer. `.None` is the released Relay.
+priv fn Engine.switch_build(mut e: Engine, pr: Option<u64>) needs { std.sys.Fs } {
+    if !e.installed {
+        e.notice("This copy of Relay wasn't installed with Relay-Setup.exe, so it can't change to another build.", true)
+        return
+    }
+    if !e.update.fetching.is_empty() {
+        e.notice("Relay ${e.update.fetching} is downloading already.", true)
+        return
+    }
+    let found: Option<Release> = .None
+    match pr {
+        .Some(n) => for b in e.dev_builds { if b.info.pr == n && found.is_none() { found = .Some(b.release.clone()) } }
+        .None => found = e.released.clone()
+    }
+    let .Some(r) = found else {
+        let why = match pr {
+            .Some(n) => "There is no build of ${build_name(n)} to change to right now."
+            .None => "Nothing is released yet."
+        }
+        e.notice(why, true)
+        return
+    }
+    let here = match pr {
+        .Some(n) => if e.update.dev is .Some(d) { d.pr == n } else { false }
+        .None => e.update.dev.is_none()
+    }
+    if here && !newer(r.version, e.update.current) {
+        e.notice("Relay ${r.version} is the build that runs now.", false)
+        return
+    }
+    // A build to try starts from the released Relay's settings as they are now.
+    if e.update.dev.is_none() && pr.is_some() && !e.dev_data.is_empty() { ipc.forget_dev_settings(e.dev_data) }
+    e.update_package = ""
+    let _ = e.chores.send(.Fetch { release: r, apply: true })
+    e.dirty = true
+}
+
+pub fn Engine.on_update_chore(mut e: Engine, done: ChoreDone) needs { video.Os } {
+    match done {
+        .Update { state } => {
+            if state is .Error { .. } | .UpToDate | .Available { .. } { e.update.fetching = "" }
+            e.update.state = state.clone()
+        }
+        .Fetching { version } => e.update.fetching = version.clone()
+        .Ready { version, package, apply } => {
+            e.update.fetching = ""
+            e.update_package = package.clone()
+            e.update.state = .Ready { version: version.clone() }
+            if apply {
+                install(package)
+                e.quit = true
+            }
+        }
+        .Builds { released, builds } => {
+            e.released = released.clone()
+            e.update.released = match released {
+                .Some(r) => .Some(proto.Build { released: true, title: "Relay ${r.version}", version: r.version.clone() })
+                .None => .None
+            }
+            e.update.builds = [b.info.clone() for b in builds]
+            e.dev_builds = builds.clone()
+            e.update.builds_note = if builds.is_empty() { "There are no builds to try right now" } else { "" }
+        }
+        .NoBuilds { why } => e.update.builds_note = why.clone()
+        _ => {}
+    }
+    e.dirty = true
+}

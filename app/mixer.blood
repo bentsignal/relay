@@ -201,7 +201,7 @@ priv fn lane(s: State, l: Lane, skip: u64, card_h: f32, fit: Fit, mut v: ui.View
                 if add { plus(mut v, g, t) }
             }
             if fit != .Tight { v.col("hint", ui.Box { w: .Fixed(w - 8.0), h: .Fixed(LANE_HEAD - 30.0 - 2.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-                v.text("text", group_hint(g, mic_name(s, 0)), v.style(ink(T_SMALL, ui.FACE_REGULAR, t.muted)))
+                v.text("text", group_hint(g, mic_name(s, first_virtual(s, .Mic))), v.style(ink(T_SMALL, ui.FACE_REGULAR, t.muted)))
             } }
         }
         v.row("list", ui.Box { h: .Fixed(card_h), gap: CARD_GAP }) { mut v =>
@@ -380,7 +380,7 @@ priv fn keys(s: State, target: Target, mute: bool, fx: proto.Effects, editing: b
     let half = (INNER_W - 6.0) / 2.0
     v.row("keys", ui.Box { h: .Fixed(CHIP_H), gap: 6.0 }) { mut v =>
         let f = ui.Font.aligned(T_SMALL, ui.FACE_MEDIUM, .Center)
-        let mst = v.style(ui.Style { font: f, pad: ui.Insets.zero(), color: .Some(if mute { rgb(0xffffff) } else { t.muted }), hover_color: .Some(if mute { rgb(0xffffff) } else { t.text }), radius: 6.0, bg: .Some(if mute { t.bad } else { t.raised }), hover_bg: .Some(if mute { ui.Color.mix_srgb(t.bad, t.bg, 0.12) } else { t.card_hover }) })
+        let mst = v.style(ui.Style { font: f, pad: label_pad(CHIP_H, T_SMALL, 0.0), color: .Some(if mute { rgb(0xffffff) } else { t.muted }), hover_color: .Some(if mute { rgb(0xffffff) } else { t.text }), radius: 6.0, bg: .Some(if mute { t.bad } else { t.raised }), hover_bg: .Some(if mute { ui.Color.mix_srgb(t.bad, t.bg, 0.12) } else { t.card_hover }) })
         v.button_box("mute", if mute { "Muted" } else { "Mute" }, .Fixed(half), .Fixed(CHIP_H), mst, .Mute { target })
         let on = !effects_on(fx).is_empty()
         let st = v.style(ui.Style { radius: 6.0, bg: .Some(if editing { tint(t.accent, 0.16) } else { t.raised }), hover_bg: .Some(if editing { tint(t.accent, 0.24) } else { t.card_hover }), border_w: if editing { 1.5 } else { 0.0 }, border: .Some(t.accent) })
@@ -426,12 +426,13 @@ priv fn route(s: State, x: proto.Strip, b: proto.Bus, w: f32, short: bool, mut v
     let g = bus_group(b.sink)
     let color = group_color(t, g)
     let on = x.routes.contains(b.id)
+    // The same call names the output's own card, so the two always agree.
     let label = bus_tag(s.engine.mixer.buses, b.id)
     let key = card_key(.Bus { id: b.id })
     if short {
         // The button is the tag: filled in the group's colour where the sound goes.
         let f = ui.Font.aligned(T_SMALL, ui.FACE_BOLD, .Center)
-        let st = v.style(ui.Style { font: f, pad: ui.Insets.xy(0.0, 4.0), color: .Some(if on { rgb(0x0f1012) } else { color }), radius: 6.0, bg: .Some(if on { color } else { tint(color, 0.1) }), hover_bg: .Some(if on { ui.Color.mix_srgb(color, t.bg, 0.12) } else { tint(color, 0.2) }), border_w: 1.0, border: .Some(if on { color } else { tint(color, 0.35) }) })
+        let st = v.style(ui.Style { font: f, pad: label_pad(ROUTE_H, T_SMALL, 0.0), color: .Some(if on { rgb(0x0f1012) } else { color }), radius: 6.0, bg: .Some(if on { color } else { tint(color, 0.1) }), hover_bg: .Some(if on { ui.Color.mix_srgb(color, t.bg, 0.12) } else { tint(color, 0.2) }), border_w: 1.0, border: .Some(if on { color } else { tint(color, 0.35) }) })
         v.button_box(key, label, .Fixed(w), .Fixed(ROUTE_H), st, .Route { strip: x.id, bus: b.id })
     } else {
         let st = v.style(ui.Style { radius: 6.0, bg: .Some(if on { tint(color, 0.2) } else { ui.Color.clear() }), hover_bg: .Some(if on { tint(color, 0.28) } else { t.card_hover }), border_w: 1.0, border: .Some(if on { tint(color, 0.6) } else { t.border }) })

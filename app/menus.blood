@@ -7,33 +7,36 @@ pub struct Item { pub label: str, pub msg: Msg, pub danger: bool = false, pub he
 
 priv fn heading(text: str) -> Item { Item { label: text.clone(), msg: .CloseMenu, heading: true } }
 
-/// What Windows calls Relay's virtual speaker `index`: what apps play to.
-pub fn speaker_name(s: State, index: u8) -> str {
-    let n: u8 = 0
-    for d in s.engine.devices.outputs {
-        if !d.is_relay { continue }
-        if n == index { return d.name.clone() }
-        n += 1
-    }
-    if index == 0 { "Relay Speakers" } else { "Relay Speakers ${index.to_u32() + 1}" }
+/// What Windows calls Relay's virtual speaker `index`, what apps play to: "Speakers (Relay Speakers)".
+pub fn speaker_name(s: State, index: u8) -> str { windows_name(s, .Speaker, index) }
+
+/// What Windows calls Relay's virtual microphone `index`, what apps choose as their microphone.
+pub fn mic_name(s: State, index: u8) -> str { windows_name(s, .Mic, index) }
+
+priv fn windows_name(s: State, kind: proto.VirtualKind, index: u8) -> str {
+    let .Some(v) = virtual_device(s, kind, index) else { return if kind == .Speaker { "Removed virtual speaker" } else { "Removed virtual mic" } }
+    let list = if kind == .Speaker { s.engine.devices.outputs.view_of() } else { s.engine.devices.inputs.view_of() }
+    for d in list { if d.key == v.key && v.key.len() > 0 { return d.name.clone() } }
+    if kind == .Speaker { "Speakers (${v.name})" } else { "Microphone (${v.name})" }
 }
 
-/// What Windows calls Relay's virtual microphone `index`: what apps choose as their microphone.
-pub fn mic_name(s: State, index: u8) -> str {
-    let n: u8 = 0
-    for d in s.engine.devices.inputs {
-        if !d.is_relay { continue }
-        if n == index { return d.name.clone() }
-        n += 1
-    }
-    if index == 0 { "Relay Mic" } else { "Relay Mic ${index.to_u32() + 1}" }
+/// One of Relay's virtual devices, as the engine lists it.
+pub fn virtual_device(s: State, kind: proto.VirtualKind, index: u8) -> Option<proto.VirtualDevice> {
+    for v in s.engine.virtual_audio.devices { if v.kind == kind && v.index == index { return .Some(v.clone()) } }
+    .None
 }
 
-/// How many virtual speakers and microphones the engine has.
-priv fn virtual_count(list: [proto.DeviceInfo]) -> u8 {
-    let n: u8 = 0
-    for d in list { if d.is_relay { n += 1 } }
-    if n == 0 { 1 } else { n }
+/// Relay's first virtual speaker or microphone: the one "Use Relay as the Windows sound device" means.
+pub fn first_virtual(s: State, kind: proto.VirtualKind) -> u8 {
+    let all = virtual_indexes(s, kind)
+    if all.is_empty() { 0 } else { all[0] }
+}
+
+/// The indexes of the virtual devices of `kind`, in order.
+priv fn virtual_indexes(s: State, kind: proto.VirtualKind) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in s.engine.virtual_audio.devices { if v.kind == kind { out.push(v.index) } }
+    out
 }
 
 priv fn source_used(s: State, src: proto.Source) -> bool {
@@ -71,7 +74,7 @@ pub fn sources_for(s: State, g: Group, fresh: bool) -> Vec<Item> {
         }
         .Computer => {
             let relay: Vec<Item> = []
-            for i in 0..virtual_count(e.devices.outputs) {
+            for i in virtual_indexes(s, .Speaker) {
                 let src = proto.Source.Virtual { index: i }
                 offer(mut relay, speaker_name(s, i), .Cmd { command: .AddStrip { source: src.clone() } }, fresh && source_used(s, src))
             }
@@ -114,7 +117,7 @@ pub fn sinks_for(s: State, g: Group, fresh: bool) -> Vec<Item> {
             offer(mut out, d.name, .Cmd { command: .AddBus { sink: sink.clone() } }, fresh && sink_used(s, sink))
         }
         .AppsHear => {
-            for i in 0..virtual_count(e.devices.inputs) {
+            for i in virtual_indexes(s, .Mic) {
                 let sink = proto.Sink.VirtualMic { index: i }
                 offer(mut out, mic_name(s, i), .Cmd { command: .AddBus { sink: sink.clone() } }, fresh && sink_used(s, sink))
             }
@@ -130,12 +133,26 @@ pub fn sinks_for(s: State, g: Group, fresh: bool) -> Vec<Item> {
     out
 }
 
-/// Where the `+` of Computer sound and Apps hear will offer "New virtual speaker…" and "New virtual
-/// mic…", once the engine can make more of Relay's devices. It has one of each for now.
+/// What the `+` of Computer sound and Apps hear offer besides: a new virtual speaker or microphone,
+/// while there is room for one. The engine names it; Rename changes that.
 priv fn new_virtual(s: State, g: Group) -> Vec<Item> {
-    let _ = s
-    let _ = g
-    []
+    let kind: proto.VirtualKind = match g {
+        .Computer => .Speaker
+        .AppsHear => .Mic
+        _ => return []
+    }
+    if virtual_indexes(s, kind).len() >= s.engine.virtual_audio.most.to_u64() { return [] }
+    let label = if kind == .Speaker { "New virtual speaker" } else { "New virtual mic" }
+    [Item { label, msg: .Cmd { command: .AddVirtualDevice { kind, name: "" } } }]
+}
+
+/// For a strip or bus on one of Relay's virtual devices: renaming and removing the device itself.
+priv fn virtual_items(mut items: Vec<Item>, s: State, kind: proto.VirtualKind, index: u8) {
+    let .Some(v) = virtual_device(s, kind, index) else { return }
+    let what = if kind == .Speaker { "virtual speaker" } else { "virtual mic" }
+    items.push(heading(v.name))
+    items.push(Item { label: "Rename this ${what}", msg: .StartRename { what: .Virtual { kind, index } } })
+    items.push(Item { label: "Remove this ${what}", msg: .Cmd { command: .RemoveVirtualDevice { kind, index } }, danger: true })
 }
 
 /// What a group's `+` offers. Empty when there is nothing left to add.
@@ -157,9 +174,9 @@ pub fn menu_items(s: State, kind: MenuKind) -> Vec<Item> {
             for g in [Group.Mics, Group.Computer, Group.FromNet] {
                 let part: Vec<Item> = []
                 for it in move sources_for(s, g, false) {
-                    // Turns "add a strip" into "change this strip".
+                    // Turns "add a strip" into "change this strip"; making a new device has no place here.
                     let msg: Msg = match it.msg { .Cmd { command: .AddStrip { source } } => .Cmd { command: .SetStripSource { id, source: source.clone() } }, _ => .CloseMenu }
-                    part.push(Item { label: it.label.clone(), msg, heading: it.heading })
+                    if it.heading || !(msg is .CloseMenu) { part.push(Item { label: it.label.clone(), msg, heading: it.heading }) }
                 }
                 // Computer sound brings headings of its own.
                 section(mut items, if g == .Computer { "" } else { group_title(g) }, part)
@@ -167,19 +184,21 @@ pub fn menu_items(s: State, kind: MenuKind) -> Vec<Item> {
             items.push(heading(""))
             items.push(Item { label: "Rename", msg: .StartRename { what: .Strip { id } } })
             items.push(Item { label: "Remove this input", msg: .Cmd { command: .RemoveStrip { id } }, danger: true })
+            if s.strip_at(id) is .Some(i) { if s.engine.mixer.strips[i].source is .Virtual { index } { virtual_items(mut items, s, .Speaker, index) } }
         }
         .BusSink { id } => {
             for g in [Group.YouHear, Group.AppsHear, Group.ToNet] {
                 let part: Vec<Item> = []
                 for it in move sinks_for(s, g, false) {
                     let msg: Msg = match it.msg { .Cmd { command: .AddBus { sink } } => .Cmd { command: .SetBusSink { id, sink: sink.clone() } }, _ => .CloseMenu }
-                    part.push(Item { label: it.label.clone(), msg })
+                    if !(msg is .CloseMenu) { part.push(Item { label: it.label.clone(), msg }) }
                 }
                 section(mut items, group_title(g), part)
             }
             items.push(heading(""))
             items.push(Item { label: "Rename", msg: .StartRename { what: .Bus { id } } })
             items.push(Item { label: "Remove this output", msg: .Cmd { command: .RemoveBus { id } }, danger: true })
+            if s.bus_at(id) is .Some(i) { if s.engine.mixer.buses[i].sink is .VirtualMic { index } { virtual_items(mut items, s, .Mic, index) } }
         }
         .AddTo { group } => for it in move add_choices(s, group) { items.push(it) }
         .ShareVideo { peer } => for src in s.engine.video.sources {

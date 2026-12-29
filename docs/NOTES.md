@@ -4,11 +4,13 @@ Things that aren't obvious from the code.
 
 ## Windows virtual audio
 
-- Relay's devices are a USB Audio 2.0 device served by the engine over USB/IP on `127.0.0.1:3250` and plugged into the Microsoft-signed usbip-win2 controller (installed once by `scripts/windows/install-driver.ps1`). When the engine exits or crashes, the device disappears and Windows falls back to the hardware.
-- **Voice processing.** Windows 11 attaches *Voice Clarity* (noise suppression) to microphones that have no effects of their own. It erases steady sounds, so music routed into Relay's mic was silenced within a second. The capture side therefore enumerates as a **line input** (USB terminal type `0x0603`, "Line (Relay)"), which Windows leaves alone. Disabling enhancements (`PKEY_AudioEndpoint_Disable_SysFx`) did not remove it; RAW-mode capture showed the signal was intact.
+- Relay's devices are USB Audio 2.0 devices served by the engine over USB/IP on `127.0.0.1:3250` and plugged into the Microsoft-signed usbip-win2 controller (installed once by `scripts/windows/install-driver.ps1`). When the engine exits or crashes, they disappear and Windows falls back to the hardware.
+- **One device per virtual speaker or microphone** (up to four of each): a speaker-only device (PID `0x0002`) or a microphone-only one (PID `0x0003`), each on its own bus ID (`1-1`..`1-4` speakers, `1-5`..`1-8` microphones), plugged and unplugged one at a time while the others keep playing.
+- **Names.** Windows calls an endpoint "<terminal type> (<USB product string>)": "Speakers (Relay Speakers)". It keeps the product string it first saw for a device instance (VID, PID, serial) and ignores a new one, so the serial is derived from the name: a renamed device is a new device to Windows, and an old name brings back the device it was, with its settings. Windows numbers a device whose name another device instance ever had, even one long unplugged ("Speakers (2- Relay Speakers)"); the engine keeps names unique across kinds and never uses "Relay", the old device's name. Removing the stale instance needs an administrator.
+- **Voice processing.** Windows 11 attaches *Voice Clarity* (noise suppression) to microphones that have no effects of their own. It erases steady sounds, so music routed into Relay's mic was silenced within a second. The microphones therefore enumerate as **line inputs** (USB terminal type `0x0603`), which Windows leaves alone. Disabling enhancements (`PKEY_AudioEndpoint_Disable_SysFx`) did not remove it; RAW-mode capture showed the signal was intact. The engine then gives the endpoint a microphone's description and icon through `IPolicyConfig::SetPropertyValue` (no administrator needed), as renaming it in Sound settings does, so Windows and apps show "Microphone (Relay Mic)". Windows keeps that across replugs.
 - **Stale reattach loops.** If an engine is killed, usbip-win2 keeps retrying the import in the background. Each retry that reaches a newer engine is rejected, but it also resets the device Windows is streaming to (the stream stops every few seconds). The engine runs `usbip attach --stop-all` before attaching. The per-device `--stop` form returns "The parameter is incorrect".
 - The engine sets Relay's endpoints to full volume with effects off. Relay's faders control the level.
-- New USB audio devices become the Windows default when they appear. The first-run layout is chosen before the virtual devices attach, so it picks the real hardware.
+- New USB audio devices become the Windows default when they appear. The first-run layout is chosen before the virtual devices attach, so it picks the real hardware, and when a newly plugged Relay device takes the default the engine gives it back: to Relay's first speaker and mic when "Use Relay as the Windows sound device" is on, else to what it was.
 
 ## macOS virtual audio
 
@@ -31,6 +33,13 @@ Things that aren't obvious from the code.
   beacons and the window says where to turn it on. Unsigned programs started from a terminal are
   refused too, so two engines on one Mac talk over `RELAY_PEER_HINT=127.0.0.1:PORT`.
 
+## macOS video
+
+- Screens come from ScreenCaptureKit, cameras from AVFoundation. Each keeps only the newest picture; the capture task takes it, and sends the last one again after 500 ms of stillness or when the viewer asks for a keyframe. Asleep displays are still listed (`CGGetOnlineDisplayList`), mirrors aren't.
+- **Screen Recording** is checked with `CGPreflightScreenCaptureAccess` before a capture starts. Without it, the stream fails at once with a message saying where to allow it. macOS asks only once; after that only System Settings changes it, and Relay must start again to see the change.
+- Encoding is VideoToolbox H.264, hardware first, real time, no frame reordering, in Annex B like the Windows encoder so either side can show the other's video. The viewer gives the frames to `AVSampleBufferDisplayLayer` marked to show at once, and asks for a keyframe when the layer fails.
+- Two engines on this Mac, the test pattern at 640x360: about 37 fps shown, 9 ms from capture to the viewer.
+
 ## Network
 
 - Windows often puts the LAN in the **Public** firewall profile. The firewall rule covers every profile; pairing still needs an explicit Allow.
@@ -48,12 +57,17 @@ Things that aren't obvious from the code.
 
 ## Updates
 
-- Tested end to end with a local manifest server (`RELAY_UPDATE_BASE`), a sandboxed install root (`RELAY_INSTALL_ROOT`) and a build that exits on start (`RELAY_VERSION` containing `crashtest`): install, update, automatic rollback, and the rolled-back version not being offered again.
-- Test installs with `RELAY_INSTALL_ROOT` don't touch login items or the Start menu.
+- Velopack's `Update.exe` sits one folder above the programs (`%LOCALAPPDATA%\Relay`); without it Relay says it wasn't installed and only checks. `current\sq.version` names the installed version.
+- A repository with no release yet answers the feed with HTTP 404, which reads as up to date; so does an empty or missing `dev.json`.
+- WinHTTP's own failures (12002, 12007, 12029, 12030) mean the computer couldn't reach GitHub, and the message says so; HTTP answers name their status.
 
 ## Environment switches (development)
 
-`RELAY_DATA_DIR`, `RELAY_IPC_NAME`, `RELAY_NET_PORT`, `RELAY_NO_VIRTUAL`, `RELAY_NO_TRAY`, `RELAY_INSTALL_ROOT`, `RELAY_UPDATE_BASE`, `RELAY_DEBUG_PIPES`, `RELAY_LOG`. Together they let two engines run side by side on one machine for network tests.
+- `RELAY_DATA_DIR`, `RELAY_IPC_NAME`, `RELAY_NET_PORT`, `RELAY_NO_VIRTUAL`: a copy of Relay of your own, beside the installed one and other agents'. Two of them pair and send sound and video to each other on one computer.
+- `RELAY_PEER_HINT`: addresses to dial when discovery can't see a device.
+- `RELAY_USBIP_DIR`: where the usbip-win2 client is, when not beside the programs. `RELAY_MIC_TERMINAL`: the USB terminal type of Relay's microphone, in hex.
+- `RELAY_THEME=light|dark`: the window's look, whatever Windows says.
+- `RELAY_DEMO_STATE`, `RELAY_DEMO_VIEW`, `RELAY_DEMO_LOG`: the window without an engine, drawing a saved state (`app/demo`).
 
 ## CI
 
