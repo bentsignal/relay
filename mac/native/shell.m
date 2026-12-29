@@ -128,3 +128,12 @@ int32_t relay_dark_mode(void) {
     NSString *style = [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleInterfaceStyle"];
     return [style caseInsensitiveCompare:@"Dark"] == NSOrderedSame ? 1 : 0;
 }
+
+// The name this Mac goes by on the network, as Sharing settings show it, into `out`.
+int32_t relay_computer_name(char *out, int32_t size) {
+    NSString *name = [[NSHost currentHost] localizedName];
+    if (!name || size <= 0) return 0;
+    return [name getCString:out maxLength:(NSUInteger)size encoding:NSUTF8StringEncoding] ? 1 : 0;
+}
+
+void relay_set_env(const char *name, const char *value) { setenv(name, value, 1); }

@@ -22,6 +22,11 @@ priv fn mac_start(first: str) -> MacStart needs { video.Os, std.sys.Fs, std.sys.
     if std.sys.Env.var_non_empty("BLOOD_THREADS").is_none() {
         let _ = mac.restart_with_env("BLOOD_THREADS", "${TASK_SLOTS}")
     }
+    // The engine names this device after the computer (`host_name`): on a Mac, as Sharing settings do.
+    if std.sys.Env.var_non_empty("COMPUTERNAME").is_none() && std.sys.Env.var_non_empty("HOSTNAME").is_none() {
+        let name = mac.computer_name()
+        if !name.is_empty() { mac.set_env("HOSTNAME", name) }
+    }
     let data = ipc.data_dir()
     let _ = try { std.sys.Fs.make_dir_all(data)?; true } catch { std.sys.IoError { .. } => false }
     // One engine per user: the lock lasts as long as the process.

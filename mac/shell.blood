@@ -111,6 +111,18 @@ pub fn activate_self() needs { Os } { Api.activate_self() }
 /// Brings the program `pid` forward. False when it isn't running.
 pub fn activate(pid: u32) -> bool needs { Os } { Api.activate_pid(pid.to_i32()) != 0 }
 
+/// The name this Mac goes by, as Sharing settings show it; empty when it has none.
+pub fn computer_name() -> str needs { Os } {
+    let buf = Vec.filled(256, 0u8)
+    if Api.computer_name(mut buf.view_of_mut(), 256) == 0 { return "" }
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 { n += 1 }
+    std.text.from_utf8_slice(buf.view_of()[0..n]) ?? ""
+}
+
+/// Sets an environment variable for this process and the programs it starts.
+pub fn set_env(name: str, value: str) needs { Os } { Api.set_env(cstr(name).view_of(), cstr(value).view_of()) }
+
 /// Whether the Mac is set to the dark appearance.
 pub fn dark_mode() -> bool needs { Os } { Api.dark_mode() != 0 }
 
