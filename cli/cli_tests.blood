@@ -97,3 +97,22 @@ test "help says what there is" {
     for word in ["Inputs", "Outputs", "Routes", "effects", "relayctl send", "meters", "updates switch", "Example"] { assert all.contains(word) }
     assert std.text.join(help("effects"), "").contains("eq.2.gain_db")
 }
+
+test "the mic setup and the level check read plainly" {
+    let e = sample()
+    assert mic_lines(e)[0].contains("isn't running")
+    e.mic_setup = proto.MicSetup { strip: 1, step: .Asking, normal: .Some(dsp.Measure { active_db: -30.0, high_db: -12.0 }), windows_level: 40.0, changes: ["Gain +6.0 dB"], can_undo: true }
+    let lines = mic_lines(e)
+    assert lines[0].contains("\"Mic\"") && lines[0].contains("how does it sound")
+    assert lines.any({ l => l.contains("-30.0 dB") }) && lines.any({ l => l.contains("40 %") }) && lines.any({ l => l.contains("undo") })
+    assert level_lines(e)[0].contains("No level check")
+    e.levels = proto.LevelCheck { bus: 3, summary: "1 thing is off.", fixes: 1, stages: [proto.LevelStage { what: "Spotify's volume in Windows", value: "100 %", group: "Desktop" }, proto.LevelStage { what: "Relay's gain for Speakers", value: "-30.0 dB", ok: false, advice: "Fix sets it to 0 dB." }] }
+    let l = level_lines(e)
+    assert l[0].contains("\"Speakers\"") && l.any({ x => x.contains("From \"Desktop\"") }) && l.any({ x => x.contains("OFF Relay's gain") }) && l.any({ x => x.contains("levels 3 fix") })
+}
+
+test "answers and takes are typed plainly" {
+    assert answer_of("Quiet")? == proto.Answer.TooQuiet && answer_of("good")? == proto.Answer.Good && answer_of("too-loud")? == proto.Answer.TooLoud
+    assert take_of("room")? == proto.Take.Room && take_of("LOUD")? == proto.Take.Loud
+    assert (try { let _ = answer_of("meh")?; 0u8 } catch { Failed { code, .. } => code }) == 2
+}

@@ -112,6 +112,10 @@ priv fn serve(a: Args, verb: str, mut s: Session) needs { win.Os, std.sys.Net, s
     if verb == "video" { return video(a, mut s)? }
     if verb == "updates" || verb == "update" { return updates(a, mut s)? }
     if verb == "virtual" { return virtual(a, mut s)? }
+    if verb == "mic" { return mic(a, mut s)? }
+    if verb == "levels" || verb == "level" { return levels(a, mut s)? }
+    if verb == "volume" { return volume(a, mut s)? }
+    if verb == "play" { return play(a, mut s)? }
     if verb == "send" { return send_json(a, mut s)? }
     if verb == "quit" {
         s.command(.Quit)
@@ -295,6 +299,7 @@ priv fn effects_now(e: proto.EngineState, t: Target) -> Option<proto.Effects> {
 priv fn effects(a: Args, mut s: Session, t: Target, name: str, fx: proto.Effects) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Failed } {
     let what = std.text.ascii_lower_str(a.word(3))
     if what.is_empty() || what == "show" || what == "get" { print_json(std.json.encode(fx)); return }
+    if what == "preset" || what == "presets" { return eq_preset(a, mut s, t, name)? }
     let want = if what == "set" {
         if a.words.len() < 5 { fail Failed { why: "Say what to set, like eq.2.gain_db=3.", code: 2 } }
         with_fields(fx, a.words[4..])?

@@ -16,8 +16,8 @@ engine, and a dev build's `relayctl` finds a dev build's engine.
 - **Outputs** (also called buses) are where Relay plays: speakers or headphones, Relay's virtual microphone
   (which apps such as Discord record from), or another computer.
 - **Routes** connect them: an input is heard on every output it is routed to.
-- Each input and output has a gain (-60 to +12 dB), a mute, and effects: EQ, noise suppression (inputs only),
-  a gate, a compressor and a limiter, applied in that order.
+- Each input and output has a gain (-60 to +12 dB), a mute, and effects: noise suppression (inputs only), a
+  gate, an EQ and a compressor before the gain, and a limiter after it.
 
 An input or output is named by its id (`3` or `#3`) or its name, in any case, or part of its name when only one
 has it. Devices, programs and computers on the network are found the same way. A name that matches nothing,
@@ -95,6 +95,8 @@ relayctl input effects Mic set eq.2.gain_db=3 eq.2.freq=2500 compressor.ratio=4
 relayctl input effects Mic enable denoise        # or disable; eq, gate, compressor, limiter, eq.N
 relayctl input effects Mic reset eq              # or denoise, gate, compressor, limiter, all
 relayctl input effects Mic load fx.json          # all of them from a file
+relayctl input effects Mic preset                # the EQ presets and what they do
+relayctl input effects Mic preset Voice clarity  # sets one; Flat turns the EQ's bands back
 ```
 
 The names to `set` are paths in the JSON. EQ bands are numbered from 0. A band has `enabled`, `kind` (`Peak`,
@@ -109,6 +111,42 @@ when `eq_enabled` is on; every other part has its own `enabled`. Units may be le
 
 A file for `load` has the same shape. Fields it leaves out take their defaults. After every change relayctl
 prints the effects as they now are.
+
+## Setting up a microphone
+
+The window's "Set up my mic", one step at a time. Name the input the microphone comes in on.
+
+```sh
+relayctl mic Mic setup                   # all of it: the room, a normal and a loud voice, then apply
+relayctl mic Mic start                   # or step by step
+relayctl mic Mic listen room             # stay quiet (4 s); normal and loud: talk (5 s); --seconds N
+relayctl mic Mic apply                   # sets Windows' level, the gain, gate, noise suppression,
+                                         # compressor, limiter and a gentle EQ from the takes
+relayctl mic Mic record                  # records 5 s (--seconds N) and plays it back on an output
+relayctl mic Mic answer quiet            # or good, or loud: quiet and loud move the gain and play again
+relayctl mic Mic replay                  # plays the recording again
+relayctl mic Mic undo                    # puts back everything it changed
+relayctl mic Mic end                     # closes it, keeping what it set
+relayctl mic Mic [--json]                # what it heard and what it changed
+```
+
+Each step waits until the engine is done with it, then prints what the setup heard and changed.
+
+## Why is it quiet or loud?
+
+The window's level check: every volume a sound passes on its way to an output, from the app's own volume in
+Windows to the device's, and what is set badly.
+
+```sh
+relayctl levels Speakers [--json]        # checks, and lists every stage with what is off
+relayctl levels Speakers fix             # sets what is off, keeping the loudness the same
+relayctl levels Speakers test            # plays a test sound there
+relayctl levels Speakers answer loud     # or quiet: moves the device's Windows volume, plays again
+relayctl levels Speakers undo            # puts back what fix and the answers changed
+relayctl levels Speakers end
+relayctl volume Speakers 40              # Windows' volume for a sound device, 0 to 100
+relayctl play Speakers voice.wav         # plays a WAV file on an output
+```
 
 ## Other computers and video
 

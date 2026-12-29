@@ -1,0 +1,241 @@
+/// `relayctl mic` and `relayctl levels`: the guided microphone setup and the level check, step by step, as
+/// the window runs them. Also an EQ preset, Windows' volume for a device, and playing a WAV file.
+namespace relayctl
+
+priv fn answer_of(typed: str) -> proto.Answer fails { Failed } {
+    let t = std.text.ascii_lower_str(typed)
+    if t == "quiet" || t == "too-quiet" || t == "louder" { return .TooQuiet }
+    if t == "good" || t == "ok" { return .Good }
+    if t == "loud" || t == "too-loud" || t == "quieter" { return .TooLoud }
+    fail Failed { why: "Say how it sounded: quiet, good or loud.", code: 2 }
+}
+
+priv fn take_of(typed: str) -> proto.Take fails { Failed } {
+    let t = std.text.ascii_lower_str(typed)
+    if t == "room" || t == "quiet" { return .Room }
+    if t == "normal" || t == "voice" { return .Normal }
+    if t == "loud" { return .Loud }
+    fail Failed { why: "Say which take: room, normal or loud.", code: 2 }
+}
+
+/// `--seconds`, or `otherwise`.
+priv fn seconds_of(a: Args, otherwise: f32) -> f32 fails { Failed } {
+    let .Some(typed) = a.option("--seconds") else { return otherwise }
+    try { std.num.parse_f64(typed)?.to_f32() } catch { std.Malformed { .. } => fail Failed { why: "--seconds takes a number, not \"${typed}\".", code: 2 } }
+}
+
+priv fn take_line(t: proto.Take, seconds: f32) -> str {
+    let s = std.text.fmt_f32_fixed(seconds, 0)
+    match t {
+        .Room => "Stay quiet for ${s} seconds: Relay hears the room."
+        .Normal => "Talk as you normally do for ${s} seconds."
+        .Loud => "Now louder, as when you laugh or get excited, for ${s} seconds."
+    }
+}
+
+priv fn take_name(t: proto.Take) -> str { match t { .Room => "room", .Normal => "normal", .Loud => "loud" } }
+
+priv fn default_seconds(t: proto.Take) -> f32 { match t { .Room => 4.0, .Normal => 5.0, .Loud => 5.0 } }
+
+priv fn busy(step: proto.TuneStep) -> bool { match step { .Listening { .. } | .Recording { .. } | .Playing { .. } => true, _ => false } }
+
+priv fn failed(step: proto.TuneStep) -> bool { step is .Failed { .. } }
+
+/// What the setup is doing, and what it has heard and changed.
+pub fn mic_lines(e: proto.EngineState) -> Vec<str> {
+    let m = e.mic_setup
+    let name = match strip_of(e, m.strip) { .Some(x) => "\"${x.name}\"", .None => "input ${m.strip}" }
+    let step = match m.step {
+        .Off => return ["The mic setup isn't running. Start it with relayctl mic <input> start."]
+        .Ready => if m.normal.is_some() && m.loud.is_some() { "ready to apply" } else { "ready for the next take" }
+        .Listening { take, done } => "listening to the ${take_name(take)} take, ${std.text.fmt_f32_fixed(done * 100.0, 0)} %"
+        .Applied => "set up; record a test next"
+        .Recording { done } => "recording, ${std.text.fmt_f32_fixed(done * 100.0, 0)} %"
+        .Playing { done } => "playing the recording back, ${std.text.fmt_f32_fixed(done * 100.0, 0)} %"
+        .Asking => "played back: how does it sound? (relayctl mic ${m.strip} answer quiet|good|loud)"
+        .Finished => "finished"
+        .Failed { why } => "stopped: ${why}"
+    }
+    let lines: Vec<str> = ["Mic setup of ${name}: ${step}"]
+    if m.room is .Some(r) { lines.push(if r.floor_db <= -119.0 { "  Room: silent." } else { "  Room: the quiet between sounds is at ${db_text(r.floor_db)}." }) }
+    if m.normal is .Some(n) { lines.push("  Normal voice: ${db_text(n.active_db)} on average, loudest moments ${db_text(n.high_db)}${if n.clipped > 0 { ", cut off at the top" } else { "" }}.") }
+    if m.loud is .Some(l) { lines.push("  Loud voice: loudest moments ${db_text(l.high_db)}${if l.clipped > 0 { ", cut off at the top" } else { "" }}.") }
+    if m.windows_level >= 0.0 { lines.push("  Windows' level for the microphone: ${std.text.fmt_f32_fixed(m.windows_level, 0)} %.") }
+    for c in m.changes { lines.push("  ${c}") }
+    if m.can_undo { lines.push("  Undo it all with relayctl mic ${m.strip} undo.") }
+    lines
+}
+
+/// Sends `c`, then waits until the setup is busy and done again, as long as `ms` at most.
+priv fn mic_step(mut s: Session, move c: proto.Command, ms: u64) needs { std.sys.Net, std.sys.Clock } fails { Failed } {
+    let errors = s.errors
+    s.command(c)
+    let _ = s.wait_for(3000, { n => busy(n.mic_setup.step) || failed(n.mic_setup.step) })
+    let _ = s.wait_for(ms, { n => !busy(n.mic_setup.step) })
+    s.linger(150)
+    if s.errors > errors { fail Failed { why: "The engine refused it." } }
+    if busy(s.state.mic_setup.step) { fail Failed { why: "The engine didn't finish within ${ms / 1000} seconds." } }
+}
+
+priv fn mic_listen(mut s: Session, t: proto.Take, seconds: f32) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    out_line(take_line(t, seconds))
+    mic_step(mut s, .MicListen { take: t, seconds }, (seconds * 1000.0).to_u64() + 6000)?
+}
+
+/// `mic <input> [status | start | listen room|normal|loud | apply | setup | record | replay | answer A | undo | end]`.
+pub fn mic(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let x = find_strip(s.state, need_word(a, 1, "which input: the microphone's")?)?
+    let what = std.text.ascii_lower_str(a.word(2))
+    let id = x.id
+    if what.is_empty() || what == "status" || what == "show" {
+        if a.has("--json") { print_json_text(std.json.encode(s.state.mic_setup)) } else { for l in mic_lines(s.state) { out_line(l) } }
+        return
+    }
+    let open = s.state.mic_setup.strip == id && !(s.state.mic_setup.step is .Off)
+    if what == "start" || what == "setup" {
+        s.change(.StartMicSetup { strip: id }, "the setup started", { n => n.mic_setup.strip == id && (n.mic_setup.step is .Ready || failed(n.mic_setup.step)) })?
+        if what == "setup" && s.state.mic_setup.step is .Ready {
+            for t in [proto.Take.Room, proto.Take.Normal, proto.Take.Loud] {
+                std.sys.Clock.sleep(std.time.millis(1500))
+                mic_listen(mut s, t, default_seconds(t))?
+                if failed(s.state.mic_setup.step) { break }
+            }
+            if !failed(s.state.mic_setup.step) { s.change(.MicApply, "the settings were made", { n => n.mic_setup.step is .Applied || failed(n.mic_setup.step) })? }
+            if s.state.mic_setup.step is .Applied { out_line("Hear it next: relayctl mic ${id} record") }
+        }
+    } else if !open {
+        fail Failed { why: "The mic setup isn't running for \"${x.name}\". Start it with relayctl mic ${id} start.", code: 2 }
+    } else if what == "listen" || what == "take" {
+        let t = take_of(need_word(a, 3, "which take: room, normal or loud")?)?
+        mic_listen(mut s, t, seconds_of(a, default_seconds(t))?)?
+    } else if what == "apply" {
+        s.change(.MicApply, "the settings were made", { n => n.mic_setup.step is .Applied || failed(n.mic_setup.step) })?
+    } else if what == "record" || what == "test" {
+        let seconds = seconds_of(a, 5.0)?
+        out_line("Talk for ${std.text.fmt_f32_fixed(seconds, 0)} seconds; then Relay plays it back.")
+        mic_step(mut s, .MicRecord { seconds }, (seconds * 2000.0).to_u64() + 8000)?
+    } else if what == "replay" || what == "again" {
+        mic_step(mut s, .MicReplay, 40_000)?
+    } else if what == "answer" {
+        let answer = answer_of(need_word(a, 3, "how it sounded: quiet, good or loud")?)?
+        if answer == .Good { s.change(.MicAnswer { answer }, "the setup finished", { n => n.mic_setup.step is .Finished })? }
+        else { mic_step(mut s, .MicAnswer { answer }, 40_000)? }
+    } else if what == "undo" {
+        s.change(.MicUndo, "it was undone", { n => n.mic_setup.step is .Finished || failed(n.mic_setup.step) })?
+    } else if what == "end" || what == "close" || what == "done" {
+        s.change(.EndMicSetup, "the setup closed", { n => n.mic_setup.step is .Off })?
+        out_line("The mic setup is closed; what it set stays.")
+        return
+    } else {
+        fail Failed { why: "relayctl mic doesn't know \"${what}\". See relayctl help mic.", code: 2 }
+    }
+    for l in mic_lines(s.state) { out_line(l) }
+    if failed(s.state.mic_setup.step) { fail Failed { why: "The mic setup stopped." } }
+}
+
+/// The level check: each stage, its value, and what is off.
+pub fn level_lines(e: proto.EngineState) -> Vec<str> {
+    let c = e.levels
+    if c.bus == 0 { return ["No level check is open. Start one with relayctl levels <output>."] }
+    let name = match bus_of(e, c.bus) { .Some(b) => b.name.clone(), .None => "output ${c.bus}" }
+    let lines: Vec<str> = ["Levels on the way to \"${name}\": ${c.summary}"]
+    let group = "-"
+    for st in c.stages {
+        if st.group != group {
+            group = st.group.clone()
+            lines.push(if group.is_empty() { "  Then, for everything on this output:" } else { "  From \"${group}\":" })
+        }
+        lines.push("    ${if st.ok { "ok " } else { "OFF" }} ${st.what}: ${st.value}")
+        if !st.advice.is_empty() { lines.push("        ${st.advice}") }
+    }
+    if !c.done.is_empty() { lines.push("  ${c.done}") }
+    if c.fixes > 0 { lines.push("  Fix it with relayctl levels ${c.bus} fix.") }
+    if c.can_undo { lines.push("  Undo it with relayctl levels ${c.bus} undo.") }
+    lines
+}
+
+/// `levels <output> [check | fix | test | answer quiet|good|loud | undo | end]`.
+pub fn levels(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let b = find_bus(s.state, need_word(a, 1, "which output")?)?
+    let what = std.text.ascii_lower_str(a.word(2))
+    let bus = b.id
+    if what == "end" || what == "close" || what == "done" {
+        s.change(.EndLevelCheck, "the check closed", { n => n.levels.bus == 0 })?
+        out_line("The level check is closed.")
+        return
+    }
+    if what.is_empty() || what == "check" || what == "show" {
+        s.change(.CheckLevels { bus }, "the check was made", { n => n.levels.bus == bus && !n.levels.stages.is_empty() })?
+    } else if s.state.levels.bus != bus {
+        fail Failed { why: "No level check is open for \"${b.name}\". Start one with relayctl levels ${bus}.", code: 2 }
+    } else if what == "fix" {
+        let before = s.state.levels.done.clone()
+        s.change(.FixLevels { bus }, "it was fixed", { n => n.levels.done != before || n.levels.fixes == 0 })?
+    } else if what == "test" || what == "play" {
+        out_line("Playing a test sound on \"${b.name}\".")
+        s.command(.PlayTestSound { bus })
+        let _ = s.wait_for(3000, { n => n.levels.playing })
+        let _ = s.wait_for(15_000, { n => !n.levels.playing })
+        out_line("How did it sound? relayctl levels ${bus} answer quiet|good|loud")
+        return
+    } else if what == "answer" {
+        let answer = answer_of(need_word(a, 3, "how it sounded: quiet, good or loud")?)?
+        let before = s.state.levels.done.clone()
+        s.command(.LevelAnswer { bus, answer })
+        let _ = s.wait_for(3000, { n => n.levels.done != before || n.levels.playing })
+        if answer != .Good { let _ = s.wait_for(15_000, { n => !n.levels.playing }) }
+    } else if what == "undo" {
+        s.change(.UndoLevels, "it was undone", { n => !n.levels.can_undo })?
+    } else {
+        fail Failed { why: "relayctl levels doesn't know \"${what}\". See relayctl help levels.", code: 2 }
+    }
+    if a.has("--json") { print_json_text(std.json.encode(s.state.levels)) } else { for l in level_lines(s.state) { out_line(l) } }
+}
+
+/// `volume <device> <0-100>`: Windows' volume for a sound device.
+pub fn volume(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    if a.words.len() < 3 { fail Failed { why: "Say the device and a volume from 0 to 100: relayctl volume Speakers 40", code: 2 } }
+    let last = a.words[a.words.len() - 1].trim()
+    let typed = if last.ends_with("%") { last[0..last.len() - 1].clone() } else { last.clone() }
+    let percent = try { std.num.parse_f64(typed)?.to_f32() } catch { std.Malformed { .. } => fail Failed { why: "Say the volume from 0 to 100, not \"${typed}\".", code: 2 } }
+    let all: Vec<proto.DeviceInfo> = []
+    for d in s.state.devices.outputs { all.push(d.clone()) }
+    for d in s.state.devices.inputs { all.push(d.clone()) }
+    let words: Vec<str> = []
+    for i in 1..a.words.len() - 1 { words.push(a.words[i].clone()) }
+    let d = find_device(all, std.text.join(words, " "), "sound device")?
+    let p = std.f32.clamp(percent, 0.0, 100.0)
+    let errors = s.errors
+    s.command(.SetDeviceVolume { key: d.key.clone(), percent: p })
+    s.linger(400)
+    if s.errors > errors { fail Failed { why: "Windows didn't take it." } }
+    out_line("Windows' volume for \"${d.name}\" is ${std.text.fmt_f32_fixed(p, 0)} %.")
+}
+
+/// `play <output> <file.wav>`.
+pub fn play(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let b = find_bus(s.state, need_word(a, 1, "which output")?)?
+    let path = need_word(a, 2, "the WAV file")?
+    // The engine runs in another folder, so it gets the whole path.
+    let full = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => fail Failed { why: "There is no file ${path}.", code: 2 } }
+    let errors = s.errors
+    s.command(.PlayFile { bus: b.id, path: full.clone() })
+    s.linger(600)
+    if s.errors > errors { fail Failed { why: "The engine couldn't play it." } }
+    out_line("Playing ${full} on \"${b.name}\".")
+}
+
+/// `effects <target> preset [NAME]`: the EQ presets, or one of them.
+priv fn eq_preset(a: Args, mut s: Session, t: Target, name: str) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let names = dsp.eq_preset_names()
+    if a.words.len() < 5 {
+        out_line("EQ presets:")
+        for n in names { out_line("  ${n}: ${dsp.eq_preset_about(n)}") }
+        return
+    }
+    let typed = a.rest(4)
+    let preset = names[pick(typed, [], [], names, "EQ preset")?].clone()
+    let part = match t { .Strip { id } => proto.Part.Strip { id }, .Bus { id } => proto.Part.Bus { id } }
+    s.change(.SetEqPreset { part, preset: preset.clone() }, "the preset was set", { n => match effects_now(n, t) { .Some(fx) => dsp.eq_preset_of(fx.eq) == preset, .None => false } })?
+    out_line("The EQ of \"${name}\" is now \"${preset}\": ${dsp.eq_preset_about(preset)}")
+}
