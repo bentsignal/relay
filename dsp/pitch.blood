@@ -1,0 +1,173 @@
+/// Pitch shifting by two crossfaded read heads on a short delay line. Each head sweeps the delay
+/// at the rate that changes the pitch, and jumps back when its window is silent; with more
+/// accuracy, each jump lands where the sound lines up with the other head, which keeps a voice
+/// from sounding hollow.
+namespace dsp
+
+priv const PITCH_BUF: u64 = 8192
+priv const PITCH_MASK: u64 = 8191
+/// How long switching on and off takes, in samples.
+priv const PITCH_FADE: f32 = 480.0
+/// The shortest delay a head reads at, so it never reads what isn't written yet.
+priv const MIN_DELAY: f32 = 2.0
+
+/// The window, how far a jump may search, and how much is compared, in ms.
+pub fn accuracy_ms(a: Accuracy) -> (f32, f32, f32) {
+    match a { .Low => (20.0, 4.0, 3.0), .Medium => (30.0, 6.0, 5.0), .High => (50.0, 10.0, 10.0) }
+}
+
+/// How much later the shifted sound comes out, on average, in ms.
+pub fn pitch_latency_ms(a: Accuracy) -> f32 {
+    let (w, s, _) = accuracy_ms(a)
+    w * 0.5 + s * 0.5
+}
+
+/// The playback ratio for a shift in semitones and cents.
+pub fn pitch_ratio(semitones: f32, cents: f32) -> f32 { std.f32.exp2((semitones + cents / 100.0) / 12.0) }
+
+pub struct PitchShifter {
+    priv params: PitchParams
+    priv rate: f32
+    priv buf_l: Vec<f32>
+    priv buf_r: Vec<f32>
+    priv pos: u64 = 1048576
+    /// Head A's place in its window, 0..1; head B is half a window behind.
+    priv phase: f32 = 0.0
+    priv off_a: f32 = 0.0
+    priv off_b: f32 = 0.0
+    priv ratio: f32 = 1.0
+    priv window: f32 = 1440.0
+    /// The window a new accuracy wants; `window` glides to it, as a jump would click.
+    priv window_t: f32 = 1440.0
+    priv search: u64 = 0
+    priv compare: u64 = 0
+    priv on: f32 = 0.0
+}
+
+pub fn PitchShifter.new(rate: f32) -> PitchShifter {
+    let p = PitchShifter.empty(rate)
+    p.buf_l = Vec.filled(PITCH_BUF, 0.0)
+    p.buf_r = Vec.filled(PITCH_BUF, 0.0)
+    p
+}
+
+/// One without buffers, for a slot nothing uses: it passes sound through.
+pub fn PitchShifter.empty(rate: f32) -> PitchShifter {
+    let p = PitchShifter { params: PitchParams {}, rate, buf_l: [], buf_r: [] }
+    p.set_params(PitchParams {})
+    p
+}
+
+pub fn PitchShifter.set_params(mut p: PitchShifter, x: PitchParams) {
+    p.params = x
+    p.ratio = std.f32.clamp(pitch_ratio(x.semitones, x.cents), 0.25, 4.0)
+    let (w, s, c) = accuracy_ms(x.accuracy)
+    p.window_t = w * 0.001 * p.rate
+    if p.on <= 0.0 { p.window = p.window_t }
+    p.search = (s * 0.001 * p.rate).to_u64()
+    p.compare = (c * 0.001 * p.rate).to_u64()
+}
+
+pub fn PitchShifter.is_active(p: PitchShifter) -> bool { p.params.enabled || p.on > 0.0 }
+
+/// Reads both channels `d` samples back, between samples.
+priv fn PitchShifter.read(p: PitchShifter, d: f32) -> (f32, f32) {
+    let whole = std.f32.floor(d)
+    let frac = d - whole
+    let i = p.pos - whole.to_u64()
+    let a = i & PITCH_MASK
+    let b = (i - 1) & PITCH_MASK
+    (p.buf_l[a] + (p.buf_l[b] - p.buf_l[a]) * frac, p.buf_r[a] + (p.buf_r[b] - p.buf_r[a]) * frac)
+}
+
+/// The extra delay, up to the search range, at which the sound `base` samples back best matches
+/// what the other head reads `other` samples back.
+priv fn PitchShifter.best_offset(p: PitchShifter, base: f32, other: f32) -> f32 {
+    if p.search == 0 || p.compare == 0 { return 0.0 }
+    let b = base.to_u64()
+    let o = other.to_u64()
+    let best: u64 = 0
+    let best_c: f32 = -1e30
+    // Coarse, then fine around the best.
+    let k: u64 = 0
+    while k <= p.search {
+        let c = p.correlate(b + k, o, 2)
+        if c > best_c { best_c = c; best = k }
+        k += 4
+    }
+    let lo = if best >= 3 { best - 3 } else { 0 }
+    let hi = std.num.min(best + 3, p.search)
+    for j in lo..hi + 1 {
+        let c = p.correlate(b + j, o, 1)
+        if c > best_c { best_c = c; best = j }
+    }
+    best.to_f32()
+}
+
+priv fn PitchShifter.correlate(p: PitchShifter, d1: u64, d2: u64, step: u64) -> f32 {
+    let sum: f32 = 0.0
+    let k: u64 = 0
+    while k < p.compare {
+        let i = (p.pos - d1 - k) & PITCH_MASK
+        let j = (p.pos - d2 - k) & PITCH_MASK
+        sum += (p.buf_l[i] + p.buf_r[i]) * (p.buf_l[j] + p.buf_r[j])
+        k += step
+    }
+    sum
+}
+
+priv fn hann(x: f32) -> f32 {
+    let s = std.f32.sin(std.f32.PI * x)
+    s * s
+}
+
+pub fn PitchShifter.process(mut p: PitchShifter, mut left: [f32], mut right: [f32]) {
+    if p.buf_l.len() == 0 { return }
+    // Off, it only keeps the recent sound, so that switching on fades into it and not into silence.
+    if !p.params.enabled && p.on <= 0.0 {
+        for i in 0..left.len() {
+            p.buf_l[p.pos & PITCH_MASK] = left[i]
+            p.buf_r[p.pos & PITCH_MASK] = right[i]
+            p.pos += 1
+        }
+        p.window = p.window_t
+        return
+    }
+    if p.on <= 0.0 {
+        p.phase = 0.0
+        p.off_a = 0.0
+        p.off_b = 0.0
+    }
+    let on_t: f32 = if p.params.enabled { 1.0 } else { 0.0 }
+    let step = 1.0 / PITCH_FADE
+    for i in 0..left.len() {
+        // 0.02 samples a sample: a 2% wobble while the accuracy changes, and no jump.
+        p.window += std.f32.clamp(p.window_t - p.window, -0.02, 0.02)
+        let w = p.window
+        let rate = (1.0 - p.ratio) / w
+        let xl = left[i]
+        let xr = right[i]
+        p.buf_l[p.pos & PITCH_MASK] = xl
+        p.buf_r[p.pos & PITCH_MASK] = xr
+        p.on += std.f32.clamp(on_t - p.on, 0.0 - step, step)
+        let before_b = std.f32.fract(p.phase + 0.5)
+        p.phase += rate
+        let wrapped_a = p.phase < 0.0 || p.phase >= 1.0
+        p.phase = p.phase - std.f32.floor(p.phase)
+        let pa = p.phase
+        let pb = std.f32.fract(pa + 0.5)
+        let wrapped_b = (rate < 0.0 && pb > before_b) || (rate > 0.0 && pb < before_b)
+        // A head jumps while its window is silent; the other is then at full strength.
+        if wrapped_a { p.off_a = p.best_offset(pa * w + MIN_DELAY, pb * w + p.off_b + MIN_DELAY) }
+        if wrapped_b { p.off_b = p.best_offset(pb * w + MIN_DELAY, pa * w + p.off_a + MIN_DELAY) }
+        let (al, ar) = p.read(pa * w + p.off_a + MIN_DELAY)
+        let (bl, br) = p.read(pb * w + p.off_b + MIN_DELAY)
+        let ga = hann(pa)
+        let gb = 1.0 - ga
+        let yl = ga * al + gb * bl
+        let yr = ga * ar + gb * br
+        left[i] = xl + p.on * (yl - xl)
+        right[i] = xr + p.on * (yr - xr)
+        p.pos += 1
+    }
+}

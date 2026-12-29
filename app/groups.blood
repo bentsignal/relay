@@ -133,6 +133,9 @@ pub fn effects_on(fx: proto.Effects) -> Vec<str> {
     if fx.gate.enabled { out.push("gate") }
     if fx.eq_enabled { out.push("EQ") }
     if fx.compressor.enabled { out.push("compressor") }
+    if fx.pitch.enabled { out.push("pitch") }
+    if fx.distortion.enabled { out.push("distortion") }
+    if fx.reverb.enabled { out.push("reverb") }
     if fx.limiter.enabled { out.push("limiter") }
     out
 }

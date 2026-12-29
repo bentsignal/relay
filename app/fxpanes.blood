@@ -1,0 +1,256 @@
+/// The settings of the gate, compressor, limiter, pitch, distortion and reverb, as rows of a short
+/// label, a slider and a number to type; the distortion's curve; and the preset menu.
+namespace app
+
+priv const FX_ROW_H: f32 = 44.0
+priv const CURVE: f32 = 196.0
+priv const PRESET_MENU_W: f32 = 300.0
+
+/// An effect's settings, in its groups.
+pub fn field_groups(s: State, t: Target, fx: proto.Effects, p: FxPart, w: f32, mut v: ui.View<Msg>) {
+    let th = s.theme
+    let groups = groups_of(p)
+    for i in 0..groups.len() {
+        let (title, fields) = groups[i]
+        v.col(if title.is_empty() { "fields" } else { title }, ui.Box { w: .Fixed(w), gap: 0.0 }) { mut v =>
+            if !title.is_empty() {
+                v.row("title", ui.Box { h: .Fixed(30.0), align: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 4.0 } }) { mut v =>
+                    say(mut v, "t", title, E_SMALL, ui.FACE_SEMIBOLD, th.faint)
+                }
+            }
+            for f in fields { field_row(s, t, fx, f, w, mut v) }
+        }
+    }
+}
+
+/// A setting: its name (what it does on hover), a slider and the number to type.
+pub fn field_row(s: State, t: Target, fx: proto.Effects, f: FxField, w: f32, mut v: ui.View<Msg>) {
+    let th = s.theme
+    let info = field_info(f)
+    let value = field_get(fx, f)
+    let label_w: f32 = 104.0
+    let slider_w = std.f32.clamp(w - label_w - 96.0 - 38.0 - 3.0 * 16.0, 80.0, 420.0)
+    v.row(field_key(f), ui.Box { h: .Fixed(FX_ROW_H), align: .Center, gap: 16.0 }) { mut v =>
+        v.row("label", ui.Box { w: .Fixed(label_w) }) { mut v => say(mut v, "t", info.label, E_BODY, ui.FACE_MEDIUM, th.text) }
+        hover_tip(mut v, info.hint)
+        slider(s, t, .Field { f }, field_pos(info, value), slider_w, mut v)
+        number_field(s, mut v, "value", .Param { f }, show_value(info, value), info.label, info.unit, 96.0)
+    }
+}
+
+pub fn field_key(f: FxField) -> str {
+    match f {
+        .GateThreshold => "gate-threshold", .GateRange => "gate-range", .GateAttack => "gate-attack", .GateHold => "gate-hold", .GateRelease => "gate-release"
+        .CompThreshold => "comp-threshold", .CompRatio => "comp-ratio", .CompMakeup => "comp-makeup", .CompKnee => "comp-knee", .CompAttack => "comp-attack", .CompRelease => "comp-release"
+        .LimitCeiling => "limit-ceiling", .LimitRelease => "limit-release"
+        .PitchSemitones => "pitch-semitones", .PitchCents => "pitch-cents"
+        .DistDrive => "dist-drive", .DistShape => "dist-shape", .DistBias => "dist-bias", .DistTone => "dist-tone", .DistDry => "dist-dry", .DistWet => "dist-wet"
+        .VerbDry => "verb-dry", .VerbLate => "verb-late", .VerbEarly => "verb-early", .VerbDecay => "verb-decay", .VerbPredelay => "verb-predelay", .VerbLowCut => "verb-low-cut", .VerbHighCut => "verb-high-cut"
+    }
+}
+
+/// A slider at `pos`, 0..1, `w` wide. Dragging it moves the setting as far as the pointer goes;
+/// twice resets it.
+pub fn slider(s: State, t: Target, param: Param, pos: f32, w: f32, mut v: ui.View<Msg>) {
+    let th = s.theme
+    let dragging = s.drag.is_some()
+    v.stack("slider", ui.Box { w: .Fixed(w), h: .Fixed(28.0) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 12.0, w, 4.0), radius: 2.0, fill: th.track })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 12.0, w * pos, 4.0), radius: 2.0, fill: th.accent })
+        v.col("knob", ui.Box { h: .Fill, pad: ui.Insets { left: std.f32.clamp(w * pos - 8.0, 0.0, w - 16.0), top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.decorative()
+            v.rect("face", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(th.text), shadow_blur: 4.0, shadow_dy: 1.0, shadow_alpha: 0.3 }) })
+        }
+        v.rect("hit", ui.Box { h: .Fill })
+    }
+    v.on_input({ move e =>
+        match e.kind {
+            .Down { .. } => .Send(.Grab { target: t, param, x: e.x, y: e.y, w, h: e.rect.h })
+            .Move => if dragging { .Send(.DragTo { x: e.x, y: e.y, fine: e.mods.shift }) } else { .Pass }
+            .Up { .. } | .Cancel => .Send(.Release)
+            _ => .Pass
+        }
+    })
+}
+
+// ---- Pitch --------------------------------------------------------------------------------------
+
+pub fn pitch_detail(s: State, t: Target, fx: proto.Effects, w: f32, mut v: ui.View<Msg>) {
+    let th = s.theme
+    field_groups(s, t, fx, .Pitch, w, mut v)
+    v.row("accuracy", ui.Box { h: .Fixed(FX_ROW_H), align: .Center, gap: 16.0 }) { mut v =>
+        v.row("label", ui.Box { w: .Fixed(104.0) }) { mut v => say(mut v, "t", "Accuracy", E_BODY, ui.FACE_MEDIUM, th.text) }
+        hover_tip(mut v, "Higher sounds smoother, but your voice comes out a little later: about 10, 18 or 30 ms.")
+        let pick: u64 = match fx.pitch.accuracy { .Low => 0, .Medium => 1, .High => 2 }
+        segmented(mut v, "choice", ["Low", "Medium", "High"], pick, th, { i => .Sound { m: .Accuracy { a: if i == 0 { dsp.Accuracy.Low } else if i == 1 { .Medium } else { .High } } } })
+    }
+}
+
+// ---- Distortion ---------------------------------------------------------------------------------
+
+/// The curve beside the settings, or above them when there is no room.
+pub fn distortion_detail(s: State, t: Target, fx: proto.Effects, w: f32, mut v: ui.View<Msg>) {
+    let side = w >= 640.0
+    if side {
+        v.row("both", ui.Box { w: .Fixed(w), gap: 28.0 }) { mut v =>
+            v.col("graph", ui.Box { w: .Fixed(CURVE), pad: ui.Insets { left: 0.0, top: 30.0, right: 0.0, bottom: 0.0 } }) { mut v => curve(s, fx, mut v) }
+            v.col("fields", ui.Box { w: .Fixed(w - CURVE - 28.0) }) { mut v => field_groups(s, t, fx, .Distortion, w - CURVE - 28.0, mut v) }
+        }
+    } else {
+        curve(s, fx, mut v)
+        field_groups(s, t, fx, .Distortion, w, mut v)
+    }
+}
+
+/// What comes out for what goes in: the diagonal is no change.
+priv fn curve(s: State, fx: proto.Effects, mut v: ui.View<Msg>) {
+    let th = s.theme
+    let n = CURVE
+    let p = fx.distortion
+    let ink_c = if p.enabled { th.accent } else { th.faint }
+    let well = v.style(ui.Style { radius: 10.0, bg: .Some(th.track), border_w: 1.0, border: .Some(th.border), clip_children: true })
+    v.stack("curve", ui.Box { w: .Fixed(n), h: .Fixed(n), style: well }) { mut v =>
+        v.canvas_static("lines", ui.Size { w: n, h: n }) { mut c =>
+            let faint = ui.canvas.StrokeStyle { ink: th.border, width: 1.0 }
+            c.line(pt2(n * 0.5, 0.0), pt2(n * 0.5, n), faint)
+            c.line(pt2(0.0, n * 0.5), pt2(n, n * 0.5), faint)
+            c.line(pt2(0.0, n), pt2(n, 0.0), ui.canvas.StrokeStyle { ink: th.border.with_alpha(0.6), width: 1.0 })
+            let pen = ui.canvas.StrokeStyle { ink: ink_c, width: 2.5, caps: ui.CAP_ROUND }
+            let steps: u64 = 96
+            let last = pt2(0.0, curve_y(p, -1.0, n))
+            for i in 1..steps + 1 {
+                let x = i.to_f32() / steps.to_f32() * 2.0 - 1.0
+                let next = pt2((x + 1.0) * 0.5 * n, curve_y(p, x, n))
+                c.line(last, next, pen)
+                last = next
+            }
+        }
+    }
+    hover_tip(mut v, "The curve: what comes out (up) for what goes in (across). The diagonal changes nothing.")
+}
+
+/// Where the curve is for `x` going in, in a picture `n` tall: scaled so the loudest that comes out
+/// fills it, as the level is evened out after.
+priv fn curve_y(p: dsp.DistortionParams, x: f32, n: f32) -> f32 {
+    let full = std.f32.max(std.f32.abs(dsp.distortion_curve(p, 1.0)), std.f32.abs(dsp.distortion_curve(p, -1.0)))
+    let y = if full > 0.0 { dsp.distortion_curve(p, x) / full } else { x }
+    std.f32.clamp((1.0 - y) * 0.5 * n, 1.0, n - 1.0)
+}
+
+priv fn pt2(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x, y } }
+
+// ---- Presets ------------------------------------------------------------------------------------
+
+/// The preset menu under the picker: Relay's, the user's, and saving; or the name being typed.
+pub fn preset_popup(s: State, t: Target, fx: proto.Effects, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let pop = s.sound.popup
+    if !(pop == .FxPresets || pop == .NamePreset || pop == .ConfirmDelete) { return }
+    let th = s.theme
+    let (sx, sy, _, sh) = sheet_rect(w, h)
+    let left = sx + picker_x(mut v, s, t)
+    let top = sy + 72.0 - 10.0
+    let max_h = std.f32.max(sy + sh - top - 12.0, 160.0)
+    v.stack("preset-menu", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        v.rect("away", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.Sound { m: .Open { popup: pop } })
+        v.col("place", ui.Box { pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let panel = v.style(ui.Style { radius: 10.0, bg: .Some(th.card), border_w: 1.0, border: .Some(th.border), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.45 })
+            v.col("panel", ui.Box { w: .Fixed(PRESET_MENU_W), h: .Hug, style: panel }) { mut v =>
+                if pop == .NamePreset { name_box(s, mut v) }
+                else if pop == .ConfirmDelete { delete_box(s, mut v) }
+                else { preset_items(s, fx, max_h, mut v) }
+            }
+        }
+    }
+}
+
+priv fn preset_items(s: State, fx: proto.Effects, max_h: f32, mut v: ui.View<Msg>) {
+    let th = s.theme
+    let current = if proto.find_preset(s.engine.presets, fx.preset) is .Some(p) { p.name.clone() } else { "" }
+    let own = std.num.max(s.engine.presets.len(), 1)
+    let rows: f32 = (proto.builtin_presets().len() + own + 2).to_f32() * 36.0 + 2.0 * 28.0 + 1.0 + 12.0
+    v.scroll("items", ui.Box { h: .Fixed(std.f32.min(rows, max_h)), pad: ui.Insets.all(6.0) }) { mut v =>
+        menu_title(mut v, "relay", "Relay's", th)
+        for p in proto.builtin_presets() { preset_row(s, p.name, proto.preset_about(p.name), p.name == current, false, mut v) }
+        menu_title(mut v, "yours", "Yours", th)
+        if s.engine.presets.is_empty() {
+            v.row("none", ui.Box { h: .Fixed(32.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v => say(mut v, "t", "None yet", E_TEXT, ui.FACE_REGULAR, th.faint) }
+        }
+        for p in s.engine.presets { preset_row(s, p.name, "", p.name == current, true, mut v) }
+        v.rect("rule", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(th.border) }) })
+        action_row(mut v, "save", "Save as a preset…", th.text, th, .Sound { m: .AskName { old: "" } })
+        hover_tip(mut v, "Saves the EQ, pitch, distortion and reverb under a name, to put on anything.")
+        action_row(mut v, "off", "Turn every effect off…", th.muted, th, .Sound { m: .Open { popup: .ConfirmReset } })
+    }
+}
+
+priv fn menu_title(mut v: ui.View<Msg>, key: str, text: str, th: Theme) {
+    v.row(key, ui.Box { h: .Fixed(28.0), align: .End, pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 5.0 } }) { mut v => say(mut v, "t", text, E_SMALL, ui.FACE_SEMIBOLD, th.faint) }
+}
+
+/// A preset to put on; the user's own can be renamed and deleted.
+priv fn preset_row(s: State, name: str, about: str, on: bool, own: bool, mut v: ui.View<Msg>) {
+    let th = s.theme
+    let st = v.style(ui.Style { radius: 7.0, bg: .Some(if on { tint(th.accent, 0.14) } else { ui.Color.clear() }), hover_bg: .Some(th.raised) })
+    v.row("p-${name}", ui.Box { h: .Fixed(36.0), align: .Center, gap: 4.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 4.0, bottom: 0.0 }, style: st }) { mut v =>
+        v.on_click(.Sound { m: .ApplyPreset { name: name.clone() } })
+        say_fit(mut v, "name", name, PRESET_MENU_W - (if own { 150.0 } else { 40.0 }), E_BODY, if on { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, if on { th.accent } else { th.text })
+        v.space()
+        if own {
+            small_button(mut v, "rename", "Rename", th, .Sound { m: .AskName { old: name.clone() } })
+            small_button(mut v, "delete", "Delete", th, .Sound { m: .AskDelete { name: name.clone() } })
+        }
+    }
+    if !about.is_empty() { hover_tip(mut v, about) }
+}
+
+priv fn action_row(mut v: ui.View<Msg>, key: str, label: str, color: ui.Color, th: Theme, move msg: Msg) {
+    let f = font(E_TEXT, ui.FACE_MEDIUM)
+    let st = v.style(ui.Style { font: f, color: .Some(color), hover_color: .Some(th.text), radius: 7.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(th.raised), pad: label_pad(36.0, E_TEXT, 12.0) })
+    v.button_box(key, label, .Fill, .Fixed(36.0), st, msg)
+}
+
+/// The name of the preset being saved or renamed.
+priv fn name_box(s: State, mut v: ui.View<Msg>) {
+    let th = s.theme
+    let renaming = !s.sound.preset_old.is_empty()
+    let key = FieldKey.PresetName
+    let text = field_text(s, key, "")
+    v.col("name", ui.Box { gap: 10.0, pad: ui.Insets.all(14.0) }) { mut v =>
+        say(mut v, "title", if renaming { "Rename \"${s.sound.preset_old}\"" } else { "Save as a preset" }, E_BODY, ui.FACE_SEMIBOLD, th.text)
+        v.stack("box", ui.Box { h: .Fixed(FIELD_H_NAME) }) { mut v =>
+            let st = v.style(ui.Style { font: font(E_BODY, ui.FACE_MEDIUM), color: .Some(th.text), caret_ink: .Some(th.text), radius: 7.0, bg: .Some(th.track), border_w: 1.5, border: .Some(th.accent), pad: ui.Insets.xy(10.0, 8.0) })
+            v.field("field", "Preset name", text, ui.FieldSpec { h: .Fill, style: st }, { move t => .Sound { m: .Type { key, text: t } } })
+            v.on_input({ move e =>
+                match e.kind {
+                    .Key { key: k, .. } => if k is .Enter { .Send(.Sound { m: .Commit { key } }) } else if k is .Escape { .Send(.Sound { m: .Open { popup: .NamePreset } }) } else { .Pass }
+                    _ => .Pass
+                }
+            })
+        }
+        let taken = !renaming && s.engine.presets.any({ p => std.text.ascii_lower_str(p.name) == std.text.ascii_lower_str(text.trim()) })
+        let theirs = proto.is_builtin_preset(text.trim())
+        if theirs { say(mut v, "note", "That is one of Relay's names.", E_SMALL, ui.FACE_REGULAR, th.warn) }
+        else if taken { say(mut v, "note", "Replaces your preset of that name.", E_SMALL, ui.FACE_REGULAR, th.muted) }
+        v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+            v.space()
+            big_button(mut v, "cancel", "Cancel", false, th, .Sound { m: .Open { popup: .NamePreset } })
+            big_button(mut v, "ok", if renaming { "Rename" } else { "Save" }, true, th, .Sound { m: .Commit { key } })
+        }
+    }
+}
+
+priv const FIELD_H_NAME: f32 = 38.0
+
+priv fn delete_box(s: State, mut v: ui.View<Msg>) {
+    let th = s.theme
+    v.col("delete", ui.Box { gap: 12.0, pad: ui.Insets.all(14.0) }) { mut v =>
+        say_fit(mut v, "title", "Delete \"${s.sound.preset_old}\"?", PRESET_MENU_W - 28.0, E_BODY, ui.FACE_SEMIBOLD, th.text)
+        v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+            v.space()
+            big_button(mut v, "keep", "Keep", false, th, .Sound { m: .Open { popup: .ConfirmDelete } })
+            big_button(mut v, "yes", "Delete", true, th, .Sound { m: .DeletePreset })
+        }
+    }
+    hover_tip(mut v, "What is on it keeps its effects.")
+}

@@ -19,7 +19,7 @@ pub fn main() -> u8 {
 pub struct Args { pub words: Vec<str> = [], pub options: Vec<(str, str)> = [] }
 
 /// Options that take a value; others are switches.
-priv fn valued(w: str) -> bool { w == "--seconds" || w == "--name" }
+priv fn valued(w: str) -> bool { w == "--seconds" || w == "--name" || w == "--to" }
 
 pub fn Args.parse(raw: [str]) -> Args {
     let a = Args {}
@@ -119,6 +119,7 @@ priv fn serve(a: Args, verb: str, mut s: Session) needs { win.Os, std.sys.Net, s
     if verb == "apps" || verb == "app" { return apps(a, mut s)? }
     if verb == "play" { return play(a, mut s)? }
     if verb == "send" { return send_json(a, mut s)? }
+    if verb == "preset" || verb == "presets" { return preset(a, mut s)? }
     if verb == "quit" {
         s.command(.Quit)
         if !s.wait_closed(10_000) { fail Failed { why: "Relay didn't stop within 10 seconds." } }
@@ -301,7 +302,9 @@ priv fn effects_now(e: proto.EngineState, t: Target) -> Option<proto.Effects> {
 priv fn effects(a: Args, mut s: Session, t: Target, name: str, fx: proto.Effects) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Failed } {
     let what = std.text.ascii_lower_str(a.word(3))
     if what.is_empty() || what == "show" || what == "get" { print_json(std.json.encode(fx)); return }
-    if what == "preset" || what == "presets" { return eq_preset(a, mut s, t, name)? }
+    if what == "preset" || what == "presets" { return effects_preset(a, mut s, t, name)? }
+    if what == "eq-preset" { return eq_preset(a, mut s, t, name)? }
+    if what == "save-preset" { return save_preset(mut s, t, name, a.rest(4))? }
     let want = if what == "set" {
         if a.words.len() < 5 { fail Failed { why: "Say what to set, like eq.2.gain_db=3.", code: 2 } }
         with_fields(fx, a.words[4..])?
@@ -316,7 +319,7 @@ priv fn effects(a: Args, mut s: Session, t: Target, name: str, fx: proto.Effects
         let text = try { std.sys.Fs.read_text(file)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fail Failed { why: "Couldn't read ${file}.", code: 2 } }
         effects_from(text)?
     } else {
-        fail Failed { why: "relayctl doesn't know effects \"${what}\". Say show, set, enable, disable, reset or load.", code: 2 }
+        fail Failed { why: "relayctl doesn't know effects \"${what}\". Say show, set, enable, disable, reset, load, preset, save-preset or eq-preset.", code: 2 }
     }
     let c = match t {
         .Strip { id } => proto.Command.SetStripEffects { id, effects: want.clone() }

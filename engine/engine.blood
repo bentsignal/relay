@@ -875,6 +875,7 @@ pub fn Engine.state(e: Engine) -> proto.EngineState needs { video.Os } {
         mic_setup: e.tuner.mic.clone()
         levels: e.tuner.levels.clone()
         app_volumes: e.app_volumes.clone()
+        presets: e.cfg.presets.clone()
     }
 }
 

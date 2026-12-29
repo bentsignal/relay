@@ -5,7 +5,7 @@
 namespace relayctl
 
 /// The parts of a chain that switch on and off, and what `reset` can put back.
-pub const PARTS: str = "eq, gate, compressor, limiter, denoise"
+pub const PARTS: str = "eq, gate, compressor, limiter, denoise, pitch, distortion, reverb"
 
 priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
 
@@ -99,6 +99,9 @@ pub fn switched(fx: proto.Effects, part: str, on: bool) -> proto.Effects fails {
     else if p == "compressor" || p == "comp" { f.compressor.enabled = on }
     else if p == "limiter" { f.limiter.enabled = on }
     else if p == "denoise" || p == "noise" { f.denoise = on }
+    else if p == "pitch" { f.pitch.enabled = on }
+    else if p == "distortion" || p == "drive" { f.distortion.enabled = on }
+    else if p == "reverb" { f.reverb.enabled = on }
     else if p.starts_with("eq.") { return with_fields(fx, ["${p}.enabled=${if on { "true" } else { "false" }}"])? }
     else { fail Failed { why: "\"${part}\" isn't a part of the effects. They are ${PARTS}, and EQ bands eq.0, eq.1 and on.", code: 2 } }
     f
@@ -115,6 +118,9 @@ pub fn reset(fx: proto.Effects, part: str) -> proto.Effects fails { Failed } {
     else if p == "compressor" || p == "comp" { f.compressor = fresh.compressor }
     else if p == "limiter" { f.limiter = fresh.limiter }
     else if p == "denoise" || p == "noise" { f.denoise = fresh.denoise }
+    else if p == "pitch" { f.pitch = fresh.pitch }
+    else if p == "distortion" || p == "drive" { f.distortion = fresh.distortion }
+    else if p == "reverb" { f.reverb = fresh.reverb }
     else { fail Failed { why: "\"${part}\" isn't a part of the effects. They are ${PARTS}, or all.", code: 2 } }
     f
 }

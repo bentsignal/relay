@@ -3,6 +3,6 @@
 Package {
     name: "mixer"
     caps: []
-    test_caps: [.Scheduler]
+    test_caps: [.Scheduler, .Clock, .Stdio]
     deps: [Dep { name: "dsp" }, Dep { name: "proto" }]
 }

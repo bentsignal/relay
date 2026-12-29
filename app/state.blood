@@ -15,7 +15,7 @@ pub fn Target.id(t: Target) -> u32 { match t { .Strip { id } | .Bus { id } => id
 @derive(Copy, Eq) pub enum Page { Mixer, Network, Settings, Builds }
 
 /// The parts of an effects chain that switch on and off.
-@derive(Copy, Eq) pub enum FxSwitch { Eq, Denoise, Gate, Compressor, Limiter }
+@derive(Copy, Eq) pub enum FxSwitch { Eq, Denoise, Gate, Compressor, Limiter, Pitch, Distortion, Reverb }
 
 /// `AddTo` is a group's `+`; `Apps` the programs playing on what a strip records.
 @derive(Eq) pub enum MenuKind { StripSource { id: u32 }, BusSink { id: u32 }, AddTo { group: Group }, ShareVideo { peer: str }, Apps { strip: u32 } }
@@ -281,6 +281,9 @@ pub fn State.on(mut s: State, p: Post, move m: Msg) needs { win.Os } {
                 .Gate => f.gate.enabled = !f.gate.enabled
                 .Compressor => f.compressor.enabled = !f.compressor.enabled
                 .Limiter => f.limiter.enabled = !f.limiter.enabled
+                .Pitch => f.pitch.enabled = !f.pitch.enabled
+                .Distortion => f.distortion.enabled = !f.distortion.enabled
+                .Reverb => f.reverb.enabled = !f.reverb.enabled
             }
             s.set_effects(p, target, f)
         }

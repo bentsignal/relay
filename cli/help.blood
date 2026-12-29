@@ -9,7 +9,8 @@ priv const INTRO: str = "relayctl changes the running Relay, as its window does.
   microphone (which apps such as Discord record from), or another computer.
   Routes connect them: an input is heard on every output it is routed to.
   Each input and output has a gain (-60 to +12 dB), a mute, and effects: noise suppression (inputs
-  only), a gate, an EQ and a compressor before the gain, and a limiter after it.
+  only), a gate, an EQ, a compressor, pitch, distortion and reverb before the gain, and a limiter
+  after it. A preset sets the EQ, pitch, distortion and reverb at once.
 
 Name an input or output by its id (3 or #3) or its name (any case; part of it, if only one has it).
 After a change relayctl waits for the engine to confirm it. It prints what the engine says, and
@@ -47,15 +48,26 @@ priv const OUTPUTS: str = "Outputs:
 priv const EFFECTS: str = "Effects (the same for inputs and outputs):
   relayctl input effects Mic                 the effects as JSON: the names to set are paths in it
   relayctl input effects Mic set eq.2.gain_db=3 eq.2.freq=2500 compressor.ratio=4 ...
-  relayctl input effects Mic enable|disable eq|denoise|gate|compressor|limiter|eq.N
-  relayctl input effects Mic reset [eq|denoise|gate|compressor|limiter|all]
+  relayctl input effects Mic enable|disable eq|denoise|gate|compressor|limiter|pitch|distortion|reverb|eq.N
+  relayctl input effects Mic reset [eq|denoise|gate|compressor|limiter|pitch|distortion|reverb|all]
   relayctl input effects Mic load fx.json    all of them from a file (missing fields take defaults)
-  relayctl input effects Mic preset [NAME]   the EQ presets, or sets one: Voice clarity, Warmer, ...
+  relayctl input effects Mic preset [NAME]   the presets, or puts one on: Clean voice, Cave, ...
+  relayctl input effects Mic save-preset NAME   saves its EQ, pitch, distortion and reverb as one
+  relayctl input effects Mic eq-preset [NAME]   the EQ presets, which change only the EQ: Warmer, ...
   EQ bands are numbered from 0, as in the JSON. A band has enabled, kind (Peak, LowShelf, HighShelf,
   LowPass, HighPass, Notch), freq (Hz), q and gain_db. The EQ is used only with eq_enabled; each other
   part has its own enabled. Units may be left off a name: eq.2.gain is eq.2.gain_db.
   gate: threshold_db, range_db, attack_ms, hold_ms, release_ms. compressor: threshold_db, ratio,
   knee_db, attack_ms, release_ms, makeup_db. limiter: ceiling_db, release_ms.
+  pitch: semitones, cents, accuracy (Low, Medium, High: smoother, but later).
+  distortion: drive_db, shape (0 round to 1 flat), bias (0 to 1), tone_hz, dry_db, wet_db.
+  reverb: dry_db, reverb_db, early_db, decay_s, predelay_ms, low_cut_hz, high_cut_hz.
+  Levels of -60 dB and under are silent.
+Presets (Relay's own, and yours):
+  relayctl preset [list] [--json]            the presets, and what is on them
+  relayctl preset apply input|output <which> <name>    relayctl preset apply output Speakers Hall
+  relayctl preset save input|output <which> <name>     saves one; yours of that name is replaced
+  relayctl preset rename <name> --to <new>   relayctl preset delete <name>   (yours only)
 "
 
 priv const TUNING: str = "Setting up a microphone, step by step as in the window (input = the microphone's):
@@ -103,7 +115,7 @@ priv const ANY: str = "Anything else:
   relayctl send '<Command JSON>'      any command the window can send (proto/proto.blood, enum Command):
       relayctl send '\"CheckForUpdates\"'
       relayctl send '{\"SetStripGain\":{\"id\":1,\"gain_db\":-6}}'
-  relayctl help [inputs|outputs|effects|mic|levels|apps|network|video|updates|all]
+  relayctl help [inputs|outputs|effects|presets|mic|levels|apps|network|video|updates|all]
 "
 
 priv const EXAMPLE: str = "Example: make the microphone quieter, cleaner and heard on Relay's microphone:
@@ -118,7 +130,7 @@ pub fn help(topic: str) -> Vec<str> {
     let t = std.text.ascii_lower_str(topic)
     let parts: Vec<str> = if t == "inputs" || t == "input" || t == "routes" { [INPUTS] }
         else if t == "outputs" || t == "output" { [OUTPUTS] }
-        else if t == "effects" || t == "fx" || t == "eq" { [EFFECTS] }
+        else if t == "effects" || t == "fx" || t == "eq" || t == "preset" || t == "presets" { [EFFECTS] }
         else if t == "mic" || t == "levels" || t == "level" || t == "volume" || t == "play" || t == "apps" { [TUNING] }
         else if t == "network" || t == "video" { [NETWORK] }
         else if t == "updates" || t == "update" || t == "builds" { [UPDATES] }

@@ -1,0 +1,183 @@
+/// Distortion: the sound pushed into a curve that rounds or cuts it off, with anti-aliasing from the
+/// curve's antiderivative, a DC blocker, and a tone filter after.
+namespace dsp
+
+priv const DIST_FADE: f32 = 480.0
+
+/// The curve at `u`: a blend of a rounded (tanh) and a flat (hard clip) curve.
+priv fn bend(u: f64, hard: f64) -> f64 {
+    let soft = std.f64.tanh(u)
+    let flat = std.f64.clamp(u, -1.0, 1.0)
+    soft + hard * (flat - soft)
+}
+
+/// Its antiderivative.
+priv fn bend_area(u: f64, hard: f64) -> f64 {
+    let a = std.f64.abs(u)
+    // ln cosh(u), without overflow.
+    let soft = a + std.f64.log1p(std.f64.exp(-2.0 * a)) - 0.6931471805599453
+    let flat = if a <= 1.0 { 0.5 * u * u } else { a - 0.5 }
+    soft + hard * (flat - soft)
+}
+
+/// What comes out for `x` coming in, as the editor draws it: drive, curve, bias and the level
+/// that keeps a voice about as loud as it went in, without the tone filter or the dry part.
+pub fn distortion_curve(p: DistortionParams, x: f32) -> f32 {
+    let drive = db_to_gain(std.f32.clamp(p.drive_db, 0.0, 48.0)).to_f64()
+    let hard = std.f32.clamp(p.shape, 0.0, 1.0).to_f64()
+    let bias = std.f32.clamp(p.bias, 0.0, 1.0).to_f64() * 0.5
+    ((bend(drive * x.to_f64() + bias, hard) - bend(bias, hard)) * norm(drive, hard)).to_f32()
+}
+
+/// Brings a voice peaking at about -10 dB out about as loud as it went in.
+priv fn norm(drive: f64, hard: f64) -> f64 {
+    let at: f64 = 0.3
+    let out = bend(drive * at, hard)
+    if out <= 0.0 { 1.0 } else { std.f64.min(at / out, 1.0) }
+}
+
+pub struct Distortion {
+    priv params: DistortionParams
+    priv rate: f32
+    priv drive: f64 = 1.0
+    priv hard: f64 = 0.0
+    priv bias: f64 = 0.0
+    // Drive, shape, bias and tone glide to what was set over about 10 ms, as a jump would click.
+    priv drive_db: f32 = 0.0
+    priv tone_oct: f32 = 13.0
+    priv drive_t: f32 = 0.0
+    priv hard_t: f64 = 0.0
+    priv bias_t: f64 = 0.0
+    priv tone_t: f32 = 13.0
+    priv gliding: bool = false
+    priv offset: f64 = 0.0
+    priv norm: f64 = 1.0
+    priv prev_l: f64 = 0.0
+    priv prev_r: f64 = 0.0
+    priv area_l: f64 = 0.0
+    priv area_r: f64 = 0.0
+    priv dc_xl: f32 = 0.0
+    priv dc_yl: f32 = 0.0
+    priv dc_xr: f32 = 0.0
+    priv dc_yr: f32 = 0.0
+    priv tone: Biquad = Biquad {}
+    priv z1l: f32 = 0.0
+    priv z2l: f32 = 0.0
+    priv z1r: f32 = 0.0
+    priv z2r: f32 = 0.0
+    priv g_dry: f32 = 0.0
+    priv g_wet: f32 = 1.0
+    priv on: f32 = 0.0
+}
+
+pub fn Distortion.new(rate: f32) -> Distortion {
+    let d = Distortion { params: DistortionParams {}, rate }
+    d.set_params(DistortionParams {})
+    d
+}
+
+pub fn Distortion.set_params(mut d: Distortion, p: DistortionParams) {
+    d.params = p
+    d.drive_t = std.f32.clamp(p.drive_db, 0.0, 48.0)
+    d.hard_t = std.f32.clamp(p.shape, 0.0, 1.0).to_f64()
+    d.bias_t = std.f32.clamp(p.bias, 0.0, 1.0).to_f64() * 0.5
+    d.tone_t = std.f32.log2(std.f32.clamp(p.tone_hz, 500.0, d.rate * 0.45))
+    d.gliding = true
+    // Silent, it can jump.
+    if d.on <= 0.0 {
+        d.drive_db = d.drive_t
+        d.hard = d.hard_t
+        d.bias = d.bias_t
+        d.tone_oct = d.tone_t
+        d.gliding = false
+    }
+    d.derive()
+}
+
+priv fn Distortion.derive(mut d: Distortion) {
+    d.drive = db_to_gain(d.drive_db).to_f64()
+    d.offset = bend(d.bias, d.hard)
+    d.norm = norm(d.drive, d.hard)
+    d.tone.coeffs = BiquadCoeffs.design(.LowPass, std.f32.exp2(d.tone_oct), 0.707, 0.0, d.rate)
+}
+
+/// One sample's step toward the settings; the anti-aliasing's last area is redone for a new shape.
+priv fn Distortion.glide(mut d: Distortion) {
+    d.drive_db += std.f32.clamp(d.drive_t - d.drive_db, -0.1, 0.1)
+    d.hard += std.f64.clamp(d.hard_t - d.hard, -0.002, 0.002)
+    d.bias += std.f64.clamp(d.bias_t - d.bias, -0.001, 0.001)
+    d.tone_oct += std.f32.clamp(d.tone_t - d.tone_oct, -0.01, 0.01)
+    d.gliding = d.drive_db != d.drive_t || d.hard != d.hard_t || d.bias != d.bias_t || d.tone_oct != d.tone_t
+    d.derive()
+    d.area_l = bend_area(d.prev_l, d.hard)
+    d.area_r = bend_area(d.prev_r, d.hard)
+}
+
+pub fn Distortion.is_active(d: Distortion) -> bool { d.params.enabled || d.on > 0.0 }
+
+/// The curve, anti-aliased: the average of the curve between this sample and the last.
+priv fn Distortion.shape(d: Distortion, u: f64, prev: f64, prev_area: f64) -> (f64, f64) {
+    let area = bend_area(u, d.hard)
+    let du = u - prev
+    let y = if std.f64.abs(du) > 1e-6 { (area - prev_area) / du } else { bend(0.5 * (u + prev), d.hard) }
+    (y, area)
+}
+
+pub fn Distortion.process(mut d: Distortion, mut left: [f32], mut right: [f32]) {
+    if !d.params.enabled && d.on <= 0.0 { return }
+    if d.params.enabled && d.on <= 0.0 {
+        d.prev_l = d.bias
+        d.prev_r = d.bias
+        d.area_l = bend_area(d.bias, d.hard)
+        d.area_r = d.area_l
+        d.dc_xl = 0.0
+        d.dc_yl = 0.0
+        d.dc_xr = 0.0
+        d.dc_yr = 0.0
+        d.z1l = 0.0
+        d.z2l = 0.0
+        d.z1r = 0.0
+        d.z2r = 0.0
+    }
+    let dry_t = level_gain(d.params.dry_db)
+    let wet_t = level_gain(d.params.wet_db)
+    let on_t: f32 = if d.params.enabled { 1.0 } else { 0.0 }
+    let step = 1.0 / DIST_FADE
+    for i in 0..left.len() {
+        if d.gliding { d.glide() }
+        let c = d.tone.coeffs
+        let xl = left[i]
+        let xr = right[i]
+        let ul = d.drive * xl.to_f64() + d.bias
+        let ur = d.drive * xr.to_f64() + d.bias
+        let (yl, al) = d.shape(ul, d.prev_l, d.area_l)
+        let (yr, ar) = d.shape(ur, d.prev_r, d.area_r)
+        d.prev_l = ul
+        d.prev_r = ur
+        d.area_l = al
+        d.area_r = ar
+        let vl = ((yl - d.offset) * d.norm).to_f32()
+        let vr = ((yr - d.offset) * d.norm).to_f32()
+        // A DC blocker at about 10 Hz: the bias leaves some.
+        d.dc_yl = vl - d.dc_xl + 0.9987 * d.dc_yl
+        d.dc_xl = vl
+        d.dc_yr = vr - d.dc_xr + 0.9987 * d.dc_yr
+        d.dc_xr = vr
+        // The tone filter, a biquad in transposed direct form II.
+        let tl = c.b0 * d.dc_yl + d.z1l
+        d.z1l = c.b1 * d.dc_yl - c.a1 * tl + d.z2l
+        d.z2l = c.b2 * d.dc_yl - c.a2 * tl
+        let tr = c.b0 * d.dc_yr + d.z1r
+        d.z1r = c.b1 * d.dc_yr - c.a1 * tr + d.z2r
+        d.z2r = c.b2 * d.dc_yr - c.a2 * tr
+        d.g_dry += std.f32.clamp(dry_t - d.g_dry, 0.0 - step, step)
+        d.g_wet += std.f32.clamp(wet_t - d.g_wet, 0.0 - step, step)
+        d.on += std.f32.clamp(on_t - d.on, 0.0 - step, step)
+        left[i] = xl + d.on * (d.g_dry * xl + d.g_wet * tl - xl)
+        right[i] = xr + d.on * (d.g_dry * xr + d.g_wet * tr - xr)
+    }
+    d.z1l = flush(d.z1l)
+    d.z2l = flush(d.z2l)
+    d.z1r = flush(d.z1r)
+    d.z2r = flush(d.z2r)
+}

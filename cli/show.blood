@@ -48,6 +48,12 @@ priv fn bus_name(e: proto.EngineState, id: u32) -> str {
 }
 
 /// What effects are on, as `eq, compressor`.
+/// ", preset Cave (edited)", or "".
+priv fn on_preset(e: proto.EngineState, fx: proto.Effects) -> str {
+    let label = proto.preset_label(e.presets, fx)
+    if label.is_empty() { "" } else { ", preset ${label}" }
+}
+
 pub fn effects_on(fx: proto.Effects) -> str {
     let on: Vec<str> = []
     if fx.eq_enabled { on.push("eq") }
@@ -55,6 +61,9 @@ pub fn effects_on(fx: proto.Effects) -> str {
     if fx.gate.enabled { on.push("gate") }
     if fx.compressor.enabled { on.push("compressor") }
     if fx.limiter.enabled { on.push("limiter") }
+    if fx.pitch.enabled { on.push("pitch") }
+    if fx.distortion.enabled { on.push("distortion") }
+    if fx.reverb.enabled { on.push("reverb") }
     if on.is_empty() { "none" } else { std.text.join(on, ", ") }
 }
 
@@ -63,7 +72,7 @@ pub fn strip_lines(e: proto.EngineState) -> Vec<str> {
     for x in e.mixer.strips {
         let to: Vec<str> = [bus_name(e, b) for b in x.routes]
         out.push("  ${x.id}  \"${x.name}\"  ${source_text(x.source, e)}")
-        out.push("      ${db_text(x.gain_db)}${if x.mute { ", muted" } else { "" }}, to: ${if to.is_empty() { "nothing" } else { std.text.join(to, ", ") }}, effects: ${effects_on(x.effects)}, ${status_text(x.status)}")
+        out.push("      ${db_text(x.gain_db)}${if x.mute { ", muted" } else { "" }}, to: ${if to.is_empty() { "nothing" } else { std.text.join(to, ", ") }}, effects: ${effects_on(x.effects)}${on_preset(e, x.effects)}, ${status_text(x.status)}")
     }
     if out.is_empty() { out.push("  none") }
     out
@@ -73,7 +82,7 @@ pub fn bus_lines(e: proto.EngineState) -> Vec<str> {
     let out: Vec<str> = []
     for b in e.mixer.buses {
         out.push("  ${b.id}  \"${b.name}\"  ${sink_text(b.sink, e)}")
-        out.push("      ${db_text(b.gain_db)}${if b.mute { ", muted" } else { "" }}, effects: ${effects_on(b.effects)}, ${status_text(b.status)}")
+        out.push("      ${db_text(b.gain_db)}${if b.mute { ", muted" } else { "" }}, effects: ${effects_on(b.effects)}${on_preset(e, b.effects)}, ${status_text(b.status)}")
     }
     if out.is_empty() { out.push("  none") }
     out

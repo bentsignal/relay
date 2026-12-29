@@ -12,14 +12,23 @@ pub fn EqBand.is_neutral(b: EqBand) -> bool {
     !b.enabled || (b.kind is .Peak | .LowShelf | .HighShelf && std.f32.abs(b.gain_db) < 0.01)
 }
 
-/// Realtime EQ processor. `set_bands` recomputes coefficients without resetting filter state, so
-/// parameter drags don't click.
+/// Samples over which the EQ crossfades from its old sound to its new one.
+pub const EQ_FADE: u32 = 480
+
+/// Realtime EQ processor. A new curve, or switching it on or off, crossfades from what it was over
+/// `EQ_FADE` samples, so presets switch without a click; changes during a fade (a drag) go straight in.
 pub struct Equalizer {
     priv sample_rate: f32
     priv bands: [EqBand; 8]
     priv filters: [Biquad; 8]
     priv active: [bool; 8]
     priv count: u64 = 0
+    priv on: bool = true
+    priv old: [Biquad; 8]
+    priv old_active: [bool; 8]
+    priv old_count: u64 = 0
+    priv old_on: bool = true
+    priv fade: u32 = 0
 }
 
 pub fn Equalizer.new(sample_rate: f32) -> Equalizer {
@@ -28,11 +37,36 @@ pub fn Equalizer.new(sample_rate: f32) -> Equalizer {
         bands: [EqBand {}; 8]
         filters: [Biquad {}; 8]
         active: [false; 8]
+        old: [Biquad {}; 8]
+        old_active: [false; 8]
     }
 }
 
+/// Keeps what plays now as the old sound, to fade from.
+priv fn Equalizer.begin_fade(mut e: Equalizer) {
+    if e.fade > 0 { return }
+    for i in 0..MAX_EQ_BANDS { e.old[i] = e.filters[i]; e.old_active[i] = e.active[i] }
+    e.old_count = e.count
+    e.old_on = e.on
+    e.fade = EQ_FADE
+}
+
+/// Switches the EQ on or off, with a crossfade.
+pub fn Equalizer.set_enabled(mut e: Equalizer, on: bool) {
+    if on == e.on { return }
+    e.begin_fade()
+    // What the filters held when it was last on is stale.
+    if on { for i in 0..MAX_EQ_BANDS { e.filters[i].reset() } }
+    e.on = on
+}
+
 pub fn Equalizer.set_bands(mut e: Equalizer, bands: [EqBand]) {
-    e.count = std.num.min(bands.len(), MAX_EQ_BANDS)
+    let n = std.num.min(bands.len(), MAX_EQ_BANDS)
+    let same = n == e.count
+    for i in 0..n { if e.bands[i] != bands[i] || e.active[i] == bands[i].is_neutral() { same = false } }
+    if same { return }
+    if e.on { e.begin_fade() }
+    e.count = n
     for i in 0..MAX_EQ_BANDS {
         if i < e.count {
             let b = bands[i]
@@ -57,8 +91,26 @@ pub fn Equalizer.is_bypassed(e: Equalizer) -> bool {
 }
 
 pub fn Equalizer.process(mut e: Equalizer, mut left: [f32], mut right: [f32]) {
-    for i in 0..e.count {
-        if e.active[i] { e.filters[i].process(mut left, mut right) }
+    if e.fade > 0 { e.crossfade(mut left, mut right) }
+    else if e.on {
+        for i in 0..e.count {
+            if e.active[i] { e.filters[i].process(mut left, mut right) }
+        }
+    }
+}
+
+/// The old and new sound side by side, sample by sample, while a fade lasts.
+priv fn Equalizer.crossfade(mut e: Equalizer, mut left: [f32], mut right: [f32]) {
+    let n = std.num.min(left.len(), right.len())
+    for k in 0..n {
+        let (xl, xr) = (left[k], right[k])
+        let (al, ar) = (xl, xr)
+        if e.old_on { for i in 0..e.old_count { if e.old_active[i] { let (yl, yr) = e.old[i].tick(al, ar); al = yl; ar = yr } } }
+        let (bl, br) = (xl, xr)
+        if e.on { for i in 0..e.count { if e.active[i] { let (yl, yr) = e.filters[i].tick(bl, br); bl = yl; br = yr } } }
+        let g: f32 = if e.fade > 0 { e.fade -= 1; e.fade.to_f32() / EQ_FADE.to_f32() } else { 0.0 }
+        left[k] = bl + (al - bl) * g
+        right[k] = br + (ar - br) * g
     }
 }
 

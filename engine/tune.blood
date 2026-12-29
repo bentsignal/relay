@@ -134,6 +134,7 @@ pub fn Engine.tune_command(mut e: Engine, cmd: proto.Command) needs { video.Os, 
         }
         .PlayFile { bus, path } => e.play_file(bus, path)
         .SetEqPreset { part, preset } => e.set_preset(part, preset)
+        .ApplyPreset { .. } | .SavePreset { .. } | .RenamePreset { .. } | .DeletePreset { .. } => e.preset_command(cmd)
         _ => return
     }
     e.dirty = true

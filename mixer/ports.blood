@@ -112,38 +112,59 @@ impl Processor for NoProcessor {
 /// Per-strip and per-bus effect processors.
 pub struct EffectsRt {
     priv eq: dsp.Equalizer
-    priv eq_on: bool = false
     priv gate: dsp.Gate
     priv comp: dsp.Compressor
     priv limiter: dsp.Limiter
+    priv pitch: dsp.PitchShifter
+    priv distortion: dsp.Distortion
+    priv reverb: dsp.Reverb
 }
 
+/// Effects with their buffers, made on the control thread.
 pub fn EffectsRt.new(effects: proto.Effects) -> EffectsRt {
     let rate = dsp.ENGINE_RATE.to_f32()
-    let e = EffectsRt {
+    let e = EffectsRt.idle()
+    e.pitch = dsp.PitchShifter.new(rate)
+    e.reverb = dsp.Reverb.new(rate)
+    e.apply(effects)
+    e
+}
+
+/// Effects for a slot nothing uses: no buffers, so the pitch shifter and reverb pass sound through.
+pub fn EffectsRt.idle() -> EffectsRt {
+    let rate = dsp.ENGINE_RATE.to_f32()
+    EffectsRt {
         eq: dsp.Equalizer.new(rate)
         gate: dsp.Gate.new(rate)
         comp: dsp.Compressor.new(rate)
         limiter: dsp.Limiter.new(rate)
+        pitch: dsp.PitchShifter.empty(rate)
+        distortion: dsp.Distortion.new(rate)
+        reverb: dsp.Reverb.empty(rate)
     }
-    e.apply(effects)
-    e
 }
 
 /// Takes new settings without resetting filter state.
 pub fn EffectsRt.apply(mut e: EffectsRt, fx: proto.Effects) {
     e.eq.set_bands(fx.eq)
-    e.eq_on = fx.eq_enabled
+    e.eq.set_enabled(fx.eq_enabled)
     e.gate.set_params(fx.gate)
     e.comp.set_params(fx.compressor)
     e.limiter.set_params(fx.limiter)
+    e.pitch.set_params(fx.pitch)
+    e.distortion.set_params(fx.distortion)
+    e.reverb.set_params(fx.reverb)
 }
 
-/// The gate, EQ and compressor, on the sound as it comes in, before the gain.
+/// Everything but the limiter, on the sound as it comes in, before the gain: the gate, EQ and
+/// compressor clean it up, then pitch, distortion and reverb shape it.
 pub fn EffectsRt.process(mut e: EffectsRt, mut l: [f32], mut r: [f32]) {
     e.gate.process(mut l, mut r)
-    if e.eq_on { e.eq.process(mut l, mut r) }
+    e.eq.process(mut l, mut r)
     e.comp.process(mut l, mut r)
+    e.pitch.process(mut l, mut r)
+    e.distortion.process(mut l, mut r)
+    e.reverb.process(mut l, mut r)
 }
 
 /// The limiter, last, after the gain: its ceiling is what leaves the strip or bus.

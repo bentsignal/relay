@@ -1,0 +1,91 @@
+/// Effect presets: putting one on an input or output, and saving, renaming and deleting the user's.
+namespace engine
+
+/// The effects of a strip or bus.
+priv fn Engine.effects_of(e: Engine, part: proto.Part) -> Option<proto.Effects> {
+    match part {
+        .Strip { id } => match e.strip_at(id) { .Some(i) => .Some(e.cfg.mixer.strips[i].effects.clone()), .None => .None }
+        .Bus { id } => match e.bus_at(id) { .Some(i) => .Some(e.cfg.mixer.buses[i].effects.clone()), .None => .None }
+    }
+}
+
+priv fn Engine.set_effects_of(mut e: Engine, part: proto.Part, fx: proto.Effects) needs { video.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
+    match part {
+        .Strip { id } => e.handle(.SetStripEffects { id, effects: fx.clone() })
+        .Bus { id } => e.handle(.SetBusEffects { id, effects: fx.clone() })
+    }
+}
+
+/// Every strip and bus on preset `name`.
+priv fn Engine.on_preset(e: Engine, name: str) -> Vec<proto.Part> {
+    let parts: Vec<proto.Part> = []
+    for s in e.cfg.mixer.strips { if s.effects.preset == name { parts.push(.Strip { id: s.id }) } }
+    for b in e.cfg.mixer.buses { if b.effects.preset == name { parts.push(.Bus { id: b.id }) } }
+    parts
+}
+
+priv fn Engine.own_preset(e: Engine, name: str) -> Option<u64> {
+    for i in 0..e.cfg.presets.len() { if e.cfg.presets[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Changes what is on preset `name` to `to`, keeping its effects.
+priv fn Engine.relabel(mut e: Engine, name: str, to: str) needs { video.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
+    for part in e.on_preset(name) {
+        if e.effects_of(part) is .Some(fx) {
+            let f = fx.clone()
+            f.preset = to.clone()
+            e.set_effects_of(part, f)
+        }
+    }
+}
+
+pub fn Engine.preset_command(mut e: Engine, cmd: proto.Command) needs { video.Os, win.Opened, std.Unsafe, std.sys.Fs, std.Log } {
+    match cmd {
+        .ApplyPreset { part, preset } => {
+            let .Some(p) = proto.find_preset(e.cfg.presets, preset) else {
+                e.notice("There is no preset called ${preset}.", true)
+                return
+            }
+            let .Some(fx) = e.effects_of(part) else { return }
+            e.set_effects_of(part, p.put_on(fx))
+        }
+        .SavePreset { part, name } => {
+            let n = name.trim().clone()
+            if n.is_empty() { return }
+            if proto.is_builtin_preset(n) {
+                e.notice("${n} is one of Relay's presets. Save yours under another name.", true)
+                return
+            }
+            let .Some(fx) = e.effects_of(part) else { return }
+            let p = proto.Preset.of(n, fx)
+            match e.own_preset(n) {
+                .Some(i) => e.cfg.presets[i] = p
+                .None => e.cfg.presets.push(p)
+            }
+            let f = fx.clone()
+            f.preset = n.clone()
+            e.set_effects_of(part, f)
+            e.save_due = true
+        }
+        .RenamePreset { name, to } => {
+            let n = to.trim().clone()
+            let .Some(i) = e.own_preset(name) else { return }
+            if n.is_empty() || n == name { return }
+            if proto.find_preset(e.cfg.presets, n).is_some() && std.text.ascii_lower_str(n) != std.text.ascii_lower_str(name) {
+                e.notice("There is already a preset called ${n}.", true)
+                return
+            }
+            e.cfg.presets[i].name = n.clone()
+            e.relabel(name, n)
+            e.save_due = true
+        }
+        .DeletePreset { name } => {
+            let .Some(_) = e.own_preset(name) else { return }
+            e.cfg.presets.retain { p => p.name != name }
+            e.relabel(name, "")
+            e.save_due = true
+        }
+        _ => {}
+    }
+}

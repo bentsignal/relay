@@ -262,13 +262,13 @@ pub linear struct GraphHandle<D> {
 
 /// An empty slot: a removed strip with nothing to read.
 priv fn idle_strip<D: ?Discard>(slot: u64) -> StripRt<D> {
-    let s = StripRt.new<D>(slot, .Silence, 0.0, false, 0, EffectsRt.new(proto.Effects {}), .None)
+    let s = StripRt.new<D>(slot, .Silence, 0.0, false, 0, EffectsRt.idle(), .None)
     s.live = false
     s
 }
 
 priv fn idle_bus(slot: u64) -> BusRt {
-    let b = BusRt.new(slot, .Discard, 0.0, false, EffectsRt.new(proto.Effects {}))
+    let b = BusRt.new(slot, .Discard, 0.0, false, EffectsRt.idle())
     b.live = false
     b
 }

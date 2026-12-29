@@ -1,0 +1,120 @@
+/// Effect presets from the command line: listing them, putting one on an input or output, and saving,
+/// renaming and deleting the user's own.
+namespace relayctl
+
+priv fn part_of_target(t: Target) -> proto.Part { match t { .Strip { id } => .Strip { id }, .Bus { id } => .Bus { id } } }
+
+/// What `relayctl preset list` prints.
+pub fn preset_lines(e: proto.EngineState) -> Vec<str> {
+    let out: Vec<str> = ["Relay's presets:"]
+    for p in proto.builtin_presets() { out.push("  ${p.name}: ${proto.preset_about(p.name)}") }
+    out.push(if e.presets.is_empty() { "Yours: none yet. Save one with relayctl preset save input|output <which> <name>." } else { "Yours:" })
+    for p in e.presets { out.push("  ${p.name}") }
+    let on: Vec<str> = []
+    for x in e.mixer.strips {
+        let label = proto.preset_label(e.presets, x.effects)
+        if !label.is_empty() { on.push("  input ${x.id} \"${x.name}\": ${label}") }
+    }
+    for b in e.mixer.buses {
+        let label = proto.preset_label(e.presets, b.effects)
+        if !label.is_empty() { on.push("  output ${b.id} \"${b.name}\": ${label}") }
+    }
+    if !on.is_empty() {
+        out.push("On them now:")
+        for l in on { out.push(l.clone()) }
+    }
+    out
+}
+
+/// The preset the user means by `typed`, any case, or part of its name.
+priv fn find_preset_named(e: proto.EngineState, typed: str) -> proto.Preset fails { Failed } {
+    let all = proto.all_presets(e.presets)
+    let names: Vec<str> = [p.name.clone() for p in all]
+    all[pick(typed, [], [], names, "preset")?].clone()
+}
+
+/// Puts preset `typed` on `t`, called `label`.
+pub fn apply_preset(mut s: Session, t: Target, label: str, typed: str) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let p = find_preset_named(s.state, typed)?
+    let name = p.name.clone()
+    s.change(.ApplyPreset { part: part_of_target(t), preset: name.clone() }, "the preset was put on", { n => match effects_now(n, t) { .Some(fx) => fx.preset == name && p.matches(fx), .None => false } })?
+    let about = proto.preset_about(name)
+    out_line("\"${label}\" is on \"${name}\"${if about.is_empty() { "." } else { ": ${about}" }}")
+}
+
+/// Saves the EQ, pitch, distortion and reverb of `t` as preset `name`.
+pub fn save_preset(mut s: Session, t: Target, label: str, name: str) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let n = name.trim().clone()
+    if n.is_empty() { fail Failed { why: "Say the preset's name.", code: 2 } }
+    if proto.is_builtin_preset(n) { fail Failed { why: "\"${n}\" is one of Relay's presets. Save yours under another name.", code: 2 } }
+    s.change(.SavePreset { part: part_of_target(t), name: n.clone() }, "the preset was saved", { e => e.presets.any({ p => p.name == n }) && (effects_now(e, t) is .Some(fx) && fx.preset == n) })?
+    out_line("Saved the EQ, pitch, distortion and reverb of \"${label}\" as \"${n}\".")
+}
+
+/// `preset [list] | apply|save input|output <which> <name> | rename <name> --to <new> | delete <name>`.
+pub fn preset(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let what = std.text.ascii_lower_str(a.word(1))
+    let e = s.state
+    if what.is_empty() || what == "list" || what == "show" {
+        if a.has("--json") { out_line(std.json.format_pretty(std.json.encode(proto.all_presets(e.presets))) ?? "") } else { for l in preset_lines(e) { out_line(l) } }
+        return
+    }
+    if what == "apply" || what == "save" || what == "use" {
+        let kind = std.text.ascii_lower_str(a.word(2))
+        let which = a.word(3)
+        if which.is_empty() { fail Failed { why: "Say input or output, which one, and the preset: relayctl preset ${what} input Mic Cave.", code: 2 } }
+        let (t, label): (Target, str) = if kind == "input" || kind == "strip" {
+            let x = find_strip(e, which)?
+            (.Strip { id: x.id }, x.name.clone())
+        } else if kind == "output" || kind == "bus" {
+            let b = find_bus(e, which)?
+            (.Bus { id: b.id }, b.name.clone())
+        } else {
+            fail Failed { why: "Say input or output before which one: relayctl preset ${what} input Mic Cave.", code: 2 }
+        }
+        let name = a.rest(4)
+        if name.trim().is_empty() { fail Failed { why: "Say the preset's name.", code: 2 } }
+        if what == "save" { return save_preset(mut s, t, label, name)? }
+        return apply_preset(mut s, t, label, name)?
+    }
+    if what == "rename" {
+        let p = find_own(e, a.rest(2))?
+        let to = (a.option("--to") ?? "").trim().clone()
+        if to.is_empty() { fail Failed { why: "Say the new name with --to: relayctl preset rename \"${p.name}\" --to \"New name\".", code: 2 } }
+        let old = p.name.clone()
+        s.change(.RenamePreset { name: old.clone(), to: to.clone() }, "the preset was renamed", { n => n.presets.any({ x => x.name == to }) })?
+        out_line("\"${old}\" is now \"${to}\".")
+        return
+    }
+    if what == "delete" || what == "remove" {
+        let p = find_own(e, a.rest(2))?
+        let old = p.name.clone()
+        s.change(.DeletePreset { name: old.clone() }, "the preset was deleted", { n => !n.presets.any({ x => x.name == old }) })?
+        out_line("Deleted \"${old}\". What was on it keeps its effects.")
+        return
+    }
+    fail Failed { why: "relayctl preset doesn't know \"${what}\". Say list, apply, save, rename or delete.", code: 2 }
+}
+
+/// One of the user's presets; Relay's can't be renamed or deleted.
+priv fn find_own(e: proto.EngineState, typed: str) -> proto.Preset fails { Failed } {
+    if proto.is_builtin_preset(typed.trim()) { fail Failed { why: "\"${typed.trim()}\" is one of Relay's presets; only your own can be renamed or deleted.", code: 2 } }
+    let names: Vec<str> = [p.name.clone() for p in e.presets]
+    e.presets[pick(typed, [], [], names, "preset of yours")?].clone()
+}
+
+/// `effects <target> preset [NAME]`: the presets, or puts one on. A name only the EQ presets have sets the EQ.
+pub fn effects_preset(a: Args, mut s: Session, t: Target, label: str) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let typed = a.rest(4)
+    if typed.trim().is_empty() {
+        for l in preset_lines(s.state) { out_line(l) }
+        out_line("EQ presets, which change only the EQ (effects <which> eq-preset <name>):")
+        for n in dsp.eq_preset_names() { out_line("  ${n}: ${dsp.eq_preset_about(n)}") }
+        return
+    }
+    if proto.find_preset(s.state.presets, typed).is_none() {
+        let low = std.text.ascii_lower_str(typed.trim())
+        if dsp.eq_preset_names().any({ n => std.text.ascii_lower_str(n) == low }) { return eq_preset(a, mut s, t, label)? }
+    }
+    apply_preset(mut s, t, label, typed)?
+}
