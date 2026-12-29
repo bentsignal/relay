@@ -42,57 +42,82 @@ pub fn nearest_band(bands: [dsp.EqBand], x: f32, y: f32, w: f32, h: f32, reach: 
 }
 
 pub fn fx_active(fx: proto.Effects) -> bool {
-    fx.eq_enabled || fx.gate.enabled || fx.compressor.enabled || fx.limiter.enabled || fx.denoise
+    fx.eq_enabled || fx.gate.enabled || fx.compressor.enabled || fx.limiter.enabled || fx.denoise || fx.pitch.enabled || fx.distortion.enabled || fx.reverb.enabled
 }
 
 // ---- The effects, in the order sound goes through them -------------------------------------------
 
 /// One effect in the editor's list.
-@derive(Copy, Eq) pub enum FxPart { Denoise, Gate, Eq, Compressor, Limiter }
+@derive(Copy, Eq) pub enum FxPart { Denoise, Gate, Eq, Compressor, Pitch, Distortion, Reverb, Limiter }
 
 /// The effects a strip or bus has, in signal order. Buses have no gate or noise suppression.
 pub fn parts_of(t: Target) -> Vec<FxPart> {
-    if t is .Strip { .. } { [.Denoise, .Gate, .Eq, .Compressor, .Limiter] } else { [.Eq, .Compressor, .Limiter] }
+    if t is .Strip { .. } { [.Denoise, .Gate, .Eq, .Compressor, .Pitch, .Distortion, .Reverb, .Limiter] } else { [.Eq, .Compressor, .Pitch, .Distortion, .Reverb, .Limiter] }
 }
 
 pub fn part_name(p: FxPart) -> str {
-    match p { .Denoise => "Noise suppression", .Gate => "Gate", .Eq => "EQ", .Compressor => "Compressor", .Limiter => "Limiter" }
+    match p { .Denoise => "Noise suppression", .Gate => "Gate", .Eq => "EQ", .Compressor => "Compressor", .Pitch => "Pitch", .Distortion => "Distortion", .Reverb => "Reverb", .Limiter => "Limiter" }
 }
 
-/// What it does, in one line.
+/// What it does, for its tooltip.
 pub fn part_line(p: FxPart) -> str {
     match p {
-        .Denoise => "Removes steady background noise, like fans and hum, from a voice."
+        .Denoise => "Removes steady background noise, like fans and hum, from a voice. Made for voices: music can come out watery."
         .Gate => "Turns the sound down while nobody is talking."
-        .Eq => "Makes some pitches louder or quieter: less rumble, clearer voice."
+        .Eq => "Makes some pitches louder or quieter: less rumble, a clearer voice."
         .Compressor => "Evens out loud and quiet moments."
-        .Limiter => "Stops anything from going over a set level."
+        .Pitch => "Makes a voice higher or lower."
+        .Distortion => "Pushes the sound into a curve that rounds or cuts it off: warm, rough or crunchy."
+        .Reverb => "Puts the sound in a room, from a small one to a cave."
+        .Limiter => "Comes after the fader, last: nothing goes over its ceiling."
     }
 }
 
-/// More about it, for the top of its settings.
-pub fn part_about(p: FxPart) -> str {
-    match p {
-        .Denoise => "It works first, before everything else, and is made for voices. Music and game sound can come out watery through it, so use it on microphones."
-        .Gate => "When the sound falls under the threshold, the gate turns it down by its range, so the room and keyboard aren't heard between words. It opens again the moment you speak."
-        .Eq => "Drag a point on the curve, or type the numbers below. The presets are good places to start; Reset EQ puts every band back to flat."
-        .Compressor => "Above the threshold, the sound is turned down by the ratio: at 3, a moment 9 dB louder comes out only 3 dB louder. Makeup turns it all back up after."
-        .Limiter => "It comes after the fader, last of all, so whatever the other settings do, nothing goes over the ceiling and nothing is cut off harshly."
-    }
-}
+/// Whether a preset sets this effect.
+pub fn in_preset(p: FxPart) -> bool { p is .Eq | .Pitch | .Distortion | .Reverb }
 
 pub fn part_on(fx: proto.Effects, p: FxPart) -> bool {
-    match p { .Denoise => fx.denoise, .Gate => fx.gate.enabled, .Eq => fx.eq_enabled, .Compressor => fx.compressor.enabled, .Limiter => fx.limiter.enabled }
+    match p {
+        .Denoise => fx.denoise, .Gate => fx.gate.enabled, .Eq => fx.eq_enabled, .Compressor => fx.compressor.enabled
+        .Pitch => fx.pitch.enabled, .Distortion => fx.distortion.enabled, .Reverb => fx.reverb.enabled, .Limiter => fx.limiter.enabled
+    }
 }
 
 pub fn part_switch(p: FxPart) -> FxSwitch {
-    match p { .Denoise => .Denoise, .Gate => .Gate, .Eq => .Eq, .Compressor => .Compressor, .Limiter => .Limiter }
+    match p {
+        .Denoise => .Denoise, .Gate => .Gate, .Eq => .Eq, .Compressor => .Compressor
+        .Pitch => .Pitch, .Distortion => .Distortion, .Reverb => .Reverb, .Limiter => .Limiter
+    }
+}
+
+/// `fx` with effect `p` as a new strip or bus has it, still on if it was.
+pub fn reset_part(fx: proto.Effects, p: FxPart) -> proto.Effects {
+    let fresh = proto.Effects {}
+    let f = fx.clone()
+    match p {
+        .Denoise => {}
+        .Gate => f.gate = dsp.GateParams { enabled: fx.gate.enabled }
+        .Eq => f.eq = fresh.eq.clone()
+        .Compressor => f.compressor = dsp.CompressorParams { enabled: fx.compressor.enabled }
+        .Pitch => f.pitch = dsp.PitchParams { enabled: fx.pitch.enabled }
+        .Distortion => f.distortion = dsp.DistortionParams { enabled: fx.distortion.enabled }
+        .Reverb => f.reverb = dsp.ReverbParams { enabled: fx.reverb.enabled }
+        .Limiter => f.limiter = dsp.LimiterParams { enabled: fx.limiter.enabled }
+    }
+    f
 }
 
 // ---- Settings ------------------------------------------------------------------------------------
 
-/// A setting of the gate, compressor or limiter.
-@derive(Copy, Eq) pub enum FxField { GateThreshold, GateRange, GateAttack, GateHold, GateRelease, CompThreshold, CompRatio, CompKnee, CompAttack, CompRelease, CompMakeup, LimitCeiling, LimitRelease }
+/// A setting of an effect other than the EQ.
+@derive(Copy, Eq) pub enum FxField {
+    GateThreshold, GateRange, GateAttack, GateHold, GateRelease
+    CompThreshold, CompRatio, CompKnee, CompAttack, CompRelease, CompMakeup
+    LimitCeiling, LimitRelease
+    PitchSemitones, PitchCents
+    DistDrive, DistShape, DistBias, DistTone, DistDry, DistWet
+    VerbDry, VerbLate, VerbEarly, VerbDecay, VerbPredelay, VerbLowCut, VerbHighCut
+}
 
 /// A band's settings.
 @derive(Copy, Eq) pub enum BandField { Freq, Gain, Q }
@@ -106,17 +131,32 @@ pub struct FieldInfo {
     pub decimals: u64
     /// The slider moves on a log scale: times, from a fraction of a millisecond to seconds.
     pub log: bool = false
+    /// The bottom of the range is silence, and shows as "Off".
+    pub off_at_lo: bool = false
     pub hint: str
 }
 
-pub fn fields_of(p: FxPart) -> Vec<FxField> {
+/// The settings of an effect, in groups: each a title ("" for none) and its fields.
+pub fn groups_of(p: FxPart) -> Vec<(str, Vec<FxField>)> {
     match p {
-        .Gate => [.GateThreshold, .GateRange, .GateAttack, .GateHold, .GateRelease]
-        .Compressor => [.CompThreshold, .CompRatio, .CompMakeup, .CompKnee, .CompAttack, .CompRelease]
-        .Limiter => [.LimitCeiling, .LimitRelease]
+        .Gate => [("", [.GateThreshold, .GateRange, .GateAttack, .GateHold, .GateRelease])]
+        .Compressor => [("", [.CompThreshold, .CompRatio, .CompMakeup, .CompKnee, .CompAttack, .CompRelease])]
+        .Limiter => [("", [.LimitCeiling, .LimitRelease])]
+        .Pitch => [("", [.PitchSemitones, .PitchCents])]
+        .Distortion => [("Sound", [.DistDrive, .DistShape, .DistBias, .DistTone]), ("Mix", [.DistDry, .DistWet])]
+        .Reverb => [("Mix", [.VerbDry, .VerbLate, .VerbEarly]), ("Room", [.VerbDecay, .VerbPredelay, .VerbLowCut, .VerbHighCut])]
         _ => []
     }
 }
+
+pub fn fields_of(p: FxPart) -> Vec<FxField> {
+    let out: Vec<FxField> = []
+    for (_, fs) in groups_of(p) { for f in fs { out.push(f) } }
+    out
+}
+
+/// A level for the dry and wet parts: -60 dB is silence.
+priv fn level(label: str, hint: str) -> FieldInfo { FieldInfo { label: label.clone(), unit: "dB", lo: -60.0, hi: 6.0, decimals: 1, off_at_lo: true, hint: hint.clone() } }
 
 pub fn field_info(f: FxField) -> FieldInfo {
     match f {
@@ -126,13 +166,28 @@ pub fn field_info(f: FxField) -> FieldInfo {
         .GateHold => FieldInfo { label: "Hold", unit: "ms", lo: 0.0, hi: 1000.0, decimals: 0, hint: "How long it stays open after you stop." }
         .GateRelease => FieldInfo { label: "Release", unit: "ms", lo: 5.0, hi: 2000.0, decimals: 0, log: true, hint: "How slowly it closes after that." }
         .CompThreshold => FieldInfo { label: "Threshold", unit: "dB", lo: -60.0, hi: 0.0, decimals: 1, hint: "Sound louder than this is turned down." }
-        .CompRatio => FieldInfo { label: "Ratio", unit: ": 1", lo: 1.0, hi: 20.0, decimals: 1, hint: "How strongly. 1 does nothing; 4 is strong." }
+        .CompRatio => FieldInfo { label: "Ratio", unit: ": 1", lo: 1.0, hi: 20.0, decimals: 1, hint: "How strongly: at 3, a moment 9 dB louder comes out 3 dB louder. 1 does nothing." }
         .CompMakeup => FieldInfo { label: "Makeup", unit: "dB", lo: 0.0, hi: 24.0, decimals: 1, hint: "Turns everything back up after." }
         .CompKnee => FieldInfo { label: "Knee", unit: "dB", lo: 0.0, hi: 24.0, decimals: 0, hint: "How gently it starts near the threshold." }
         .CompAttack => FieldInfo { label: "Attack", unit: "ms", lo: 0.1, hi: 200.0, decimals: 1, log: true, hint: "How fast it reacts to a loud moment." }
         .CompRelease => FieldInfo { label: "Release", unit: "ms", lo: 5.0, hi: 2000.0, decimals: 0, log: true, hint: "How fast it lets go after." }
         .LimitCeiling => FieldInfo { label: "Ceiling", unit: "dB", lo: -24.0, hi: 0.0, decimals: 1, hint: "Nothing comes out louder than this." }
         .LimitRelease => FieldInfo { label: "Release", unit: "ms", lo: 1.0, hi: 1000.0, decimals: 0, log: true, hint: "How fast it recovers after a peak." }
+        .PitchSemitones => FieldInfo { label: "Semitones", unit: "st", lo: -24.0, hi: 24.0, decimals: 0, hint: "Up or down in semitones: 12 is an octave." }
+        .PitchCents => FieldInfo { label: "Cents", unit: "¢", lo: -100.0, hi: 100.0, decimals: 0, hint: "Fine tuning: a hundredth of a semitone." }
+        .DistDrive => FieldInfo { label: "Drive", unit: "dB", lo: 0.0, hi: 48.0, decimals: 1, hint: "How hard the sound is pushed into the curve." }
+        .DistShape => FieldInfo { label: "Shape", unit: "", lo: 0.0, hi: 1.0, decimals: 2, hint: "The curve: 0 rounds the sound off gently, 1 cuts it flat." }
+        .DistBias => FieldInfo { label: "Bias", unit: "", lo: 0.0, hi: 1.0, decimals: 2, hint: "Pushes one side of the curve harder than the other, for a buzzier sound." }
+        .DistTone => FieldInfo { label: "Tone", unit: "Hz", lo: 500.0, hi: 20000.0, decimals: 0, log: true, hint: "Softens the highs above this, after the curve." }
+        .DistDry => level("Dry", "The sound as it came in.")
+        .DistWet => level("Wet", "The distorted sound.")
+        .VerbDry => level("Dry", "The sound itself.")
+        .VerbLate => level("Reverb", "The tail that rings on.")
+        .VerbEarly => level("Early", "The first echoes off nearby walls.")
+        .VerbDecay => FieldInfo { label: "Decay", unit: "s", lo: 0.1, hi: 20.0, decimals: 1, log: true, hint: "How long the tail rings before it dies away." }
+        .VerbPredelay => FieldInfo { label: "Pre-delay", unit: "ms", lo: 0.0, hi: 500.0, decimals: 0, hint: "The gap before the first echo: longer sounds like a bigger room." }
+        .VerbLowCut => FieldInfo { label: "Low cut", unit: "Hz", lo: 20.0, hi: 1000.0, decimals: 0, log: true, hint: "The echoes lose the bass under this, so they don't boom." }
+        .VerbHighCut => FieldInfo { label: "High cut", unit: "Hz", lo: 1000.0, hi: 20000.0, decimals: 0, log: true, hint: "The echoes lose the highs over this: lower is darker." }
     }
 }
 
@@ -159,6 +214,21 @@ pub fn field_get(fx: proto.Effects, f: FxField) -> f32 {
         .CompRelease => fx.compressor.release_ms
         .LimitCeiling => fx.limiter.ceiling_db
         .LimitRelease => fx.limiter.release_ms
+        .PitchSemitones => fx.pitch.semitones
+        .PitchCents => fx.pitch.cents
+        .DistDrive => fx.distortion.drive_db
+        .DistShape => fx.distortion.shape
+        .DistBias => fx.distortion.bias
+        .DistTone => fx.distortion.tone_hz
+        .DistDry => fx.distortion.dry_db
+        .DistWet => fx.distortion.wet_db
+        .VerbDry => fx.reverb.dry_db
+        .VerbLate => fx.reverb.reverb_db
+        .VerbEarly => fx.reverb.early_db
+        .VerbDecay => fx.reverb.decay_s
+        .VerbPredelay => fx.reverb.predelay_ms
+        .VerbLowCut => fx.reverb.low_cut_hz
+        .VerbHighCut => fx.reverb.high_cut_hz
     }
 }
 
@@ -179,6 +249,21 @@ pub fn field_set(mut fx: proto.Effects, f: FxField, value: f32) {
         .CompRelease => fx.compressor.release_ms = x
         .LimitCeiling => fx.limiter.ceiling_db = x
         .LimitRelease => fx.limiter.release_ms = x
+        .PitchSemitones => fx.pitch.semitones = x
+        .PitchCents => fx.pitch.cents = x
+        .DistDrive => fx.distortion.drive_db = x
+        .DistShape => fx.distortion.shape = x
+        .DistBias => fx.distortion.bias = x
+        .DistTone => fx.distortion.tone_hz = x
+        .DistDry => fx.distortion.dry_db = x
+        .DistWet => fx.distortion.wet_db = x
+        .VerbDry => fx.reverb.dry_db = x
+        .VerbLate => fx.reverb.reverb_db = x
+        .VerbEarly => fx.reverb.early_db = x
+        .VerbDecay => fx.reverb.decay_s = x
+        .VerbPredelay => fx.reverb.predelay_ms = x
+        .VerbLowCut => fx.reverb.low_cut_hz = x
+        .VerbHighCut => fx.reverb.high_cut_hz = x
     }
 }
 
@@ -224,7 +309,7 @@ pub fn field_at(info: FieldInfo, pos: f32) -> f32 {
 }
 
 /// A value as its field shows it.
-pub fn show_value(info: FieldInfo, value: f32) -> str { fixed(value, info.decimals) }
+pub fn show_value(info: FieldInfo, value: f32) -> str { if info.off_at_lo && value <= info.lo { "Off" } else { fixed(value, info.decimals) } }
 
 /// What was typed, as a number: `-12`, `+3 dB`, `1.5k`, `2,5`, `4:1`. `.None` when it isn't one.
 pub fn parse_number(text: str) -> Option<f32> {

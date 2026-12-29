@@ -4,13 +4,14 @@
 namespace app
 
 /// A setting that can be typed into.
-@derive(Copy, Eq) pub enum FieldKey { Param { f: FxField }, Band { i: u64, what: BandField } }
+@derive(Copy, Eq) pub enum FieldKey { Param { f: FxField }, Band { i: u64, what: BandField }, PresetName }
 
 /// What is being typed into a field, before Enter.
 pub struct Typing { pub key: FieldKey, pub text: str }
 
-/// A small list open in the editor: a band's kinds, or the EQ presets.
-@derive(Copy, Eq) pub enum Popup { Closed, Kind { i: u64 }, Presets, ConfirmReset }
+/// A small list open in the editor: a band's kinds, the EQ presets, the effect presets, the name of
+/// one being saved or renamed (`Sound.preset_old`), or a question.
+@derive(Copy, Eq) pub enum Popup { Closed, Kind { i: u64 }, Presets, ConfirmReset, FxPresets, NamePreset, ConfirmDelete }
 
 pub struct Sound {
     /// The effect whose settings show.
@@ -21,6 +22,8 @@ pub struct Sound {
     pub popup: Popup = .Closed
     /// The level check's test sound was played, so it asks how loud it was.
     pub tested: bool = false
+    /// The preset being renamed or deleted; empty while one is saved.
+    pub preset_old: str = ""
 }
 
 /// Forgets what was half done in the editor.
@@ -43,6 +46,15 @@ pub enum SoundMsg {
     Preset { name: str }
     ResetEq
     ResetAll
+    /// Puts an effect preset on what the editor shows.
+    ApplyPreset { name: str }
+    /// Asks for a name to save the effects under, or for `old`'s new name.
+    AskName { old: str }
+    AskDelete { name: str }
+    /// Deletes `Sound.preset_old`.
+    DeletePreset
+    ResetPart { part: FxPart }
+    Accuracy { a: dsp.Accuracy }
     /// A press on the EQ picture: picks the band it is on, then works as `Msg.EqPress`.
     EqPress { target: Target, x: f32, y: f32, w: f32, h: f32, clicks: u32 }
     LevelCheck { bus: u32 }
@@ -129,8 +141,54 @@ pub fn State.on_sound(mut s: State, p: Post, move m: SoundMsg) needs { win.Os } 
         }
         .ResetAll => {
             s.sound.leave()
-            if s.fx is .Some(t) { s.set_effects(p, t, proto.Effects {}) }
+            if s.fx is .Some(t) {
+                // Everything off, keeping the settings for when each is turned on again.
+                if s.effects_of(t) is .Some(fx) {
+                    let f = fx.clone()
+                    f.eq_enabled = false
+                    f.denoise = false
+                    f.gate.enabled = false
+                    f.compressor.enabled = false
+                    f.limiter.enabled = false
+                    f.pitch.enabled = false
+                    f.distortion.enabled = false
+                    f.reverb.enabled = false
+                    f.preset = ""
+                    s.set_effects(p, t, f)
+                }
+            }
         }
+        .ApplyPreset { name } => {
+            s.sound.popup = .Closed
+            let .Some(t) = s.fx else { return }
+            let .Some(pr) = proto.find_preset(s.engine.presets, name) else { return }
+            // Here at once; the engine does the same with the command.
+            if s.effects_of(t) is .Some(fx) { s.apply(match t { .Strip { id } => proto.Command.SetStripEffects { id, effects: pr.put_on(fx) }, .Bus { id } => proto.Command.SetBusEffects { id, effects: pr.put_on(fx) } }) }
+            p.send(.Command { command: .ApplyPreset { part: part_of(t), preset: pr.name.clone() } })
+        }
+        .AskName { old } => {
+            s.sound.preset_old = old.clone()
+            // Saving starts from the user's preset this is on, to save changes to it.
+            let start = if !old.is_empty() { old.clone() } else { s.own_preset_on() }
+            s.sound.typing = .Some(Typing { key: .PresetName, text: start })
+            s.sound.popup = .NamePreset
+        }
+        .AskDelete { name } => {
+            s.sound.preset_old = name.clone()
+            s.sound.popup = .ConfirmDelete
+        }
+        .DeletePreset => {
+            let name = s.sound.preset_old.clone()
+            s.sound.popup = .Closed
+            s.engine.presets.retain { x => x.name != name }
+            p.send(.Command { command: .DeletePreset { name } })
+        }
+        .ResetPart { part } => {
+            s.sound.typing = .None
+            if part == .Eq { s.sound.band = 0 }
+            s.edit_fx(p) { mut fx => fx = reset_part(fx, part) }
+        }
+        .Accuracy { a } => s.edit_fx(p) { mut fx => fx.pitch.accuracy = a }
         .EqPress { target, x, y, w, h, clicks } => {
             if s.effects_of(target) is .Some(fx) { if nearest_band(fx.eq, x, y, w, h, 12.0) is .Some(i) { s.sound.band = i } }
             s.sound.popup = .Closed
@@ -168,13 +226,49 @@ priv fn State.commit(mut s: State, p: Post, key: FieldKey) {
     if typed.key != key { return }
     let text = typed.text.clone()
     s.sound.typing = .None
-    let .Some(x) = parse_number(text) else { return }
+    if key == .PresetName { return s.name_preset(p, text.trim()) }
+    // "Off" is the bottom of a level.
+    let off = std.text.ascii_lower_str(text.trim()) == "off"
+    let parsed: Option<f32> = if off { .Some(-1000.0) } else { parse_number(text) }
+    let .Some(x) = parsed else { return }
     s.edit_fx(p) { mut fx =>
         match key {
-            .Param { f } => field_set(mut fx, f, x)
-            .Band { i, what } => band_set(mut fx, i, what, x)
+            .Param { f } => if !off || field_info(f).off_at_lo { field_set(mut fx, f, x) }
+            .Band { i, what } => if !off { band_set(mut fx, i, what, x) }
+            .PresetName => {}
         }
     }
+}
+
+/// Saves the open editor's effects as preset `name`, or renames `Sound.preset_old` to it.
+priv fn State.name_preset(mut s: State, p: Post, name: str) {
+    s.sound.popup = .Closed
+    let old = s.sound.preset_old.clone()
+    if name.is_empty() || proto.is_builtin_preset(name) { return }
+    if !old.is_empty() {
+        if old != name {
+            for x in mut s.engine.presets { if x.name == old { x.name = name.clone() } }
+            p.send(.Command { command: .RenamePreset { name: old, to: name.clone() } })
+        }
+        return
+    }
+    let .Some(t) = s.fx else { return }
+    let .Some(fx) = s.effects_of(t) else { return }
+    let saved = proto.Preset.of(name, fx)
+    s.engine.presets.retain { x => x.name != name }
+    s.engine.presets.push(saved)
+    let f = fx.clone()
+    f.preset = name.clone()
+    s.apply(match t { .Strip { id } => proto.Command.SetStripEffects { id, effects: f }, .Bus { id } => proto.Command.SetBusEffects { id, effects: f } })
+    p.send(.Command { command: .SavePreset { part: part_of(t), name: name.clone() } })
+}
+
+/// The name of the user's preset the open editor is on, or "".
+priv fn State.own_preset_on(s: State) -> str {
+    let .Some(t) = s.fx else { return "" }
+    let .Some(fx) = s.effects_of(t) else { return "" }
+    for x in s.engine.presets { if x.name == fx.preset { return x.name.clone() } }
+    ""
 }
 
 /// What a field shows: what is being typed into it, or its value.

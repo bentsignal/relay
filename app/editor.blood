@@ -1,6 +1,6 @@
-/// The effects editor: a sheet over the window for one input or output. On the left, its effects
-/// in the order sound goes through them, each with its switch and a line on what it does; on the
-/// right, the settings of the one picked, every one typed or dragged.
+/// The effects editor: a sheet over the window for one input or output. At the top, the preset it
+/// is on; on the left, its effects in the order sound goes through them, each a line with its
+/// switch; on the right, the settings of the one picked. What things do is said in tooltips.
 namespace app
 
 /// The editor's type is a step larger than the mixer's.
@@ -9,21 +9,31 @@ pub const E_HEAD: f32 = 17.0
 pub const E_BODY: f32 = 15.0
 pub const E_TEXT: f32 = 14.0
 pub const E_SMALL: f32 = 13.0
-priv const TOP_H: f32 = 76.0
-priv const RAIL_W: f32 = 300.0
-priv const TABS_H: f32 = 60.0
+priv const TOP_H: f32 = 72.0
+priv const TOP_PAD: f32 = 22.0
+priv const BADGE: f32 = 40.0
+priv const RAIL_W: f32 = 256.0
+priv const TABS_H: f32 = 52.0
 priv const SHEET_MAX_W: f32 = 1240.0
 /// Narrower than this, the effects line up across the top instead.
 priv const NARROW: f32 = 900.0
 priv const FIELD_H: f32 = 36.0
 pub const BIG_H: f32 = 36.0
+pub const PICKER_W: f32 = 240.0
+pub const PICKER_H: f32 = 40.0
+
+/// Where the sheet is in a window `w` by `h`: left, top, width, height.
+pub fn sheet_rect(w: f32, h: f32) -> (f32, f32, f32, f32) {
+    let margin: f32 = if w < NARROW { 12.0 } else { 24.0 }
+    let sw = std.f32.min(w - 2.0 * margin, SHEET_MAX_W)
+    let sh = std.f32.max(h - 2.0 * margin, 200.0)
+    ((w - sw) / 2.0, (h - sh) / 2.0, sw, sh)
+}
 
 pub fn fx_editor(s: State, t: Target, w: f32, h: f32, mut v: ui.View<Msg>) {
     let th = s.theme
     let .Some(fx) = s.effects_of(t) else { return }
-    let margin: f32 = if w < NARROW { 12.0 } else { 24.0 }
-    let sw = std.f32.min(w - 2.0 * margin, SHEET_MAX_W)
-    let sh = std.f32.max(h - 2.0 * margin, 200.0)
+    let (_, _, sw, sh) = sheet_rect(w, h)
     let narrow = sw < NARROW
     let rail_w = if narrow { 0.0 } else { RAIL_W }
     let detail_w = sw - rail_w - if narrow { 0.0 } else { 1.0 }
@@ -51,6 +61,7 @@ pub fn fx_editor(s: State, t: Target, w: f32, h: f32, mut v: ui.View<Msg>) {
                 }
             }
         }
+        preset_popup(s, t, fx, w, h, mut v)
     }
 }
 
@@ -61,55 +72,86 @@ pub fn shown_part(s: State, t: Target) -> FxPart {
 
 // ---- The top ------------------------------------------------------------------------------------
 
+/// How wide the name at the top is.
+pub fn names_w(mut v: ui.View<Msg>, s: State, t: Target) -> f32 {
+    let (_, from) = what_it_is(s, t)
+    let a = v.measure_text(s.name_of(t), font(E_TITLE, ui.FACE_SEMIBOLD))
+    let b = v.measure_text(from, font(E_SMALL, ui.FACE_REGULAR))
+    std.f32.clamp(std.f32.max(a, b) + 2.0, 60.0, 220.0)
+}
+
+/// Where the preset picker's left edge is in the sheet.
+pub fn picker_x(mut v: ui.View<Msg>, s: State, t: Target) -> f32 { TOP_PAD + BADGE + 14.0 + names_w(mut v, s, t) + 28.0 }
+
 priv fn top_bar(s: State, t: Target, fx: proto.Effects, sw: f32, narrow: bool, mut v: ui.View<Msg>) {
     let th = s.theme
-    let name = s.name_of(t)
     let (kind, from) = what_it_is(s, t)
     let helper = helper_of(s, t)
     let confirming = s.sound.popup == .ConfirmReset
-    let helper_label = match helper { .Mic => "Set up my mic", .Levels => "Why is it quiet or loud?", .Neither => "" }
-    let buttons_w = (if helper_label.is_empty() { 0.0 } else { big_w(mut v, helper_label, true) + 10.0 }) + big_w(mut v, "Reset all", false) + 10.0 + big_w(mut v, "Done", false) + 10.0
-    let meters_w: f32 = if narrow { 0.0 } else { 190.0 }
-    let room = std.f32.max(sw - 44.0 - 40.0 - buttons_w - meters_w - 20.0, 80.0)
-    v.row("top", ui.Box { h: .Fixed(TOP_H), align: .Center, gap: 14.0, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
-        v.row("badge", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 10.0, bg: .Some(tint(th.accent, 0.14)) }) }) { mut v =>
+    let nw = names_w(mut v, s, t)
+    v.row("top", ui.Box { h: .Fixed(TOP_H), align: .Center, gap: 14.0, pad: ui.Insets.xy(TOP_PAD, 0.0) }) { mut v =>
+        v.row("badge", ui.Box { w: .Fixed(BADGE), h: .Fixed(BADGE), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 10.0, bg: .Some(tint(th.accent, 0.14)) }) }) { mut v =>
             icon(mut v, "icon", kind, 22.0, th.accent)
         }
-        v.col("names", ui.Box { w: .Fixed(room), gap: 3.0 }) { mut v =>
-            say_fit(mut v, "title", "Effects for ${name}", room, E_TITLE, ui.FACE_SEMIBOLD, th.text)
-            say_fit(mut v, "from", from, room, E_TEXT, ui.FACE_REGULAR, th.muted)
+        v.col("names", ui.Box { w: .Fixed(nw), gap: 2.0 }) { mut v =>
+            say_fit(mut v, "title", s.name_of(t), nw, E_TITLE, ui.FACE_SEMIBOLD, th.text)
+            say_fit(mut v, "from", from, nw, E_SMALL, ui.FACE_REGULAR, th.faint)
         }
-        v.space()
-        if !narrow && !confirming { in_out(s, t, mut v) }
+        v.rect("gap", ui.Box { w: .Fixed(14.0), h: .Fixed(1.0) })
         if confirming {
-            say(mut v, "ask", "Turn every effect off and reset its settings?", E_TEXT, ui.FACE_MEDIUM, th.text)
-            big_button(mut v, "yes", "Reset all", true, th, .Sound { m: .ResetAll })
+            say(mut v, "ask", "Turn every effect off?", E_TEXT, ui.FACE_MEDIUM, th.text)
+            big_button(mut v, "yes", "Turn off", true, th, .Sound { m: .ResetAll })
             big_button(mut v, "no", "Keep", false, th, .Sound { m: .Open { popup: .ConfirmReset } })
+            v.space()
         } else {
+            preset_picker(s, fx, mut v)
+            v.space()
+            if !narrow { in_out(s, t, mut v) }
             match helper {
-                .Mic => if t is .Strip { id } { big_button(mut v, "helper", helper_label, true, th, mic_setup_msg(id)) }
-                .Levels => big_button(mut v, "helper", helper_label, true, th, level_check_msg(check_bus(s, t)))
+                .Mic => if t is .Strip { id } { big_button(mut v, "helper", "Set up my mic", false, th, mic_setup_msg(id)) }
+                .Levels => {
+                    big_button(mut v, "helper", "Check levels", false, th, level_check_msg(check_bus(s, t)))
+                    hover_tip(mut v, "Why is it quiet or loud? Shows every volume on the way out.")
+                }
                 .Neither => {}
             }
-            big_button(mut v, "reset", "Reset all", false, th, .Sound { m: .Open { popup: .ConfirmReset } })
-            big_button(mut v, "done", "Done", false, th, .CloseFx)
         }
+        big_button(mut v, "done", "Done", false, th, .CloseFx)
     }
-    let _ = fx
+    let _ = sw
 }
 
-/// The icon and the line under the title: what it is and where its sound comes from or goes.
+/// The preset this is on, and the list of them when pressed.
+priv fn preset_picker(s: State, fx: proto.Effects, mut v: ui.View<Msg>) {
+    let th = s.theme
+    let label = proto.preset_label(s.engine.presets, fx)
+    let open = s.sound.popup == .FxPresets || s.sound.popup == .NamePreset || s.sound.popup == .ConfirmDelete
+    let edited = label.ends_with(" (edited)")
+    let name = if label.is_empty() { "No preset" } else if edited { label[0..label.len() - 9].clone() } else { label.clone() }
+    let st = v.style(ui.Style { radius: 9.0, bg: .Some(if open { th.card_hover } else { th.raised }), hover_bg: .Some(th.card_hover), border_w: 1.0, border: .Some(if open { th.accent } else { tint(th.accent, 0.45) }) })
+    v.row("preset", ui.Box { w: .Fixed(PICKER_W), h: .Fixed(PICKER_H), align: .Center, gap: 8.0, pad: ui.Insets.xy(14.0, 0.0), style: st }) { mut v =>
+        v.on_click(.Sound { m: .Open { popup: .FxPresets } })
+        let room = PICKER_W - 28.0 - 22.0 - (if edited { 62.0 } else { 0.0 })
+        say_fit(mut v, "name", name, room, E_BODY, ui.FACE_SEMIBOLD, if label.is_empty() { th.muted } else { th.text })
+        if edited { say(mut v, "edited", "edited", E_SMALL, ui.FACE_MEDIUM, th.warn) }
+        v.space()
+        say(mut v, "arrow", if open { "▴" } else { "▾" }, E_TEXT, ui.FACE_REGULAR, th.muted)
+    }
+    hover_tip(mut v, "A preset sets the EQ, pitch, distortion and reverb at once. Noise suppression, the gate, the compressor and the limiter stay as they are.")
+}
+
+/// The icon and the line under the title: where its sound comes from or goes.
 priv fn what_it_is(s: State, t: Target) -> (Icon, str) {
     match t {
         .Strip { id } => {
             let .Some(i) = s.strip_at(id) else { return (.Mic, "Input") }
             let x = s.engine.mixer.strips[i]
             let kind: Icon = match x.source { .Virtual { .. } | .Loopback { .. } => .App, .App { .. } => .App, .Network { .. } => .Computer, _ => .Mic }
-            (kind, "Input · from ${source_label(x.source)}")
+            (kind, source_label(x.source))
         }
         .Bus { id } => {
             let .Some(i) = s.bus_at(id) else { return (.Speaker, "Output") }
-            (.Speaker, "Output · to ${sink_label(s.engine.mixer.buses[i].sink, s.engine.network.peers)}")
+            (.Speaker, sink_label(s.engine.mixer.buses[i].sink, s.engine.network.peers))
         }
     }
 }
@@ -118,120 +160,92 @@ priv fn what_it_is(s: State, t: Target) -> (Icon, str) {
 priv fn in_out(s: State, t: Target, mut v: ui.View<Msg>) {
     let th = s.theme
     let d = s.disp_of(t)
-    v.col("levels", ui.Box { w: .Fixed(176.0), gap: 6.0 }) { mut v =>
+    v.col("levels", ui.Box { w: .Fixed(150.0), gap: 6.0 }) { mut v =>
         level_line(mut v, "in", "In", d.input, th)
         level_line(mut v, "out", "Out", std.f32.max(d.l, d.r), th)
     }
+    hover_tip(mut v, "How loud it comes in, before the effects, and goes out, after them and the fader.")
 }
 
 priv fn level_line(mut v: ui.View<Msg>, key: str, label: str, lin: f32, th: Theme) {
-    let bar_w: f32 = 92.0
-    v.row(key, ui.Box { h: .Fixed(16.0), align: .Center, gap: 8.0 }) { mut v =>
-        v.row("label", ui.Box { w: .Fixed(28.0) }) { mut v => say(mut v, "t", label, E_SMALL, ui.FACE_MEDIUM, th.muted) }
-        v.stack("bar", ui.Box { w: .Fixed(bar_w), h: .Fixed(6.0) }) { mut v =>
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, bar_w, 6.0), radius: 3.0, fill: th.track })
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, bar_w * level_pos(lin), 6.0), radius: 3.0, fill: level_color(th, lin) })
+    let bar_w: f32 = 74.0
+    v.row(key, ui.Box { h: .Fixed(14.0), align: .Center, gap: 8.0 }) { mut v =>
+        v.row("label", ui.Box { w: .Fixed(26.0) }) { mut v => say(mut v, "t", label, E_SMALL, ui.FACE_MEDIUM, th.faint) }
+        v.stack("bar", ui.Box { w: .Fixed(bar_w), h: .Fixed(5.0) }) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, bar_w, 5.0), radius: 2.5, fill: th.track })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, bar_w * level_pos(lin), 5.0), radius: 2.5, fill: level_color(th, lin) })
         }
-        say(mut v, "db", if lin < 0.001 { "—" } else { "${fixed(dsp.gain_to_db(lin), 0)} dB" }, E_SMALL, ui.FACE_REGULAR, th.text)
+        say(mut v, "db", if lin < 0.001 { "—" } else { fixed(dsp.gain_to_db(lin), 0) }, E_SMALL, ui.FACE_REGULAR, th.muted)
     }
 }
 
 // ---- The list of effects ------------------------------------------------------------------------
 
 priv fn rail(s: State, t: Target, fx: proto.Effects, part: FxPart, mut v: ui.View<Msg>) {
-    let th = s.theme
-    v.scroll("rail", ui.Box { w: .Fixed(RAIL_W), h: .Fill, gap: 4.0, pad: ui.Insets { left: 12.0, top: 16.0, right: 12.0, bottom: 16.0 } }) { mut v =>
-        v.row("order", ui.Box { pad: ui.Insets { left: 10.0, top: 0.0, right: 0.0, bottom: 6.0 } }) { mut v =>
-            say(mut v, "t", "In the order sound goes through them", E_SMALL, ui.FACE_SEMIBOLD, th.faint)
-        }
-        let parts = parts_of(t)
-        for n in 0..parts.len() {
-            let p = parts[n]
+    v.scroll("rail", ui.Box { w: .Fixed(RAIL_W), h: .Fill, gap: 2.0, pad: ui.Insets { left: 10.0, top: 14.0, right: 10.0, bottom: 14.0 } }) { mut v =>
+        for p in parts_of(t) {
             // The fader comes before the limiter, so the limiter always has the last word.
             if p == .Limiter { fader_item(s, t, mut v) }
-            rail_item(s, t, fx, p, n + 1, p == part, mut v)
+            rail_item(s, t, fx, p, p == part, mut v)
         }
     }
 }
 
-priv fn rail_item(s: State, t: Target, fx: proto.Effects, p: FxPart, n: u64, picked: bool, mut v: ui.View<Msg>) {
+priv fn rail_item(s: State, t: Target, fx: proto.Effects, p: FxPart, picked: bool, mut v: ui.View<Msg>) {
     let th = s.theme
     let on = part_on(fx, p)
-    let st = v.style(ui.Style { radius: 10.0, bg: .Some(if picked { th.raised } else { ui.Color.clear() }), hover_bg: .Some(if picked { th.raised } else { th.card_hover }) })
-    v.row(part_key(p), ui.Box { gap: 12.0, pad: ui.Insets { left: 10.0, top: 12.0, right: 12.0, bottom: 12.0 }, style: st }) { mut v =>
+    let st = v.style(ui.Style { radius: 9.0, bg: .Some(if picked { th.raised } else { ui.Color.clear() }), hover_bg: .Some(if picked { th.raised } else { th.card_hover }) })
+    v.row(part_key(p), ui.Box { h: .Fixed(42.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v =>
         v.on_click(.Sound { m: .Pick { part: p } })
-        step_dot(mut v, "n", "${n}", on, th)
-        v.col("words", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-            v.row("head", ui.Box { h: .Fixed(22.0), align: .Center, gap: 8.0 }) { mut v =>
-                say(mut v, "name", part_name(p), E_BODY, ui.FACE_SEMIBOLD, if on { th.text } else { th.muted })
-                v.space()
-                toggle(mut v, "on", part_name(p), on, th, .Switch { target: t, what: part_switch(p) })
-            }
-            v.text("line", part_line(p), v.style(ink(E_SMALL, ui.FACE_REGULAR, th.muted)))
-            let (now, busy) = working(s, t, fx, p)
-            if !now.is_empty() { say(mut v, "now", now, E_SMALL, ui.FACE_MEDIUM, if busy { th.accent } else { th.faint }) }
-        }
+        say(mut v, "name", part_name(p), E_BODY, if picked { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, if on || picked { th.text } else { th.muted })
+        v.space()
+        let (now, busy) = working(s, t, fx, p)
+        if busy { say(mut v, "now", now, E_SMALL, ui.FACE_MEDIUM, th.warn) }
+        toggle(mut v, "on", part_name(p), on, th, .Switch { target: t, what: part_switch(p) })
     }
+    hover_tip(mut v, part_line(p))
 }
 
 /// The fader's place in the chain: not an effect, but where the level is set.
 priv fn fader_item(s: State, t: Target, mut v: ui.View<Msg>) {
     let th = s.theme
-    v.row("fader", ui.Box { gap: 12.0, pad: ui.Insets { left: 10.0, top: 10.0, right: 12.0, bottom: 10.0 } }) { mut v =>
-        v.row("n", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), align: .Center, justify: .Center }) { mut v =>
-            v.rect("bar", ui.Box { w: .Fixed(2.0), h: .Fixed(22.0), style: v.style(ui.Style { bg: .Some(th.border) }) })
-        }
-        v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
-            v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                say(mut v, "name", "Fader", E_BODY, ui.FACE_MEDIUM, th.muted)
-                v.space()
-                say(mut v, "db", "${fmt_db(s.gain_of(t))} dB", E_BODY, ui.FACE_MEDIUM, th.text)
-            }
-            v.text("line", "The level set on the mixer.", v.style(ink(E_SMALL, ui.FACE_REGULAR, th.faint)))
-        }
+    v.row("fader", ui.Box { h: .Fixed(30.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        v.rect("line", ui.Box { w: .Fixed(18.0), h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(th.border) }) })
+        say(mut v, "name", "Fader ${fmt_db(s.gain_of(t))} dB", E_SMALL, ui.FACE_REGULAR, th.faint)
+        v.rect("line2", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(th.border) }) })
     }
+    hover_tip(mut v, "The level set on the mixer. Everything above works before it; the limiter after it.")
 }
 
 /// The effects across the top, when the sheet is narrow.
 priv fn tabs(s: State, t: Target, fx: proto.Effects, part: FxPart, mut v: ui.View<Msg>) {
     let th = s.theme
-    v.row("tabs", ui.Box { h: .Fixed(TABS_H), align: .Center, gap: 6.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+    v.row("tabs", ui.Box { h: .Fixed(TABS_H), align: .Center, gap: 2.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
         for p in parts_of(t) {
             let picked = p == part
             let on = part_on(fx, p)
-            let st = v.style(ui.Style { radius: 9.0, bg: .Some(if picked { th.raised } else { ui.Color.clear() }), hover_bg: .Some(if picked { th.raised } else { th.card_hover }) })
-            v.row(part_key(p), ui.Box { w: .Hug, h: .Fixed(42.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
+            let st = v.style(ui.Style { radius: 8.0, bg: .Some(if picked { th.raised } else { ui.Color.clear() }), hover_bg: .Some(if picked { th.raised } else { th.card_hover }) })
+            v.row(part_key(p), ui.Box { w: .Hug, h: .Fixed(38.0), align: .Center, gap: 7.0, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
                 v.on_click(.Sound { m: .Pick { part: p } })
-                say(mut v, "name", if p == .Denoise { "Noise" } else { part_name(p) }, E_TEXT, ui.FACE_SEMIBOLD, if on || picked { th.text } else { th.muted })
-                toggle(mut v, "on", part_name(p), on, th, .Switch { target: t, what: part_switch(p) })
+                dot(mut v, "lit", if on { th.accent } else { th.raised }, 6.0)
+                say(mut v, "name", short_name(p), E_TEXT, ui.FACE_SEMIBOLD, if on || picked { th.text } else { th.muted })
             }
         }
     }
 }
 
-priv fn part_key(p: FxPart) -> str {
-    match p { .Denoise => "denoise", .Gate => "gate", .Eq => "eq", .Compressor => "compressor", .Limiter => "limiter" }
+priv fn short_name(p: FxPart) -> str { if p == .Denoise { "Noise" } else if p == .Distortion { "Drive" } else if p == .Compressor { "Comp" } else { part_name(p) } }
+
+pub fn part_key(p: FxPart) -> str {
+    match p { .Denoise => "denoise", .Gate => "gate", .Eq => "eq", .Compressor => "compressor", .Pitch => "pitch", .Distortion => "distortion", .Reverb => "reverb", .Limiter => "limiter" }
 }
 
-/// A numbered circle, lit when its effect is on.
-priv fn step_dot(mut v: ui.View<Msg>, key: str, text: str, on: bool, th: Theme) {
-    let st = v.style(ui.Style { corners: .Circle, bg: .Some(if on { th.accent } else { th.raised }), border_w: if on { 0.0 } else { 1.0 }, border: .Some(th.border) })
-    v.row(key, ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: st }) { mut v =>
-        v.decorative()
-        v.text("t", text, v.style(ui.Style { font: ui.Font.aligned(E_SMALL, ui.FACE_BOLD, .Center), color: .Some(if on { th.accent_text } else { th.muted }) }))
-    }
-}
-
-/// What an effect is doing now, and whether it is doing anything.
+/// What an effect is doing now, and whether that is worth showing: how far it turns the sound down.
 pub fn working(s: State, t: Target, fx: proto.Effects, p: FxPart) -> (str, bool) {
-    if !part_on(fx, p) { return ("Off · its settings are kept", false) }
+    if !part_on(fx, p) { return ("", false) }
     let d = s.disp_of(t)
-    match p {
-        .Gate => if d.gate > 1.0 { ("Closed: ${fixed(d.gate, 0)} dB down", true) } else { ("Open", false) }
-        .Compressor => if d.comp > 0.2 { ("Turning down ${fixed(d.comp, 1)} dB", true) } else { ("Not needed right now", false) }
-        .Limiter => if d.limit > 0.2 { ("Holding back ${fixed(d.limit, 1)} dB", true) } else { ("Nothing to hold back", false) }
-        _ => ("On", false)
-    }
+    let amount: f32 = match p { .Gate => d.gate, .Compressor => d.comp, .Limiter => d.limit, _ => 0.0 }
+    if amount > 0.5 { ("−${fixed(amount, if amount >= 10.0 { 0 } else { 1 })} dB", true) } else { ("", false) }
 }
 
 // ---- The settings -------------------------------------------------------------------------------
@@ -241,40 +255,30 @@ priv fn settings_pane(s: State, t: Target, fx: proto.Effects, p: FxPart, w: f32,
     let pad: f32 = if w < 640.0 { 18.0 } else { 28.0 }
     let inner = w - 2.0 * pad
     let on = part_on(fx, p)
-    v.scroll("detail", ui.Box { w: .Fixed(w), h: .Fill, gap: 18.0, pad: ui.Insets { left: pad, top: 22.0, right: pad, bottom: 28.0 } }) { mut v =>
-        v.row("head", ui.Box { h: .Fixed(30.0), align: .Center, gap: 14.0 }) { mut v =>
+    v.scroll("detail", ui.Box { w: .Fixed(w), h: .Fill, gap: 16.0, pad: ui.Insets { left: pad, top: 18.0, right: pad, bottom: 28.0 } }) { mut v =>
+        v.row("head", ui.Box { w: .Fixed(inner), h: .Fixed(BIG_H), align: .Center, gap: 12.0 }) { mut v =>
             say(mut v, "name", part_name(p), E_TITLE, ui.FACE_SEMIBOLD, th.text)
+            hover_tip(mut v, part_line(p))
             toggle(mut v, "on", part_name(p), on, th, .Switch { target: t, what: part_switch(p) })
-            say(mut v, "state", if on { "On" } else { "Off" }, E_TEXT, ui.FACE_MEDIUM, if on { th.accent } else { th.muted })
+            say(mut v, "state", if on { "On" } else { "Off" }, E_TEXT, ui.FACE_MEDIUM, if on { th.accent } else { th.faint })
+            if on && p is .Gate | .Compressor | .Limiter { reduction(s, t, fx, p, mut v) }
+            v.space()
+            if p != .Denoise { small_button(mut v, "reset", "Reset", th, .Sound { m: .ResetPart { part: p } }) }
         }
-        v.col("about", ui.Box { w: .Fixed(std.f32.min(inner, 680.0)) }) { mut v =>
-            v.text("text", part_about(p), v.style(ink(E_TEXT, ui.FACE_REGULAR, th.muted)))
-        }
-        if !on { off_note(s, p, inner, mut v) }
-        v.col("settings", ui.Box { w: .Fixed(inner), gap: 14.0, style: v.style(ui.Style { opacity: if on { 1.0 } else { 0.6 } }) }) { mut v =>
+        v.col("settings", ui.Box { w: .Fixed(inner), gap: 6.0, style: v.style(ui.Style { opacity: if on { 1.0 } else { 0.55 } }) }) { mut v =>
             match p {
                 .Eq => eq_detail(s, t, fx, inner, h, mut v)
-                .Denoise => denoise_detail(s, t, inner, mut v)
-                _ => {
-                    now_line(s, t, fx, p, inner, mut v)
-                    for f in fields_of(p) { field_row(s, t, fx, f, inner, mut v) }
-                }
+                .Denoise => say(mut v, "none", "No settings: it tells voice from noise by itself.", E_TEXT, ui.FACE_REGULAR, th.muted)
+                .Distortion => distortion_detail(s, t, fx, inner, mut v)
+                .Pitch => pitch_detail(s, t, fx, inner, mut v)
+                _ => field_groups(s, t, fx, p, inner, mut v)
             }
         }
     }
 }
 
-priv fn off_note(s: State, p: FxPart, w: f32, mut v: ui.View<Msg>) {
-    let th = s.theme
-    let st = v.style(ui.Style { radius: 9.0, bg: .Some(th.raised), pad: ui.Insets.xy(14.0, 10.0) })
-    v.row("off", ui.Box { w: .Fixed(std.f32.min(w, 680.0)), align: .Center, gap: 10.0, style: st }) { mut v =>
-        dot(mut v, "dot", th.faint, 8.0)
-        v.text("text", "${part_name(p)} is off. Its settings below are kept for when you turn it on.", v.style(ink(E_TEXT, ui.FACE_REGULAR, th.text)))
-    }
-}
-
-/// What the gate, compressor or limiter is doing this moment, as a bar and in words.
-priv fn now_line(s: State, t: Target, fx: proto.Effects, p: FxPart, w: f32, mut v: ui.View<Msg>) {
+/// How far the gate, compressor or limiter turns the sound down now, as a small bar.
+priv fn reduction(s: State, t: Target, fx: proto.Effects, p: FxPart, mut v: ui.View<Msg>) {
     let th = s.theme
     let d = s.disp_of(t)
     let (amount, full): (f32, f32) = match p {
@@ -282,43 +286,15 @@ priv fn now_line(s: State, t: Target, fx: proto.Effects, p: FxPart, w: f32, mut 
         .Compressor => (d.comp, 18.0)
         _ => (d.limit, 12.0)
     }
-    let (words, busy) = working(s, t, fx, p)
-    let bar_w = std.f32.clamp(w - 360.0, 120.0, 260.0)
-    let st = v.style(ui.Style { radius: 10.0, bg: .Some(th.panel), border_w: 1.0, border: .Some(th.border) })
-    v.row("now", ui.Box { h: .Fixed(52.0), align: .Center, gap: 16.0, pad: ui.Insets.xy(16.0, 0.0), style: st }) { mut v =>
-        say(mut v, "label", "Right now", E_TEXT, ui.FACE_MEDIUM, th.muted)
-        v.stack("bar", ui.Box { w: .Fixed(bar_w), h: .Fixed(8.0) }) { mut v =>
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, bar_w, 8.0), radius: 4.0, fill: th.track })
-            let k = if part_on(fx, p) { std.f32.clamp(amount / full, 0.0, 1.0) } else { 0.0 }
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, bar_w * k, 8.0), radius: 4.0, fill: th.warn })
+    let bar_w: f32 = 90.0
+    v.row("now", ui.Box { w: .Hug, align: .Center, gap: 8.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.stack("bar", ui.Box { w: .Fixed(bar_w), h: .Fixed(6.0) }) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, bar_w, 6.0), radius: 3.0, fill: th.track })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, bar_w * std.f32.clamp(amount / full, 0.0, 1.0), 6.0), radius: 3.0, fill: th.warn })
         }
-        say(mut v, "words", words, E_BODY, ui.FACE_MEDIUM, if busy { th.text } else { th.muted })
+        say(mut v, "db", if amount > 0.2 { "−${fixed(amount, 1)} dB" } else { "0 dB" }, E_SMALL, ui.FACE_MEDIUM, if amount > 0.2 { th.text } else { th.faint })
     }
-}
-
-/// A setting: its name and meaning, the number to type and a slider.
-priv fn field_row(s: State, t: Target, fx: proto.Effects, f: FxField, w: f32, mut v: ui.View<Msg>) {
-    let th = s.theme
-    let info = field_info(f)
-    let value = field_get(fx, f)
-    let label_w = std.f32.clamp(w * 0.4, 170.0, 300.0)
-    let slider_w = std.f32.max(w - label_w - 150.0 - 40.0, 80.0)
-    v.row(field_key(f), ui.Box { h: .Fixed(62.0), align: .Center, gap: 20.0 }) { mut v =>
-        v.col("words", ui.Box { w: .Fixed(label_w), gap: 3.0 }) { mut v =>
-            say(mut v, "label", info.label, E_BODY, ui.FACE_SEMIBOLD, th.text)
-            v.text("hint", info.hint, v.style(ink(E_SMALL, ui.FACE_REGULAR, th.muted)))
-        }
-        number_field(s, mut v, "value", .Param { f }, show_value(info, value), info.label, info.unit, 96.0)
-        slider(s, t, .Field { f }, field_pos(info, value), slider_w, mut v)
-    }
-}
-
-priv fn field_key(f: FxField) -> str {
-    match f {
-        .GateThreshold => "gate-threshold", .GateRange => "gate-range", .GateAttack => "gate-attack", .GateHold => "gate-hold", .GateRelease => "gate-release"
-        .CompThreshold => "comp-threshold", .CompRatio => "comp-ratio", .CompMakeup => "comp-makeup", .CompKnee => "comp-knee", .CompAttack => "comp-attack", .CompRelease => "comp-release"
-        .LimitCeiling => "limit-ceiling", .LimitRelease => "limit-release"
-    }
+    hover_tip(mut v, "How much it turns the sound down right now.")
 }
 
 /// A box to type a number into, `w` wide, with its unit after it. Enter or leaving it uses the
@@ -344,51 +320,6 @@ pub fn number_field(s: State, mut v: ui.View<Msg>, id: str, key: FieldKey, value
     }
 }
 
-/// A slider at `pos`, 0..1, `w` wide. Dragging it moves the setting as far as the pointer goes.
-priv fn slider(s: State, t: Target, param: Param, pos: f32, w: f32, mut v: ui.View<Msg>) {
-    let th = s.theme
-    let dragging = s.drag.is_some()
-    v.stack("slider", ui.Box { w: .Fixed(w), h: .Fixed(28.0) }) { mut v =>
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 12.0, w, 5.0), radius: 2.5, fill: th.track })
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 12.0, w * pos, 5.0), radius: 2.5, fill: th.accent })
-        v.col("knob", ui.Box { h: .Fill, pad: ui.Insets { left: std.f32.clamp(w * pos - 8.0, 0.0, w - 16.0), top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-            v.decorative()
-            v.rect("face", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(th.text), shadow_blur: 4.0, shadow_dy: 1.0, shadow_alpha: 0.3 }) })
-        }
-        v.rect("hit", ui.Box { h: .Fill })
-    }
-    v.on_input({ move e =>
-        match e.kind {
-            .Down { .. } => .Send(.Grab { target: t, param, x: e.x, y: e.y, w, h: e.rect.h })
-            .Move => if dragging { .Send(.DragTo { x: e.x, y: e.y, fine: e.mods.shift }) } else { .Pass }
-            .Up { .. } | .Cancel => .Send(.Release)
-            _ => .Pass
-        }
-    })
-}
-
-priv fn denoise_detail(s: State, t: Target, w: f32, mut v: ui.View<Msg>) {
-    let th = s.theme
-    let st = v.style(ui.Style { radius: 10.0, bg: .Some(th.panel), border_w: 1.0, border: .Some(th.border), pad: ui.Insets.all(16.0) })
-    v.col("tips", ui.Box { w: .Fixed(std.f32.min(w, 680.0)), gap: 10.0, style: st }) { mut v =>
-        say(mut v, "title", "Good to know", E_BODY, ui.FACE_SEMIBOLD, th.text)
-        let lines = [
-            "It has no settings: it tells voice from noise by itself."
-            "It runs before the gate, so the gate hears the cleaned-up sound."
-            "If your voice sounds thin or watery, turn it off and use the gate alone."
-        ]
-        for i in 0..lines.len() {
-            v.row_ix(i, ui.Box { gap: 10.0 }) { mut v =>
-                say(mut v, "dot", "•", E_TEXT, ui.FACE_BOLD, th.muted)
-                v.text("text", lines[i], v.style(ink(E_TEXT, ui.FACE_REGULAR, th.text)))
-            }
-        }
-        if helper_of(s, t) == .Mic {
-            if t is .Strip { id } { big_button(mut v, "setup", "Let Set up my mic decide", false, th, mic_setup_msg(id)) }
-        }
-    }
-}
-
 // ---- Buttons a step larger than the mixer's ------------------------------------------------------
 
 pub fn big_w(mut v: ui.View<Msg>, label: str, primary: bool) -> f32 {
@@ -401,4 +332,12 @@ pub fn big_button(mut v: ui.View<Msg>, key: str, label: str, primary: bool, t: T
     let (bg, fg) = if primary { (t.accent, t.accent_text) } else { (t.raised, t.text) }
     let st = v.style(ui.Style { font: f, pad: ui.Insets.xy(0.0, 8.0), color: .Some(fg), radius: 8.0, bg: .Some(bg), hover_bg: .Some(ui.Color.mix_srgb(bg, if primary { t.bg } else { t.text }, 0.1)), pressed_bg: .Some(ui.Color.mix_srgb(bg, t.bg, 0.2)) })
     v.button_box(key, label, .Fixed(w), .Fixed(BIG_H), st, msg)
+}
+
+/// A quiet button: its words, lit on hover.
+pub fn small_button(mut v: ui.View<Msg>, key: str, label: str, t: Theme, move msg: Msg) {
+    let f = ui.Font.aligned(E_SMALL, ui.FACE_MEDIUM, .Center)
+    let w = v.measure_text(label, f) + 24.0
+    let st = v.style(ui.Style { font: f, pad: label_pad(30.0, E_SMALL, 0.0), color: .Some(t.faint), hover_color: .Some(t.text), radius: 7.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(t.raised), pressed_bg: .Some(t.border) })
+    v.button_box(key, label, .Fixed(w), .Fixed(30.0), st, msg)
 }

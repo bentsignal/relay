@@ -73,12 +73,35 @@ test "typed settings are kept in range and rounded as shown" {
 
 test "every setting is in its effect's list once, and sliders go end to end" {
     let all: Vec<FxField> = []
-    for p in [FxPart.Gate, .Compressor, .Limiter] { for f in fields_of(p) { assert !all.contains(f); all.push(f) } }
-    assert all.len() == 13
+    for p in [FxPart.Gate, .Compressor, .Limiter, .Pitch, .Distortion, .Reverb] { for f in fields_of(p) { assert !all.contains(f); all.push(f) } }
+    assert all.len() == 28
     for f in all {
         let info = field_info(f)
         assert info.lo < info.hi
         assert std.f32.abs(field_pos(info, info.lo)) < 0.001 && std.f32.abs(field_pos(info, info.hi) - 1.0) < 0.001
         assert std.f32.abs(field_at(info, 0.0) - std.f32.max(info.lo, if info.log { 0.01 } else { info.lo })) < 0.001
     }
+}
+
+test "each new setting is read and written where it belongs" {
+    let fx = proto.Effects {}
+    for p in [FxPart.Pitch, .Distortion, .Reverb] {
+        for f in fields_of(p) {
+            let info = field_info(f)
+            let mid = clean(info, field_at(info, 0.3))
+            field_set(mut fx, f, mid)
+            assert field_get(fx, f) == mid
+        }
+    }
+    assert fx.pitch.semitones != 0.0 && fx.reverb.decay_s != 1.6
+}
+
+test "a level at the bottom shows as off, and reset keeps an effect's switch" {
+    let info = field_info(.VerbEarly)
+    assert show_value(info, -60.0) == "Off" && show_value(info, -12.0) == "-12.0"
+    assert show_value(field_info(.CompThreshold), -60.0) == "-60.0"
+    let fx = proto.Effects { reverb: dsp.ReverbParams { enabled: true, decay_s: 9.0 } }
+    let back = reset_part(fx, .Reverb)
+    assert back.reverb.enabled && back.reverb.decay_s == dsp.ReverbParams {}.decay_s
+    assert parts_of(.Bus { id: 1 }).contains(FxPart.Reverb) && !parts_of(.Bus { id: 1 }).contains(FxPart.Gate)
 }

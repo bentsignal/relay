@@ -1,7 +1,8 @@
 /// Demo views of the effects editor, the mic setup and the level check, for trying them and for
 /// screenshots without a microphone: `RELAY_DEMO_VIEW=sound:<what>`. `<what>` is `part:<eq|gate|
-/// compressor|limiter|denoise>`, `band:<n>`, `presets`, `kind:<n>`, `reset`, `typing:<text>`,
-/// `busy` (effects on and working), `mic:<step>` (`intro`, `room`, `normal`, `loud`, `heard`,
+/// compressor|limiter|denoise|pitch|distortion|reverb>`, `band:<n>`, `presets` (the EQ's), `kind:<n>`,
+/// `reset`, `typing:<text>`, `fxpresets` (the preset menu), `save`, `delete`, `voice` (input 3 on a
+/// preset of the user's, changed since), `busy` (effects on and working), `mic:<step>` (`intro`, `room`, `normal`, `loud`, `heard`,
 /// `listening`, `applied`, `recording`, `playing`, `asking`, `finished`, `failed`) for input 3, and
 /// `levels:<off|fixed|tested>` for output 1.
 namespace app
@@ -12,8 +13,12 @@ pub fn State.sound_demo(mut s: State, rest: str) {
     let arg = if bits.len() > 1 { bits[1].clone() } else { "" }
     let n = (std.num.parse_u64(arg) ?? 0)
     if what == "part" {
-        for p in [FxPart.Denoise, .Gate, .Eq, .Compressor, .Limiter] { if part_key(p) == arg { s.sound.part = p } }
+        for p in [FxPart.Denoise, .Gate, .Eq, .Compressor, .Pitch, .Distortion, .Reverb, .Limiter] { if part_key(p) == arg { s.sound.part = p } }
     }
+    else if what == "fxpresets" { s.sound.popup = .FxPresets }
+    else if what == "save" { s.sound.popup = .NamePreset; s.sound.typing = .Some(Typing { key: .PresetName, text: "My radio voice" }) }
+    else if what == "delete" { s.sound.popup = .ConfirmDelete; s.sound.preset_old = "Late night" }
+    else if what == "voice" { s.demo_voice() }
     else if what == "band" { s.sound.band = n }
     else if what == "presets" { s.sound.popup = .Presets }
     else if what == "kind" { s.sound.popup = .Kind { i: n } }
@@ -22,6 +27,23 @@ pub fn State.sound_demo(mut s: State, rest: str) {
     else if what == "busy" { s.demo_busy() }
     else if what == "mic" { s.engine.mic_setup = demo_mic(arg) }
     else if what == "levels" { s.engine.levels = demo_levels_check(arg); s.sound.tested = arg == "tested" }
+}
+
+/// Input 3 on a preset of the user's, its reverb changed since; and another preset of theirs.
+priv fn State.demo_voice(mut s: State) {
+    let mine = proto.Preset {
+        name: "Late night"
+        eq: dsp.eq_preset("Warmer") ?? dsp.EqBand.default_layout(), eq_enabled: true
+        pitch: dsp.PitchParams { enabled: true, semitones: -2.0, cents: -15.0, accuracy: .High }
+        distortion: dsp.DistortionParams { enabled: true, drive_db: 14.0, shape: 0.35, bias: 0.25, tone_hz: 5200.0, dry_db: -12.0, wet_db: -2.0 }
+        reverb: dsp.ReverbParams { enabled: true, dry_db: 0.0, reverb_db: -9.0, early_db: -12.0, decay_s: 2.8, predelay_ms: 35.0, low_cut_hz: 160.0, high_cut_hz: 5000.0 }
+    }
+    s.engine.presets = [mine.clone(), proto.Preset { name: "Stream voice", eq: dsp.eq_preset("Voice clarity") ?? dsp.EqBand.default_layout(), eq_enabled: true }]
+    for x in mut s.engine.mixer.strips {
+        if x.id != 3 { continue }
+        x.effects = mine.put_on(x.effects)
+        x.effects.reverb.decay_s = 3.4
+    }
 }
 
 /// The microphone with the settings the setup would give it.

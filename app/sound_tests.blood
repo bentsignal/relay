@@ -138,7 +138,7 @@ test "typing into a setting's box and pressing Enter sets it" {
         s.fx = .Some(mic)
         s.sound.part = .Compressor
         step(mut w, s)
-        let field = sheet("body").child("detail").child("settings").child("comp-threshold").child("value").child("box").child("field")
+        let field = sheet("body").child("detail").child("settings").child("fields").child("comp-threshold").child("value").child("box").child("field")
         assert w.rect_of(field).is_some()
         w.input_with(mut s, .Focus { id: field }, draw, test_on)
         w.input_with(mut s, .Key { key: .End }, draw, test_on)

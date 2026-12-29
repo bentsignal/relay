@@ -1,5 +1,5 @@
 /// The EQ in the effects editor: the curve on a grid of pitches and levels with a numbered point
-/// for each band, the presets and Reset EQ, and a row per band to type its numbers into.
+/// for each band, ready-made curves, and a row per band to type its numbers into.
 namespace app
 
 /// Room left of the picture for the dB marks, and under it for the Hz marks.
@@ -9,8 +9,9 @@ priv const HANDLE: f32 = 24.0
 priv const ROW_H: f32 = 48.0
 
 pub fn eq_detail(s: State, t: Target, fx: proto.Effects, w: f32, body_h: f32, mut v: ui.View<Msg>) {
-    let gh = std.f32.clamp(body_h * 0.46, 190.0, 320.0)
+    let gh = std.f32.clamp(body_h * 0.42, 180.0, 300.0)
     eq_graph(s, t, fx, w, gh, mut v)
+    hover_tip(mut v, "Drag a point; Shift for fine steps; the wheel for width; twice to switch a band off.")
     eq_tools(s, fx, w, mut v)
     if s.sound.popup == .Presets { preset_list(s, fx, w, mut v) }
     band_table(s, fx, w, mut v)
@@ -112,12 +113,10 @@ priv fn eq_tools(s: State, fx: proto.Effects, w: f32, mut v: ui.View<Msg>) {
     let current = dsp.eq_preset_of(fx.eq)
     let shown = if current.is_empty() { "Your own" } else { current }
     v.row("tools", ui.Box { w: .Fixed(w), h: .Fixed(BIG_H), align: .Center, gap: 12.0 }) { mut v =>
-        say(mut v, "label", "Preset", E_BODY, ui.FACE_MEDIUM, th.muted)
+        say(mut v, "label", "Curve", E_BODY, ui.FACE_MEDIUM, th.muted)
         let open = s.sound.popup == .Presets
         big_button(mut v, "presets", "${shown}  ${if open { "▴" } else { "▾" }}", false, th, .Sound { m: .Open { popup: .Presets } })
-        v.space()
-        say(mut v, "hint", "Drag a point; Shift for fine steps; wheel for width", E_SMALL, ui.FACE_REGULAR, th.faint)
-        big_button(mut v, "reset-eq", "Reset EQ", false, th, .Sound { m: .ResetEq })
+        hover_tip(mut v, "Ready-made EQ curves. They change only the EQ.")
     }
 }
 
@@ -132,11 +131,11 @@ priv fn preset_list(s: State, fx: proto.Effects, w: f32, mut v: ui.View<Msg>) {
             let name = names[i]
             let on = name == current
             let row = v.style(ui.Style { radius: 7.0, bg: .Some(if on { tint(th.accent, 0.14) } else { ui.Color.clear() }), hover_bg: .Some(th.card_hover) })
-            v.row_ix(i, ui.Box { h: .Fixed(40.0), align: .Center, gap: 14.0, pad: ui.Insets.xy(12.0, 0.0), style: row }) { mut v =>
+            v.row_ix(i, ui.Box { h: .Fixed(38.0), align: .Center, gap: 14.0, pad: ui.Insets.xy(12.0, 0.0), style: row }) { mut v =>
                 v.on_click(.Sound { m: .Preset { name: name.clone() } })
-                v.row("name", ui.Box { w: .Fixed(150.0) }) { mut v => say(mut v, "t", name, E_BODY, ui.FACE_SEMIBOLD, if on { th.accent } else { th.text }) }
-                say_fit(mut v, "about", dsp.eq_preset_about(name), w - 200.0, E_TEXT, ui.FACE_REGULAR, th.muted)
+                say(mut v, "t", name, E_BODY, if on { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, if on { th.accent } else { th.text })
             }
+            hover_tip(mut v, dsp.eq_preset_about(name))
         }
     }
 }
@@ -223,9 +222,9 @@ priv fn kind_list(s: State, b: dsp.EqBand, i: u64, w: f32, mut v: ui.View<Msg>) 
             let row = v.style(ui.Style { radius: 7.0, bg: .Some(if on { tint(th.accent, 0.14) } else { ui.Color.clear() }), hover_bg: .Some(th.card_hover) })
             v.row_ix(j, ui.Box { h: .Fixed(38.0), align: .Center, gap: 14.0, pad: ui.Insets.xy(12.0, 0.0), style: row }) { mut v =>
                 v.on_click(.Sound { m: .Kind { i, kind: k } })
-                v.row("name", ui.Box { w: .Fixed(150.0) }) { mut v => say(mut v, "t", kind_name(k), E_BODY, ui.FACE_SEMIBOLD, if on { th.accent } else { th.text }) }
-                say_fit(mut v, "line", kind_line(k), w - 200.0, E_TEXT, ui.FACE_REGULAR, th.muted)
+                say(mut v, "t", kind_name(k), E_BODY, if on { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, if on { th.accent } else { th.text })
             }
+            hover_tip(mut v, kind_line(k))
         }
     }
 }

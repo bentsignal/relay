@@ -70,7 +70,10 @@ test "parts of the effects switch on and off, and reset" {
     let back = reset(loud, "eq")?
     assert back.eq == fx.eq && !back.eq_enabled && back.limiter.enabled && back.denoise
     assert reset(loud, "all")? == fx
-    assert (try { let _ = switched(fx, "reverb", true)?; 0u8 } catch { Failed { code, .. } => code }) == 2
+    assert (try { let _ = switched(fx, "chorus", true)?; 0u8 } catch { Failed { code, .. } => code }) == 2
+    let wet = with_fields(switched(switched(fx, "reverb", true)?, "pitch", true)?, ["reverb.decay_s=3", "pitch.semitones=-4"])?
+    assert wet.reverb.enabled && wet.reverb.decay_s == 3.0 && wet.pitch.semitones == -4.0
+    assert reset(wet, "reverb")?.reverb == fx.reverb
 }
 
 test "the words and options after relayctl" {
