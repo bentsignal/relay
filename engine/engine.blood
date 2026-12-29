@@ -212,7 +212,7 @@ priv fn Engine.open_source(mut e: Engine, src: proto.Source, denoise: bool) -> (
             let (writer, reader) = mixer.pipe(48000, 24000)
             virt_set_denoise(e.virt, index, denoise)
             match move e.virt_jobs.send(.Playback { index, writer }) {
-                .Ok(()) => (mixer.Source.bridged(mixer.InputBridge.new(move reader, mixer.BridgeTuning.device())), .Virtual, "")
+                .Ok(()) => (mixer.Source.bridged(mixer.InputBridge.new(move reader, mixer.BridgeTuning.usb())), .Virtual, "")
                 .Err(err) => { close_virt_job(unsent(move err)); reader.close(); (mixer.Source.silence(), .Nothing, "") }
             }
         }

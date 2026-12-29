@@ -9,10 +9,11 @@ namespace engine
 pub const MOST_VIRTUAL: u64 = 4
 priv const SLOTS: u64 = MOST_VIRTUAL * 2
 
-/// How much a microphone may hold ahead of Windows reading it: Windows takes 10 ms at a time, so a
-/// little more than that, and more if it takes more. The rest waits in the mixer's pipe, where the
-/// bus's clock bridge sees it.
-priv const MIC_AHEAD: u64 = 576
+/// How much a microphone may hold ahead of Windows reading it: two of Windows' reads (it takes 10 ms
+/// at a time) and a little more. Windows asks for the next only as one finishes, and when it asks
+/// late the two come close together; holding one read's worth left a gap each time. The rest waits
+/// in the mixer's pipe, where the bus's clock bridge sees it.
+priv const MIC_AHEAD: u64 = 1056
 priv const MIC_MARGIN: u64 = 96
 
 /// What the engine and the virtual devices' task share.
@@ -100,7 +101,7 @@ pub fn Ends.new() -> Ends {
 }
 
 /// Runs until `virt_quit`. `client` is usbip.exe, found before (the search needs the environment).
-pub fn virt_task(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.sync.Channel<VirtJob>, client: Option<str>, mic_terminal: u16) needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.Log, std.tasks.Tasks, mixer.Pacer, codec.Native } {
+pub fn virt_task(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.sync.Channel<VirtJob>, client: Option<str>, mic_terminal: u16) needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.Log, std.tasks.Tasks, mixer.Pacer, usbip.Realtime, codec.Native } {
     let ends = Ends.new()
     loop {
         take_jobs(jobs, mut ends)
@@ -137,7 +138,7 @@ priv fn idle(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.sync.Ch
     }
 }
 
-priv fn run_devices(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.sync.Channel<VirtJob>, mut ends: Ends, client: Option<str>, mic_terminal: u16) needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.Log, std.tasks.Tasks, mixer.Pacer, codec.Native } {
+priv fn run_devices(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.sync.Channel<VirtJob>, mut ends: Ends, client: Option<str>, mic_terminal: u16) needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.Log, std.tasks.Tasks, mixer.Pacer, usbip.Realtime, codec.Native } {
     let va = usbip.VirtualAudio.slots(usbip.DEFAULT_PORT, SLOTS, client.clone())
     if !va.client_found() {
         set_state(ctl, .Error { why: "Relay's USB/IP client is missing. Reinstall Relay." })
@@ -158,6 +159,8 @@ priv fn run_devices(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: std.
     scope {
         let server = fork { va.serve(listener) }
         let plugger = fork { keep_plugged(ctl, va, mic_terminal, done) }
+        // Each millisecond counts here as in the mixer.
+        let _ = mixer.Pacer.promote(48)
         let next = mixer.Pacer.now_ns()
         loop {
             take_jobs(jobs, mut ends)
@@ -280,9 +283,13 @@ priv fn move_sound(va: usbip.VirtualAudio, mut ends: Ends, denoise: u64, present
         let mic = std.mem.replace(mut ends.mics[i], .None)
         match move mic {
             .Some(r) => {
-                if present >> slot & 1 == 0 { r.close() } else {
+                if present >> slot & 1 == 0 { r.close() } else if !va.devices[slot].capturing() {
+                    // Nobody records: let the bus's sound go rather than pile up in the pipe.
+                    let _ = r.skip(r.fill_frames())
+                    close_reader(std.mem.replace(mut ends.mics[i], .Some(move r)))
+                } else {
                     let have = va.devices[slot].capture.fill_frames()
-                    let ahead = std.num.max(MIC_AHEAD, va.devices[slot].capture.max_read().to_u64() + MIC_MARGIN)
+                    let ahead = std.num.max(MIC_AHEAD, va.devices[slot].capture.max_read().to_u64() * 2 + MIC_MARGIN)
                     if have < ahead {
                         let n = std.num.min(std.num.min(ahead - have, r.fill_frames()), room)
                         if n > 0 {
