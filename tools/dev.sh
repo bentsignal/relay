@@ -39,8 +39,9 @@ rm -rf -- "$work"
 mkdir -p "$work"
 gh release view dev >/dev/null 2>&1 || gh release create dev --prerelease --latest=false --target main --title "Builds to try" \
   --notes "Not releases. Relay offers these under Settings, Builds, to those who turn on builds that are not released yet."
+assets="$(gh release view dev --json assets --jq '.assets[].name' | tr -d '\r')"
 for name in dev.json dev.osx.json; do
-  if gh release view dev --json assets --jq '.assets[].name' | tr -d '\r' | grep -qx "$name"; then
+  if grep -qx "$name" <<<"$assets"; then
     gh release download dev --pattern "$name" --dir "$work"
   fi
 done
