@@ -2,7 +2,7 @@
 namespace proto
 
 /// Raised whenever the messages change so that an older window and a newer engine can't talk.
-pub const IPC_VERSION: u32 = 2
+pub const IPC_VERSION: u32 = 3
 
 // ------------------------------------------------------------------ Mixer
 
