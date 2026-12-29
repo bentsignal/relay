@@ -38,7 +38,7 @@ priv fn settle(mut s: State, p: Post) needs { win.Os } {
 
 /// A card's part: `rest` below the card of `t` in group `g`.
 priv fn part(t: Target, g: Group) -> ui.Id {
-    ui.key("window").child("root").child("mixer").child("cards").child(group_key(g)).child("list").child(card_key(t)).child("card")
+    cards_key().child(group_key(g)).child("list").child(card_key(t)).child("card")
 }
 
 test "pressing an output on an input sends it there, and again stops it" {
@@ -129,6 +129,21 @@ test "resting on an output says who will hear it" {
     } }
 }
 
+test "resting on Apps hear says which mic to pick in apps" {
+    provide { std.Unsafe } { provide { win.Api, win.Call, mac.Api, std.sys.Host } {
+        let p = Post { mail: std.sync.Mutex.new(Mail {}) }
+        let (s, w) = default_window()
+        step(mut w, s)
+        let .Some(r) = w.rect_of(cards_key().child(group_key(.AppsHear)).child("head").child("hint")) else { assert false; return }
+        w.input_with(mut s, .Move { x: r.x + 10.0, y: r.y + 6.0 }, draw, test_on)
+        settle(mut s, p)
+        let .Some(tip) = s.tip else { assert false; return }
+        assert tip.text.starts_with("Pick ") && tip.text.ends_with(" as the mic in Discord or OBS")
+        let Post { mail } = move p
+        let _ = mail.into_inner()
+    } }
+}
+
 test "a group's + offers only what fits it and isn't there yet" {
     provide { std.sys.Host } {
         let (s, _w) = default_window()
@@ -182,4 +197,37 @@ test "the card says which way sound goes" {
     assert sound_text(m, p) == "Sound both ways"
     assert sound_text(m, proto.Peer { id: "pc", name: "PC" }) == "Sending sound"
     assert sound_text(proto.MixerConfig {}, proto.Peer { id: "pc", name: "PC" }) == ""
+}
+
+test "the wheel slides the cards smoothly and a trackpad moves them as far as it went" {
+    provide { std.Unsafe } { provide { win.Api, win.Call, mac.Api, std.sys.Host } {
+        let p = Post { mail: std.sync.Mutex.new(Mail {}) }
+        let s = State { connected: true, ever: true }
+        if read_demo("app/demo/busy.json") is .Some(e) { s.take_state(e.clone()) }
+        // Too narrow for all the cards.
+        let w = ui.Scene.open<Msg>(4096, 760.0, 620.0)
+        step(mut w, s)
+        let mic = part(.Strip { id: 1 }, .Mics)
+        let .Some(r) = w.rect_of(mic) else { assert false; return }
+        let x0 = r.x
+        // Over a group's title, where nothing else takes the wheel.
+        let .Some(head) = w.rect_of(cards_key().child(group_key(.Mics)).child("head")) else { assert false; return }
+        let (hx, hy) = (head.x + 20.0, head.y + 10.0)
+        // One notch down: the cards ease 96 points left and land there.
+        w.input_with(mut s, ui.Input.Wheel { x: hx, y: hy, dy: 24.0 }, draw, test_on)
+        settle(mut s, p)
+        assert s.scroll_to == 96.0 && s.scroll_x == 0.0
+        let turns: u64 = 0
+        while s.tick(s.now + SECOND / 60) { turns += 1 }
+        assert turns > 3
+        step(mut w, s)
+        let .Some(r) = w.rect_of(mic) else { assert false; return }
+        assert std.f32.abs(r.x - (x0 - 96.0)) < 0.01
+        // A trackpad's small step moves them at once, by as much.
+        w.input_with(mut s, ui.Input.Wheel { x: hx, y: hy, dx: 5.0, dy: 0.0 }, draw, test_on)
+        settle(mut s, p)
+        assert s.scroll_x == 101.0 && !s.tick(s.now + SECOND / 60)
+        let Post { mail } = move p
+        let _ = mail.into_inner()
+    } }
 }

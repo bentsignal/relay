@@ -136,6 +136,8 @@ priv fn window(p: Post, demo: str) -> u8 needs { win.Os, std.Unsafe, std.sys.Fs,
             }
         }
         if s.dirty { r.invalidate(ui.app.MAIN); s.dirty = false }
+        // While the cards glide, the next frame comes when the screen takes it, not after a wait.
+        if s.gliding() { r.wake_now() }
     }
     0
 }

@@ -23,6 +23,9 @@ priv const ITEM_GAP: f32 = 5.0
 /// One line of wheel travel in the toolkit's points. A notch is 24 points here, and three lines
 /// (Windows' default) in the Rust window, whose steps were per line.
 pub const WHEEL_LINE: f32 = 8.0
+/// A notch of the wheel, in the toolkit's points, and how far it moves the cards.
+priv const NOTCH: f32 = 24.0
+priv const NOTCH_TRAVEL: f32 = 96.0
 /// Points of drag that sweep a fader end to end, as in the Rust window.
 priv const FADER_SPAN: f32 = 220.0
 /// The shortest a fader is drawn.
@@ -83,93 +86,98 @@ pub fn fit_for(room: f32, buses: u64) -> Fit {
     .Tight
 }
 
-/// The groups, in a row that moves sideways by whole cards when they don't fit.
+/// The groups, in a row that slides sideways when they don't fit: by the wheel, a trackpad, or
+/// the bar under them.
 priv fn cards(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
     let t = s.theme
     let mix = s.engine.mixer
     let ls = lanes(mix)
-    let total: f32 = 2.0 * EDGE
-    let inputs: u64 = 0
-    for l in ls {
-        total += lane_w(l) + LANE_GAP
-        if l.group.is_input() { inputs += 1 }
-    }
-    // The line between inputs and outputs, with a gap each side.
-    total += 1.0
+    let total = row_w(ls)
     let over = total > w
     let bar_h: f32 = if over { 12.0 } else { 0.0 }
-    let last = last_first(ls, w)
-    let first = if over { std.num.min(s.first, last) } else { 0 }
+    let most = std.f32.max(total - w, 0.0)
+    // Whole points, so text doesn't blur while it rests.
+    let off = std.f32.round(std.f32.clamp(s.scroll_x, 0.0, most))
     let room = h - bar_h - 2.0 * EDGE - 8.0
     let fit = fit_for(room - LANE_HEAD, mix.buses.len())
     let card_h = std.f32.max(room - head_h(fit), 160.0)
-    v.row("cards", ui.Box { h: .Fixed(std.f32.max(h - bar_h, 0.0)), gap: LANE_GAP, pad: ui.Insets.all(EDGE), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-        let skip = first
-        let shown_in = false
-        let line_drawn = false
-        for i in 0..ls.len() {
-            let l = ls[i]
-            let n = l.slots()
-            if skip >= n { skip -= n; continue }
-            if !l.group.is_input() && shown_in && !line_drawn {
-                v.rect("between", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(t.border) }) })
-                line_drawn = true
+    let clip = v.style(ui.Style { clip_children: true })
+    v.row("cards", ui.Box { w: .Fixed(w), h: .Fixed(std.f32.max(h - bar_h, 0.0)), style: clip }) { mut v =>
+        // The groups end at the slide's right edge, so they start `off` points left of the window's.
+        v.row("slide", ui.Box { w: .Fixed(std.f32.max(total, w) - off), h: .Fill, justify: .End }) { mut v =>
+            v.row("lanes", ui.Box { w: .Fixed(std.f32.max(total, w)), h: .Fill, gap: LANE_GAP, pad: ui.Insets.all(EDGE) }) { mut v =>
+                let shown_in = false
+                let line_drawn = false
+                for l in ls {
+                    if !l.group.is_input() && shown_in && !line_drawn {
+                        v.rect("between", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(t.border) }) })
+                        line_drawn = true
+                    }
+                    if l.group.is_input() { shown_in = true }
+                    lane(s, l, card_h, fit, mut v)
+                }
             }
-            if l.group.is_input() { shown_in = true }
-            lane(s, l, skip, card_h, fit, mut v)
-            skip = 0
         }
     }
     if !over { return }
     v.on_input({ move e =>
         match e.kind {
-            .Wheel { dx, dy, .. } => {
+            .Wheel { dx, dy, precise } => {
                 let d = if std.f32.abs(dx) > std.f32.abs(dy) { dx } else { dy }
-                if std.f32.abs(d) < 0.5 { .Take } else { .Send(.Shift { by: if d > 0.0 { 1 } else { -1 }, last }) }
+                if std.f32.abs(d) < 0.01 { .Take } else { .Send(wheel_scroll(d, precise, most)) }
             }
             _ => .Pass
         }
     })
     // A bar under the cards shows where they are; dragging it moves them.
-    let shown = std.f32.clamp((w - EDGE * 2.0) / (total - EDGE * 2.0), 0.05, 1.0)
+    let shown = std.f32.clamp(w / total, 0.05, 1.0)
     let track_w = w - EDGE * 2.0
     v.col("bar", ui.Box { h: .Fixed(bar_h), pad: ui.Insets { left: EDGE, top: 0.0, right: EDGE, bottom: 6.0 } }) { mut v =>
         v.stack("track", ui.Box { h: .Fixed(6.0) }) { mut v =>
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, track_w, 6.0), radius: 3.0, fill: t.raised })
-            let at = (if last > 0 { first.to_f32() / last.to_f32() } else { 0.0 }) * (1.0 - shown) * track_w
+            let at = off / most * (1.0 - shown) * track_w
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at, 0.0, shown * track_w, 6.0), radius: 3.0, fill: t.faint })
             v.rect("hit", ui.Box { h: .Fill })
         }
-        v.on_drag({ e => if e.kind is .Cancel { .None } else { .Some(.ShiftTo { at: e.ratio_x(), last }) } })
+        // The middle of the thumb follows the pointer.
+        v.on_drag({ e => if e.kind is .Cancel { .None } else { .Some(.ScrollTo { at: bar_to_scroll(e.ratio_x(), shown, most), most }) } })
     }
 }
 
-/// How wide the groups are once the first `skip` cards are scrolled past.
-priv fn width_from(ls: [Lane], skip: u64) -> f32 {
-    let left = skip
-    let w: f32 = 0.0
+/// How wide the groups are side by side, with the room around them.
+pub fn row_w(ls: [Lane]) -> f32 {
+    let w = 2.0 * EDGE
     let ins = false
     let outs = false
+    let n: u64 = 0
     for l in ls {
-        let n = l.slots()
-        if left >= n { left -= n; continue }
-        let rest = (n - left).to_f32()
-        w += std.f32.max(rest * CARD_W + (rest - 1.0) * CARD_GAP, LANE_MIN) + LANE_GAP
+        w += lane_w(l)
+        n += 1
         if l.group.is_input() { ins = true } else { outs = true }
-        left = 0
     }
-    // The line between inputs and outputs.
-    if ins && outs { w += 1.0 + LANE_GAP }
-    w - LANE_GAP
+    // The line between inputs and outputs is one more thing in the row.
+    if ins && outs { w += 1.0; n += 1 }
+    if n > 1 { w += (n - 1).to_f32() * LANE_GAP }
+    w
 }
 
-/// The furthest the cards scroll: the first card shown when the last one reaches the right edge.
-pub fn last_first(ls: [Lane], w: f32) -> u64 {
-    let n: u64 = 0
-    for l in ls { n += l.slots() }
-    for k in 0..n { if width_from(ls, k) <= w - 2.0 * EDGE { return k } }
-    if n > 0 { n - 1 } else { 0 }
+/// What a turn of the wheel does: a notch eases most of a card along; a trackpad's finer steps
+/// move the cards as far as the fingers went.
+pub fn wheel_scroll(d: f32, precise: bool, most: f32) -> Msg {
+    let notches = d / NOTCH
+    // Windows doesn't say which is which: a notch comes in whole steps.
+    let notch = !precise && std.f32.abs(notches - std.f32.round(notches)) < 0.01
+    .Scroll { by: if notch { notches * NOTCH_TRAVEL } else { d }, most, smooth: notch }
 }
+
+/// Where the cards go when the bar is dragged to `ratio` of its width, with a thumb `shown` wide.
+pub fn bar_to_scroll(ratio: f32, shown: f32, most: f32) -> f32 {
+    if shown >= 1.0 { return 0.0 }
+    std.f32.clamp((ratio - shown / 2.0) / (1.0 - shown), 0.0, 1.0) * most
+}
+
+/// The row the groups are in.
+pub fn cards_key() -> ui.Id { ui.key("window").child("root").child("mixer").child("cards").child("slide").child("lanes") }
 
 /// A card's key, which stays the same while the card is there wherever it stands.
 pub fn card_key(t: Target) -> str { match t { .Strip { id } => "s${id}", .Bus { id } => "b${id}" } }
@@ -180,15 +188,14 @@ pub fn card_name_field(s: State, t: Target) -> ui.Id {
         .Strip { id } => if s.strip_at(id) is .Some(i) { strip_group(s.engine.mixer.strips[i].source) } else { Group.Mics }
         .Bus { id } => if s.bus_at(id) is .Some(i) { bus_group(s.engine.mixer.buses[i].sink) } else { Group.YouHear }
     }
-    ui.key("window").child("root").child("mixer").child("cards").child(group_key(g)).child("list").child(card_key(t)).child("card").child("title").child("name")
+    cards_key().child(group_key(g)).child("list").child(card_key(t)).child("card").child("title").child("name")
 }
 
-/// A group: its title, the line about it and its `+`, then its cards from `skip` on.
-priv fn lane(s: State, l: Lane, skip: u64, card_h: f32, fit: Fit, mut v: ui.View<Msg>) {
+/// A group: its title, the line about it and its `+`, then its cards.
+priv fn lane(s: State, l: Lane, card_h: f32, fit: Fit, mut v: ui.View<Msg>) {
     let t = s.theme
     let g = l.group
-    let lw = lane_w(l) - (skip.to_f32() * (CARD_W + CARD_GAP))
-    let w = std.f32.max(lw, LANE_MIN)
+    let w = lane_w(l)
     v.col(group_key(g), ui.Box { w: .Fixed(w), gap: 8.0 }) { mut v =>
         v.col("head", ui.Box { h: .Fixed(head_h(fit)), gap: 2.0 }) { mut v =>
             v.row("top", ui.Box { h: .Fixed(28.0), align: .Center, gap: 8.0 }) { mut v =>
@@ -198,12 +205,14 @@ priv fn lane(s: State, l: Lane, skip: u64, card_h: f32, fit: Fit, mut v: ui.View
                 if add { plus(mut v, g, t) }
             }
             if fit != .Tight { v.col("hint", ui.Box { w: .Fixed(w - 8.0), h: .Fixed(LANE_HEAD - 30.0 - 2.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-                v.text("text", group_hint(g, mic_name(s, first_virtual(s, .Mic))), v.style(ink(T_SMALL, ui.FACE_REGULAR, t.muted)))
+                v.text("text", group_hint(g), v.style(ink(T_SMALL, ui.FACE_REGULAR, t.muted)))
             } }
         }
+        let tip = group_tip(g, mic_name(s, first_virtual(s, .Mic)))
+        if !tip.is_empty() { hover_tip(mut v, tip) }
         v.row("list", ui.Box { h: .Fixed(card_h), gap: CARD_GAP }) { mut v =>
             if l.cards.is_empty() { empty_card(s, g, card_h, mut v); return }
-            for i in skip..l.cards.len() {
+            for i in 0..l.cards.len() {
                 let target = l.cards[i]
                 v.col(card_key(target), ui.Box { w: .Fixed(CARD_W) }) { mut v =>
                     match target {

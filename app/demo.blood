@@ -4,7 +4,7 @@
 /// `tip:<text>`, `fx:strip:<id>`, `fx:bus:<id>`, `menu:add:<group>` (`mics`, `computer`, `from-net`,
 /// `you-hear`, `apps-hear`, `to-net`), `menu:strip:<id>`, `menu:bus:<id>`, `menu:apps:<strip id>`, `menu:share:<peer>`,
 /// `peer:<id>`, `rename:device`, `rename:strip:<id>`, `rename:virtual:<speaker|mic>:<index>`,
-/// `notice:<text>`, `error:<text>`, `sound:<what>` (see `sounddemo.blood`) and `scroll:<cards>`.
+/// `notice:<text>`, `error:<text>`, `sound:<what>` (see `sounddemo.blood`) and `scroll:<points>`.
 /// `RELAY_DEMO_LOG=<file>` collects the commands the window sends, one JSON line each.
 namespace app
 
@@ -49,7 +49,7 @@ priv fn State.open_demo(mut s: State, part: str) {
     else if what == "notice" { s.tell(rest, false) }
     else if what == "error" { s.tell(rest, true) }
     else if what == "sound" { s.sound_demo(rest) }
-    else if what == "scroll" { s.first = std.num.parse_u64(arg) ?? 0 }
+    else if what == "scroll" { s.scroll_x = (std.num.parse_u64(arg) ?? 0).to_f32(); s.scroll_to = s.scroll_x }
     else if what == "rename" {
         let kind = if bits.len() > 2 && bits[2] == "mic" { proto.VirtualKind.Mic } else { proto.VirtualKind.Speaker }
         let index = if bits.len() > 3 { (std.num.parse_u64(bits[3]) ?? 0).to_u8() } else { 0 }

@@ -101,10 +101,11 @@ pub enum Msg {
     NameText { text: str }
     NameDone
     NameCancel
-    /// Moves the mixer sideways by whole cards, no further than `last`, the first card shown when
-    /// the last is at the right edge.
-    Shift { by: i64, last: u64 }
-    ShiftTo { at: f32, last: u64 }
+    /// Slides the mixer's cards sideways by `by` points, no further than `most`; `smooth` eases
+    /// there (a wheel's notch), otherwise they move at once (a trackpad).
+    Scroll { by: f32, most: f32, smooth: bool }
+    /// Slides them to `at` points (dragging the bar).
+    ScrollTo { at: f32, most: f32 }
     DismissNotice
     QuitRelay
     /// Each app's own volume (`appmix.blood`).
@@ -138,8 +139,10 @@ pub struct State {
     pub notice: str = ""
     pub notice_error: bool = false
     pub notice_at: i64 = 0
-    /// The first card the mixer shows, when there are more than fit.
-    pub first: u64 = 0
+    /// How far the mixer's cards are slid left, in points, when they don't all fit, and where
+    /// they are heading.
+    pub scroll_x: f32 = 0.0
+    pub scroll_to: f32 = 0.0
     pub theme: Theme = Theme.dark()
     /// Showing a state from a file, with no engine.
     pub demo: bool = false
@@ -326,8 +329,8 @@ pub fn State.on(mut s: State, p: Post, move m: Msg) needs { win.Os } {
             s.naming = .None
         }
         .NameCancel => s.naming = .None
-        .Shift { by, last } => s.first = std.num.clamp(std.num.min(s.first, last).to_i64() + by, 0, last.to_i64()).to_u64()
-        .ShiftTo { at, last } => s.first = std.num.min(std.f32.round(std.f32.clamp(at, 0.0, 1.0) * last.to_f32()).to_u64(), last)
+        .Scroll { by, most, smooth } => s.scroll_by(by, most, smooth)
+        .ScrollTo { at, most } => { s.scroll_to = std.f32.clamp(at, 0.0, most); s.scroll_x = s.scroll_to }
         .DismissNotice => s.notice = ""
         .QuitRelay => {
             p.send(.Command { command: .Quit })
@@ -335,13 +338,6 @@ pub fn State.on(mut s: State, p: Post, move m: Msg) needs { win.Os } {
         }
         .Apps { m } => s.on_apps(p, m)
     }
-}
-
-/// How many cards the mixer has, counting the card an empty group shows.
-pub fn State.cards(s: State) -> u64 {
-    let n: u64 = 0
-    for l in lanes(s.engine.mixer) { n += l.slots() }
-    n
 }
 
 priv fn State.grab(mut s: State, t: Target, param: Param, x: f32, y: f32, w: f32, h: f32) {
@@ -448,7 +444,6 @@ pub fn State.take_state(mut s: State, move n: proto.EngineState) {
     s.keep_app_drag(mut n)
     s.engine = n
     s.has_state = true
-    if s.first >= s.cards() { s.first = 0 }
 }
 
 /// New levels: peaks and RMS jump up at once and fall in `tick`.
@@ -471,12 +466,32 @@ priv fn State.take_level(mut s: State, t: Target, l: proto.Level) {
     s.meters.push(Meter { target: t, d: Disp { l: l.peak_l, r: l.peak_r, rms_l: l.rms_l, rms_r: l.rms_r, red: l.reduction_db, gate: l.gate_db, comp: l.comp_db, limit: l.limit_db, input: l.input_peak } })
 }
 
-/// Lets the meters fall at 24 dB a second and the notice go after five. True when something moved.
+/// Slides the mixer's cards by `by` points, from where they are heading.
+pub fn State.scroll_by(mut s: State, by: f32, most: f32, smooth: bool) {
+    let from = std.f32.clamp(s.scroll_to, 0.0, most)
+    s.scroll_x = std.f32.clamp(s.scroll_x, 0.0, most)
+    s.scroll_to = std.f32.clamp(from + by, 0.0, most)
+    if !smooth { s.scroll_x = s.scroll_to }
+}
+
+pub fn State.gliding(s: State) -> bool { s.scroll_x != s.scroll_to }
+
+/// Eases the cards toward where they are heading: most of the way in a tenth of a second, then
+/// the rest, landing on it. True while they move.
+pub fn State.glide(mut s: State, dt: f32) -> bool {
+    let gap = s.scroll_to - s.scroll_x
+    if gap == 0.0 { return false }
+    s.scroll_x = if std.f32.abs(gap) < 1.0 { s.scroll_to } else { s.scroll_x + gap * (1.0 - std.f32.exp(-20.0 * dt)) }
+    true
+}
+
+/// Lets the meters fall at 24 dB a second and the notice go after five, and the mixer glide. True
+/// when something moved.
 pub fn State.tick(mut s: State, now: i64) -> bool {
     let dt = std.f32.clamp((now - s.now).to_f32() / SECOND.to_f32(), 0.0, 0.5)
     s.now = now
     let fall = std.f32.pow(10.0, -24.0 * dt / 20.0)
-    let moved = false
+    let moved = s.glide(dt)
     for m in mut s.meters {
         if m.d.l > 0.0005 || m.d.r > 0.0005 || m.d.rms_l > 0.0005 || m.d.rms_r > 0.0005 { moved = true }
         m.d.l *= fall

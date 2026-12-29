@@ -47,6 +47,12 @@
     { "pid": 8812, "process": "firefox.exe", "name": "Firefox" },
     { "pid": 9001, "process": "Discord.exe", "name": "Discord" }
   ],
+  "app_volumes": [
+    { "key": "{spk-1}", "process": "explorer.exe", "name": "Explorer", "percent": 100.0, "playing": true, "path": "C:\\Windows\\explorer.exe" },
+    { "key": "{spk-1}", "process": "notepad.exe", "name": "Notepad", "percent": 64.0, "playing": true, "path": "C:\\Windows\\System32\\notepad.exe" },
+    { "key": "{spk-1}", "process": "mspaint.exe", "name": "Mspaint", "percent": 80.0, "muted": true, "path": "C:\\Windows\\System32\\mspaint.exe" },
+    { "key": "{spk-1}", "process": "Game.exe", "name": "Game", "percent": 100.0, "playing": true }
+  ],
   "virtual_audio": { "state": "Ready", "is_default": true },
   "network": {
     "this_id": "3f9a1c07b2e4", "this_name": "Studio PC", "enabled": true, "port": 47100,
