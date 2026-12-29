@@ -1,0 +1,225 @@
+/// Loads a built RelayAudio.driver the way Core Audio's server does, and plays its part: finds the
+/// factory by kAudioServerPlugInTypeUUID, initializes the driver with a stand-in host, then checks
+/// the devices and moves sound through them. Needs no install:
+///
+///   blood build halcheck.main -o out/mac/hal-check && out/mac/hal-check out/mac/RelayAudio.driver
+namespace halcheck
+
+@target(os: "macos")
+pub shareable extern service Cf {
+    fn url(alloc: u64, @ptr path: [u8], len: i64, dir: u8) -> u64 = "CFURLCreateFromFileSystemRepresentation";
+    fn plugin(alloc: u64, url: u64) -> u64 = "CFPlugInCreate";
+    fn factories(kind: u64) -> u64 = "CFPlugInFindFactoriesForPlugInType";
+    fn instance(alloc: u64, factory: u64, kind: u64) -> u64 = "CFPlugInInstanceCreate";
+    fn count(a: u64) -> i64 = "CFArrayGetCount";
+    fn at(a: u64, i: i64) -> u64 = "CFArrayGetValueAtIndex";
+    fn uuid(alloc: u64, lo: u64, hi: u64) -> u64 = "CFUUIDCreateFromUUIDBytes";
+    fn string(alloc: u64, @ptr bytes: [u8], len: i64, encoding: u32, external: u8) -> u64 = "CFStringCreateWithBytes";
+    fn utf8(s: u64, @ptr mut buf: [u8], size: i64, encoding: u32) -> u8 = "CFStringGetCString";
+    fn release(p: u64) = "CFRelease";
+    fn calloc(n: u64, size: u64) -> u64 = "calloc";
+    fn usleep(us: u32) -> i32 = "usleep";
+    fn add32(amount: i32, at: u64) -> i32 = "OSAtomicAdd32Barrier";
+}
+
+/// The driver's functions, called through its table.
+@target(os: "macos")
+pub shareable extern service Table {
+    @indirect fn refs(fp: u64, d: u64) -> u32;
+    @indirect fn query(fp: u64, d: u64, lo: u64, hi: u64, out: u64) -> i32;
+    @indirect fn initialize(fp: u64, d: u64, host: u64) -> i32;
+    @indirect fn has(fp: u64, d: u64, obj: u32, pid: i32, addr: u64) -> u8;
+    @indirect fn size(fp: u64, d: u64, obj: u32, pid: i32, addr: u64, qsize: u32, q: u64, out: u64) -> i32;
+    @indirect fn data(fp: u64, d: u64, obj: u32, pid: i32, addr: u64, qsize: u32, q: u64, room: u32, size_out: u64, out: u64) -> i32;
+    @indirect fn io(fp: u64, d: u64, dev: u32, client: u32) -> i32;
+    @indirect fn zero(fp: u64, d: u64, dev: u32, client: u32, sample: u64, host: u64, seed: u64) -> i32;
+    @indirect fn do_io(fp: u64, d: u64, dev: u32, stream: u32, client: u32, op: u32, frames: u32, info: u64, buf: u64, other: u64) -> i32;
+}
+
+@target(os: "macos")
+pub shareable extern service Stand {
+    @c_symbol("relay_hal_check_changed") fn changed() -> std.ffi.CFn<fn(u64, u32, u32, u64) -> i32>;
+}
+
+/// The stand-in host's PropertiesChanged: counts device list changes in the host's sixth word.
+@target(os: "macos") @c_fn("relay_hal_check_changed") pub fn changed(host: u64, obj: u32, _count: u32, _addrs: u64) -> i32 {
+    provide { std.Unsafe } { provide { Cf } { if obj == 1 { let _ = Cf.add32(1, host + 40) }; 0 } }
+}
+
+priv fn r32(at: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr<u32>.from_raw(at).read() }
+priv fn r64(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr<u64>.from_raw(at).read() }
+priv fn rf32(at: u64) -> f32 needs { std.Unsafe } { std.ffi.Ptr<f32>.from_raw(at).read() }
+priv fn w32(at: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr<u32>.from_raw(at).write(v) }
+priv fn w64(at: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr<u64>.from_raw(at).write(v) }
+priv fn wf32(at: u64, v: f32) needs { std.Unsafe } { std.ffi.MutPtr<f32>.from_raw(at).write(v) }
+priv fn wf64(at: u64, v: f64) needs { std.Unsafe } { std.ffi.MutPtr<f64>.from_raw(at).write(v) }
+
+priv fn code(s: str) -> u32 {
+    let b = std.bytes.of_str(s)
+    b[0].to_u32() << 24 | b[1].to_u32() << 16 | b[2].to_u32() << 8 | b[3].to_u32()
+}
+
+/// What went wrong.
+priv struct Bad { why: str }
+
+priv fn bad(why: str) -> Bad { Bad { why: why.clone() } }
+
+priv struct Driver { d: u64, table: u64, scratch: u64 }
+
+priv fn fp(dr: Driver, slot: u64) -> u64 needs { std.Unsafe } { r64(dr.table + slot * 8) }
+
+/// Reads a property into the driver's scratch memory; its size, or a failure.
+priv fn read(dr: Driver, obj: u32, sel: str, scope: str, q: u64) -> u32 needs { Table, std.Unsafe } fails { Bad } {
+    let addr = dr.scratch
+    w32(addr, code(sel))
+    w32(addr + 4, code(scope))
+    w32(addr + 8, 0)
+    let size = dr.scratch + 16
+    let qsize: u32 = if q == 0 { 0 } else { 8 }
+    let e = Table.size(fp(dr, 13), dr.d, obj, 0, addr, qsize, q, size)
+    if e != 0 { fail bad("size of '${sel}' on ${obj}: ${e}") }
+    let e = Table.data(fp(dr, 14), dr.d, obj, 0, addr, qsize, q, 1024, size, dr.scratch + 64)
+    if e != 0 { fail bad("'${sel}' on ${obj}: ${e}") }
+    r32(size)
+}
+
+priv fn ids(dr: Driver, obj: u32, sel: str, scope: str) -> Vec<u32> needs { Table, std.Unsafe } fails { Bad } {
+    let n = read(dr, obj, sel, scope, 0)? / 4
+    let all: Vec<u32> = []
+    for i in 0..n.to_u64() { all.push(r32(dr.scratch + 64 + i * 4)) }
+    all
+}
+
+priv fn number(dr: Driver, obj: u32, sel: str) -> u32 needs { Table, std.Unsafe } fails { Bad } {
+    let _ = read(dr, obj, sel, "glob", 0)?
+    r32(dr.scratch + 64)
+}
+
+priv fn text(dr: Driver, obj: u32, sel: str) -> str needs { Cf, Table, std.Unsafe } fails { Bad } {
+    let _ = read(dr, obj, sel, "glob", 0)?
+    let s = r64(dr.scratch + 64)
+    let buf = Vec.filled(256, 0u8)
+    let _ = Cf.utf8(s, mut buf.view_of_mut(), 256, 0x0800_0100)
+    Cf.release(s)
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 { n += 1 }
+    std.text.from_utf8_slice(buf.view_of()[0..n]) ?? ""
+}
+
+priv fn device_for(dr: Driver, uid: str) -> u32 needs { Cf, Table, std.Unsafe } fails { Bad } {
+    let b = std.bytes.of_str(uid)
+    let s = Cf.string(0, b.view_of(), b.len().to_i64(), 0x0800_0100, 0)
+    let q = dr.scratch + 32
+    w64(q, s)
+    let _ = read(dr, 1, "uidd", "glob", q)?
+    Cf.release(s)
+    r32(dr.scratch + 64)
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.write_out("${s}\n")?; true } catch { std.sys.IoError { .. } => false } }
+
+priv fn check(ok: bool, what: str) fails { Bad } { if !ok { fail bad(what) } }
+
+/// One IO cycle of `frames` frames on `dev`, at sample time `t`.
+priv fn cycle(dr: Driver, dev: u32, op: str, frames: u32, t: f64, buf: u64) -> i32 needs { Cf, Table, std.Unsafe } {
+    let info = Cf.calloc(28, 8)
+    wf64(info + 80, t)
+    wf64(info + 144, t)
+    Table.do_io(fp(dr, 21), dr.d, dev, 0, 7, code(op), frames, info, buf, 0)
+}
+
+priv fn run(path: str) needs { Cf, Table, Stand, std.Unsafe, std.sys.Stdio } fails { Bad } {
+    let p = std.bytes.of_str(path)
+    let url = Cf.url(0, p.view_of(), p.len().to_i64(), 1)
+    let plugin = Cf.plugin(0, url)
+    check(plugin != 0, "CFPlugInCreate failed for ${path}")?
+    let kind = Cf.uuid(0, 0x1a49_b3e7_b8ba_3a44, 0xdb30_7018_b9be_85b9)
+    let factories = Cf.factories(kind)
+    let count = if factories == 0 { 0 } else { Cf.count(factories) }
+    say("factories for kAudioServerPlugInTypeUUID: ${count}")
+    check(count == 1, "expected one factory")?
+    let unknown = Cf.instance(0, Cf.at(factories, 0), kind)
+    check(unknown != 0, "the factory returned nothing")?
+    let scratch = Cf.calloc(256, 8)
+    let first = Driver { d: unknown, table: r64(unknown), scratch }
+    check(Table.query(fp(first, 1), unknown, 0xf149_43cc_3d77_a5ee, 0x173b_d2e7_968f_008e, scratch) == 0, "QueryInterface")?
+    let d = r64(scratch)
+    let _ = Table.refs(fp(first, 3), unknown)
+    let dr = Driver { d, table: r64(d), scratch }
+    let host = Cf.calloc(6, 8)
+    w64(host, Stand.changed().raw())
+    check(Table.initialize(fp(dr, 4), d, host) == 0, "Initialize")?
+    say("initialized; made by ${text(dr, 1, "lmak")?}")
+
+    let devices = ids(dr, 1, "dev#", "glob")?
+    say("devices while the engine is idle: ${devices.len()}")
+    for dev in devices {
+        say("  device ${dev}: ${text(dr, dev, "lnam")?}, uid ${text(dr, dev, "uid ")?}, hidden ${number(dr, dev, "hidn")?}, streams in ${ids(dr, dev, "stm#", "inpt")?.len()} out ${ids(dr, dev, "stm#", "outp")?.len()}")
+    }
+    let engine = device_for(dr, "relay.device.engine")?
+    check(devices == [engine], "only Relay Engine should be listed")?
+    check(device_for(dr, "relay.device.main")? == 0, "Relay must be hidden while the engine is idle")?
+    let input = ids(dr, engine, "stm#", "inpt")?[0]
+    let _ = read(dr, input, "sfmt", "glob", 0)?
+    let f = scratch + 64
+    say("  stream format: ${std.ffi.Ptr<f64>.from_raw(f).read()} Hz, ${r32(f + 28)} channels, ${r32(f + 32)} bits")
+
+    say("the engine starts IO")
+    check(Table.io(fp(dr, 16), d, engine, 7) == 0, "StartIO")?
+    let _ = Cf.usleep(300_000)
+    let devices = ids(dr, 1, "dev#", "glob")?
+    let main = device_for(dr, "relay.device.main")?
+    say("devices while the engine runs: ${devices.len()}")
+    check(main != 0 && devices.contains(main), "Relay should be listed")?
+    check(text(dr, main, "lnam")? == "Relay", "Relay's name")?
+    let controls = ids(dr, main, "ctrl", "glob")?
+    check(controls.len() == 2 && number(dr, controls[0], "clas")? == code("vlme") && number(dr, controls[1], "clas")? == code("mute"), "Relay's volume and mute")?
+
+    // An app plays to Relay and the engine records it; the engine plays the microphone and an app records Relay.
+    let times = Cf.calloc(3, 8)
+    check(Table.zero(fp(dr, 18), d, engine, 7, times, times + 8, times + 16) == 0, "GetZeroTimeStamp")?
+    let t = std.ffi.Ptr<f64>.from_raw(times).read() + 20_000.0
+    let frames: u32 = 512
+    let n = frames.to_u64() * 2
+    let tone = Cf.calloc(n, 4)
+    for i in 0..n { wf32(tone + i * 4, std.f32.sin((i / 2).to_f32() * 0.05) * 0.5) }
+    let got = Cf.calloc(n, 4)
+    check(cycle(dr, main, "rite", frames, t, tone) == 0, "Relay's output")?
+    check(cycle(dr, engine, "read", frames, t, got) == 0, "Relay Engine's input")?
+    for i in 0..n { check(rf32(got + i * 4) == rf32(tone + i * 4), "Relay Engine should record what was played to Relay")? }
+    say("Relay's output -> Relay Engine's input: ${frames} frames the same")
+    for i in 0..n { wf32(tone + i * 4, -rf32(tone + i * 4)) }
+    check(cycle(dr, engine, "rite", frames, t + 4096.0, tone) == 0, "Relay Engine's output")?
+    check(cycle(dr, main, "read", frames, t + 4096.0, got) == 0, "Relay's input")?
+    for i in 0..n { check(rf32(got + i * 4) == rf32(tone + i * 4), "Relay should record what the engine played")? }
+    say("Relay Engine's output -> Relay's input: ${frames} frames the same")
+
+    say("the engine stops IO")
+    check(Table.io(fp(dr, 17), d, engine, 7) == 0, "StopIO")?
+    let _ = Cf.usleep(300_000)
+    check(ids(dr, 1, "dev#", "glob")? == [engine], "Relay should go after the engine stops")?
+
+    say("the engine starts IO, then its cycles stop")
+    let _ = Table.io(fp(dr, 16), d, engine, 7)
+    let _ = Cf.usleep(300_000)
+    check(ids(dr, 1, "dev#", "glob")?.len() == 2, "Relay should be back")?
+    let _ = Cf.usleep(1_200_000)
+    check(ids(dr, 1, "dev#", "glob")? == [engine], "Relay should go 1 s after the cycles stop")?
+    let _ = Table.io(fp(dr, 17), d, engine, 7)
+
+    w32(scratch, code("clas"))
+    w32(scratch + 4, code("glob"))
+    check(Table.has(fp(dr, 11), d, 99, 0, scratch) == 0, "object 99 shouldn't exist")?
+    let changes = r32(host + 40)
+    say("device list changes told to the host: ${changes}")
+    check(changes == 4, "expected four")?
+    say("OK")
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { Cf, Table, Stand, std.sys.Host } {
+        let args = std.os.args()
+        let path = if args.len() > 0 { args[0].clone() } else { "out/mac/RelayAudio.driver" }
+        try { run(path)?; 0 } catch { Bad { why } => { say("failed: ${why}"); 1 } }
+    } }
+}

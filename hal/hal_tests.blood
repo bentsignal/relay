@@ -1,0 +1,231 @@
+namespace hal
+
+priv fn buffer(floats: u64) -> u64 needs { Sys } { Sys.calloc(floats, 4) }
+
+priv fn ramp(at: u64, start: i64, frames: u64) needs { std.Unsafe } {
+    for i in 0..frames {
+        let t = (start + i.to_i64()).to_f32()
+        wrf32(at + i * 8, t)
+        wrf32(at + i * 8 + 4, -t)
+    }
+}
+
+priv fn is_ramp(at: u64, start: i64, frames: u64) -> bool needs { std.Unsafe } {
+    for i in 0..frames {
+        let t = (start + i.to_i64()).to_f32()
+        if rdf32(at + i * 8) != t || rdf32(at + i * 8 + 4) != -t { return false }
+    }
+    true
+}
+
+priv fn silent(at: u64, frames: u64) -> bool needs { std.Unsafe } {
+    for i in 0..frames * 2 { if rdf32(at + i * 4) != 0.0 { return false } }
+    true
+}
+
+priv fn get(f: Facts, obj: u32, sel: u32) -> Value fails { Status } { property(f, obj, sel, SCOPE_GLOBAL, "")? }
+
+priv fn ids(move v: Value) -> Vec<u32> { match move v { .U32s(x) => x, _ => [] } }
+
+priv fn number(v: Value) -> u32 { if v is .U32(x) { x } else { 0xffff_ffff } }
+
+priv fn quiet() -> Facts { Facts { published: false, main_running: false, engine_running: false, volume: 1.0, muted: false } }
+
+test "the ring gives back what was written for the same times" {
+    provide { std.Unsafe } { provide { Sys } {
+        let r = ring_new()
+        let play = buffer(32)
+        ramp(play, 100, 16)
+        ring_write(r, 100, play, 16, 1.0)
+        let out = buffer(32)
+        assert ring_read(r, 100, out, 16) == 16
+        assert is_ramp(out, 100, 16)
+        // Reading takes nothing away.
+        assert ring_read(r, 104, out, 4) == 4
+        assert is_ramp(out, 104, 4)
+    } }
+}
+
+test "times nobody wrote, or wrote over, are silent" {
+    provide { std.Unsafe } { provide { Sys } {
+        let r = ring_new()
+        let out = buffer(16)
+        assert ring_read(r, 0, out, 8) == 0
+        assert silent(out, 8)
+        let play = buffer(16)
+        ramp(play, 10, 8)
+        ring_write(r, 10, play, 8, 1.0)
+        // Frames 6..10 are missing, 10..14 are there.
+        assert ring_read(r, 6, out, 8) == 4
+        assert silent(out, 4)
+        assert is_ramp(out + 32, 10, 4)
+        // A lap later the same slots hold newer frames, so the old times are gone.
+        let lap = RING_FRAMES.to_i64()
+        ramp(play, 10 + lap, 8)
+        ring_write(r, 10 + lap, play, 8, 1.0)
+        assert ring_read(r, 10, out, 8) == 0
+        assert ring_read(r, 10 + lap, out, 8) == 8
+    } }
+}
+
+test "negative times wrap around the ring" {
+    provide { std.Unsafe } { provide { Sys } {
+        let r = ring_new()
+        let play = buffer(12)
+        ramp(play, -3, 6)
+        ring_write(r, -3, play, 6, 1.0)
+        let out = buffer(12)
+        assert ring_read(r, -3, out, 6) == 6
+        assert is_ramp(out, -3, 6)
+    } }
+}
+
+test "every object answers the basics" {
+    let f = quiet()
+    for obj in [PLUGIN, MAIN, MAIN_IN, MAIN_OUT, ENGINE, ENGINE_IN, ENGINE_OUT, VOLUME, MUTE] {
+        for sel in [BASE_CLASS, CLASS, OWNER] { let _ = get(f, obj, sel)? }
+    }
+    for dev in [MAIN, ENGINE] {
+        for sel in [NAME, DEVICE_UID, STREAMS, NOMINAL_RATE, ZERO_PERIOD, IS_HIDDEN] { let _ = get(f, dev, sel)? }
+    }
+    assert number(get(f, ENGINE, IS_HIDDEN)?) == 1
+    assert number(get(f, MAIN, IS_HIDDEN)?) == 0
+    assert number(get(f, ENGINE_IN, DIRECTION)?) == 1
+    assert number(get(f, ENGINE_OUT, DIRECTION)?) == 0
+    let missing = try { let _ = get(f, 99, CLASS)?; 0 } catch { Status { code } => code }
+    assert missing == BAD_OBJECT
+    assert number(property(f, PLUGIN, UID_TO_DEVICE, SCOPE_GLOBAL, ENGINE_UID)?) == ENGINE
+    // Relay can't be found while it isn't listed.
+    assert number(property(f, PLUGIN, UID_TO_DEVICE, SCOPE_GLOBAL, MAIN_UID)?) == 0
+}
+
+test "streams follow the scope asked about" {
+    let f = quiet()
+    assert ids(property(f, MAIN, STREAMS, SCOPE_INPUT, "")?) == [MAIN_IN]
+    assert ids(property(f, MAIN, STREAMS, SCOPE_OUTPUT, "")?) == [MAIN_OUT]
+    assert ids(property(f, MAIN, STREAMS, SCOPE_GLOBAL, "")?) == [MAIN_IN, MAIN_OUT]
+    assert ids(get(f, MAIN, CONTROL_LIST)?) == [VOLUME, MUTE]
+    assert ids(get(f, ENGINE, CONTROL_LIST)?).is_empty()
+}
+
+test "the volume curve goes both ways" {
+    assert scalar_to_db(1.0) == 0.0
+    assert scalar_to_db(0.0) == MIN_DB
+    assert std.f32.abs(scalar_to_db(0.5) + 12.04) < 0.01
+    for s in [0.05f32, 0.3, 0.5, 0.9, 1.0] { assert std.f32.abs(db_to_scalar(scalar_to_db(s)) - s) < 0.0001 }
+    assert db_to_scalar(MIN_DB) == 0.0
+}
+
+test "Relay is listed while the engine does IO" {
+    provide { std.Unsafe } { provide { Sys, Host, Entries } {
+        let me = driver_new()
+        assert ids(get(facts(me), PLUGIN, DEVICE_LIST)?) == [ENGINE]
+        assert count_io(me, ENGINE, true) == 0
+        assert sync_published(me)
+        assert ids(get(facts(me), PLUGIN, OWNED_OBJECTS)?) == [MAIN, ENGINE]
+        assert number(get(facts(me), MAIN, IS_ALIVE)?) == 1
+        // No change, no news.
+        assert !sync_published(me)
+        // IO stopped for longer than the timeout.
+        assert !engine_alive(me, Sys.mach_time() + (2.0 * rdf64(me + TICKS_PER_SEC)).to_u64())
+        assert count_io(me, ENGINE, false) == 0
+        assert count_io(me, ENGINE, false) == 0
+        assert rd32(me + ENGINE_IO) == 0
+        assert sync_published(me)
+        assert ids(get(facts(me), PLUGIN, DEVICE_LIST)?) == [ENGINE]
+        assert count_io(me, 42, true) == BAD_DEVICE
+    } }
+}
+
+test "volume and mute scale what apps play to Relay" {
+    provide { std.Unsafe } { provide { Sys, Host, Entries } {
+        let me = driver_new()
+        let addr = Sys.calloc(4, 4)
+        let data = Sys.calloc(2, 4)
+        wr32(addr, SCALAR)
+        wr32(addr + 4, SCOPE_GLOBAL)
+        wrf32(data, 0.5)
+        assert set_property(me, VOLUME, addr, 4, data) == 0
+        assert output_gain(me) == 0.25
+        wr32(addr, BOOLEAN_VALUE)
+        wr32(data, 1)
+        assert set_property(me, MUTE, addr, 4, data) == 0
+        assert output_gain(me) == 0.0
+        wr32(data, 0)
+        assert set_property(me, MUTE, addr, 4, data) == 0
+        wr32(addr, DECIBELS)
+        wrf32(data, 0.0)
+        assert set_property(me, VOLUME, addr, 4, data) == 0
+        assert output_gain(me) == 1.0
+        // Converting reads the value from the buffer and writes the answer over it.
+        wr32(addr, SCALAR_TO_DB)
+        wrf32(data, 0.5)
+        let size = Sys.calloc(1, 4)
+        assert get_property(me, VOLUME, addr, 0, 0, 4, size, data) == 0
+        assert std.f32.abs(rdf32(data) - scalar_to_db(0.5)) < 0.000001
+        // Only our own rate.
+        wr32(addr, NOMINAL_RATE)
+        wrf64(data, 44_100.0)
+        assert set_property(me, MAIN, addr, 8, data) == ILLEGAL
+        wr32(addr, NAME)
+        assert set_property(me, MAIN, addr, 8, data) == UNSUPPORTED
+    } }
+}
+
+test "property data is laid out as Core Audio reads it" {
+    provide { std.Unsafe } { provide { Sys, Host, Entries } {
+        let me = driver_new()
+        let addr = Sys.calloc(4, 4)
+        let out = Sys.calloc(16, 8)
+        let size = Sys.calloc(1, 4)
+        wr32(addr, VIRTUAL_FORMAT)
+        wr32(addr + 4, SCOPE_GLOBAL)
+        assert get_property(me, MAIN_OUT, addr, 0, 0, 128, size, out) == 0
+        assert rd32(size) == 40
+        assert format_ok(out)
+        assert get_property(me, MAIN_OUT, addr, 0, 0, 39, size, out) == BAD_SIZE
+        wr32(addr, STREAMS)
+        assert get_property(me, ENGINE, addr, 0, 0, 4, size, out) == 0
+        // A list is cut to fit.
+        assert rd32(size) == 4 && rd32(out) == ENGINE_IN
+        assert property_size(me, ENGINE, addr, size) == 0
+        assert rd32(size) == 8
+        wr32(addr, 0x6e6f_7065)
+        assert property_size(me, ENGINE, addr, size) == NO_PROPERTY
+    } }
+}
+
+test "zero timestamps step by the period" {
+    provide { std.Unsafe } { provide { Sys, Entries } {
+        let me = driver_new()
+        let anchor = rd64(me + ANCHOR)
+        let period = (rdf64(me + TICKS_PER_FRAME) * ZERO_TIME_PERIOD.to_f64()).to_u64()
+        let (s0, h0) = zero_time(me, anchor)
+        assert s0 == 0.0 && h0 == anchor
+        let (s1, _) = zero_time(me, anchor + period - 1)
+        assert s1 == 0.0
+        let (s3, h3) = zero_time(me, anchor + period * 3 + 5)
+        assert s3 == 3.0 * ZERO_TIME_PERIOD.to_f64()
+        let off = if h3 > anchor + period * 3 { h3 - anchor - period * 3 } else { anchor + period * 3 - h3 }
+        assert off <= 1
+    } }
+}
+
+test "sound loops between the two devices" {
+    provide { std.Unsafe } { provide { Sys, Entries } {
+        let me = driver_new()
+        let info = Sys.calloc(28, 8)
+        wrf64(info + 144, 1000.0)
+        let play = buffer(128)
+        ramp(play, 0, 64)
+        assert move_sound(me, MAIN, OP_WRITE, 64, info, play) == 0
+        wrf64(info + 80, 1000.0)
+        let heard = buffer(128)
+        assert move_sound(me, ENGINE, OP_READ, 64, info, heard) == 0
+        assert is_ramp(heard, 0, 64)
+        // Nothing was played into the microphone's side.
+        assert move_sound(me, MAIN, OP_READ, 64, info, heard) == 0
+        assert silent(heard, 64)
+        assert move_sound(me, 77, OP_READ, 64, info, heard) == BAD_DEVICE
+    } }
+}

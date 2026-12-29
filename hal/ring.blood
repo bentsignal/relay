@@ -1,0 +1,67 @@
+/// A stereo ring indexed by sample time, in memory the driver owns.
+///
+/// Both devices run on one timeline, so the writer stores frame `t` in slot `t mod RING_FRAMES` and a
+/// reader asks for the frames of its own sample times. Each slot keeps the time it was written for,
+/// so frames nobody wrote read as silence instead of old sound, and reading consumes nothing.
+///
+/// A slot is 16 bytes: the time, then both samples in one word. It is a small seqlock: the writer
+/// marks the time invalid, writes the samples and then the time; a reader keeps a frame only when the
+/// time matched before and after it read the samples. Nothing waits.
+namespace hal
+
+/// Frames in each ring, about 680 ms.
+pub const RING_FRAMES: u64 = 32_768
+priv const INVALID: u64 = 0x8000_0000_0000_0000
+
+/// A new ring with every slot empty, or 0 when there is no memory.
+pub fn ring_new() -> u64 needs { Sys, std.Unsafe } {
+    let r = Sys.calloc(RING_FRAMES, 16)
+    if r == 0 { return 0 }
+    for i in 0..RING_FRAMES { wr64(r + i * 16, INVALID) }
+    r
+}
+
+priv fn slot(r: u64, t: i64) -> u64 { r + std.i64.rem_floor(t, RING_FRAMES.to_i64()).to_u64() * 16 }
+
+priv fn time_bits(t: i64) -> u64 { t.cast_unsigned() }
+
+/// Stores `frames` interleaved stereo frames from `data` for sample times `start..`, times `gain`.
+pub fn ring_write(r: u64, start: i64, data: u64, frames: u64, gain: f32) needs { std.Unsafe } {
+    for i in 0..frames {
+        let t = start + i.to_i64()
+        let s = slot(r, t)
+        let left = rdf32(data + i * 8) * gain
+        let right = rdf32(data + i * 8 + 4) * gain
+        wr64(s, INVALID)
+        std.sync.fence(.Release)
+        wr64(s + 8, std.f32.to_bits(left).to_u64() | std.f32.to_bits(right).to_u64() << 32)
+        std.sync.fence(.Release)
+        wr64(s, time_bits(t))
+    }
+}
+
+/// Fills `frames` interleaved stereo frames at `out` with the sound for sample times `start..`; frames
+/// not written for exactly that time are silent. Returns how many were found.
+pub fn ring_read(r: u64, start: i64, out: u64, frames: u64) -> u64 needs { std.Unsafe } {
+    let found: u64 = 0
+    for i in 0..frames {
+        let t = start + i.to_i64()
+        let s = slot(r, t)
+        let want = time_bits(t)
+        let both: u64 = 0
+        let ok = false
+        if rd64(s) == want {
+            std.sync.fence(.Acquire)
+            both = rd64(s + 8)
+            std.sync.fence(.Acquire)
+            ok = rd64(s) == want
+        }
+        if ok {
+            wr64(out + i * 8, both)
+            found += 1
+        } else {
+            wr64(out + i * 8, 0)
+        }
+    }
+    found
+}

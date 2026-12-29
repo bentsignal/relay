@@ -1,0 +1,341 @@
+/// What the driver's objects are and what Core Audio reads from them.
+///
+/// Two devices share one timeline:
+///
+/// * **Relay** (visible): apps play to its output and record its input.
+/// * **Relay Engine** (hidden): the engine records what apps played to Relay from its input, and
+///   feeds Relay's microphone through its output.
+///
+/// Relay is only listed while the engine is doing IO on Relay Engine, so when the engine quits the
+/// device goes away and macOS falls back to the Mac's own speakers and microphone.
+namespace hal
+
+pub const RATE: f64 = 48_000.0
+pub const CHANNELS: u32 = 2
+/// Frames between zero timestamps.
+pub const ZERO_TIME_PERIOD: u32 = 16_384
+
+pub const PLUGIN: u32 = 1
+pub const MAIN: u32 = 2
+pub const MAIN_IN: u32 = 3
+pub const MAIN_OUT: u32 = 4
+pub const ENGINE: u32 = 5
+pub const ENGINE_IN: u32 = 6
+pub const ENGINE_OUT: u32 = 7
+/// The output volume and mute of Relay, so the keyboard's volume keys work.
+pub const VOLUME: u32 = 8
+pub const MUTE: u32 = 9
+pub const MIN_DB: f32 = -64.0
+
+pub const MAIN_UID: str = "relay.device.main"
+pub const ENGINE_UID: str = "relay.device.engine"
+priv const MAKER: str = "Relay"
+priv const MODEL: str = "relay.model.virtual"
+
+// Classes, scopes, properties and errors: Core Audio's four-letter codes.
+priv const CLASS_OBJECT: u32 = 0x616f_626a
+priv const CLASS_PLUGIN: u32 = 0x6170_6c67
+priv const CLASS_DEVICE: u32 = 0x6164_6576
+priv const CLASS_STREAM: u32 = 0x6173_7472
+priv const CLASS_LEVEL: u32 = 0x6c65_766c
+priv const CLASS_VOLUME: u32 = 0x766c_6d65
+priv const CLASS_BOOLEAN: u32 = 0x746f_676c
+priv const CLASS_MUTE: u32 = 0x6d75_7465
+pub const SCOPE_GLOBAL: u32 = 0x676c_6f62
+pub const SCOPE_INPUT: u32 = 0x696e_7074
+pub const SCOPE_OUTPUT: u32 = 0x6f75_7470
+pub const BASE_CLASS: u32 = 0x6263_6c73
+pub const CLASS: u32 = 0x636c_6173
+pub const OWNER: u32 = 0x7374_6476
+pub const NAME: u32 = 0x6c6e_616d
+priv const MANUFACTURER: u32 = 0x6c6d_616b
+pub const OWNED_OBJECTS: u32 = 0x6f77_6e64
+pub const CONTROL_LIST: u32 = 0x6374_726c
+pub const DEVICE_LIST: u32 = 0x6465_7623
+pub const UID_TO_DEVICE: u32 = 0x7569_6464
+priv const RESOURCE_BUNDLE: u32 = 0x7273_7263
+pub const DEVICE_UID: u32 = 0x7569_6420
+priv const MODEL_UID: u32 = 0x6d75_6964
+priv const TRANSPORT: u32 = 0x7472_616e
+priv const RELATED: u32 = 0x616b_696e
+priv const CLOCK_DOMAIN: u32 = 0x636c_6b64
+pub const IS_ALIVE: u32 = 0x6c69_766e
+priv const IS_RUNNING: u32 = 0x676f_696e
+priv const CAN_BE_DEFAULT: u32 = 0x6466_6c74
+priv const CAN_BE_SYSTEM_DEFAULT: u32 = 0x7366_6c74
+priv const LATENCY: u32 = 0x6c74_6e63
+pub const STREAMS: u32 = 0x7374_6d23
+priv const SAFETY_OFFSET: u32 = 0x7361_6674
+pub const NOMINAL_RATE: u32 = 0x6e73_7274
+priv const RATES: u32 = 0x6e73_7223
+pub const IS_HIDDEN: u32 = 0x6869_646e
+priv const STEREO_CHANNELS: u32 = 0x6463_6832
+pub const ZERO_PERIOD: u32 = 0x7269_6e67
+priv const CLOCK_STABLE: u32 = 0x6373_7462
+priv const VIRTUAL: u32 = 0x7669_7274
+priv const STREAM_ACTIVE: u32 = 0x7361_6374
+pub const DIRECTION: u32 = 0x7364_6972
+priv const TERMINAL: u32 = 0x7465_726d
+priv const STARTING_CHANNEL: u32 = 0x7363_686e
+pub const VIRTUAL_FORMAT: u32 = 0x7366_6d74
+priv const VIRTUAL_FORMATS: u32 = 0x7366_6d61
+priv const PHYSICAL_FORMAT: u32 = 0x7066_7420
+priv const PHYSICAL_FORMATS: u32 = 0x7066_7461
+priv const TERMINAL_LINE: u32 = 0x6c69_6e65
+priv const TERMINAL_MIC: u32 = 0x6d69_6372
+priv const TERMINAL_SPEAKER: u32 = 0x7370_6b72
+priv const CONTROL_SCOPE: u32 = 0x6373_6370
+priv const CONTROL_ELEMENT: u32 = 0x6365_6c6d
+pub const SCALAR: u32 = 0x6c63_7376
+pub const DECIBELS: u32 = 0x6c63_6476
+priv const DECIBEL_RANGE: u32 = 0x6c63_6472
+pub const SCALAR_TO_DB: u32 = 0x6c63_7364
+pub const DB_TO_SCALAR: u32 = 0x6c63_6473
+pub const BOOLEAN_VALUE: u32 = 0x6263_766c
+priv const LPCM: u32 = 0x6c70_636d
+priv const FLOAT_PACKED: u32 = 9
+priv const CLOCK_RELAY: u32 = 0x7265_6c79
+priv const UTF8: u32 = 0x0800_0100
+
+pub const NO_PROPERTY: i32 = 2003332927
+pub const BAD_SIZE: i32 = 561211770
+pub const ILLEGAL: i32 = 1852797029
+pub const BAD_OBJECT: i32 = 560947818
+pub const BAD_DEVICE: i32 = 560227702
+pub const UNSUPPORTED: i32 = 1970171760
+pub const BAD_FORMAT: i32 = 560226676
+priv const UNSPECIFIED: i32 = 2003329396
+
+/// Why a property can't be read or set: a Core Audio status.
+pub struct Status { pub code: i32 }
+
+/// One of the two devices.
+pub struct Device {
+    pub id: u32, pub input: u32, pub output: u32
+    pub name: str, pub uid: str
+    pub hidden: bool
+    pub input_terminal: u32, pub output_terminal: u32
+}
+
+pub fn main_device() -> Device {
+    Device {
+        id: MAIN, input: MAIN_IN, output: MAIN_OUT, name: "Relay", uid: MAIN_UID, hidden: false
+        input_terminal: TERMINAL_MIC, output_terminal: TERMINAL_SPEAKER
+    }
+}
+
+pub fn engine_device() -> Device {
+    Device {
+        id: ENGINE, input: ENGINE_IN, output: ENGINE_OUT, name: "Relay Engine", uid: ENGINE_UID, hidden: true
+        input_terminal: TERMINAL_LINE, output_terminal: TERMINAL_LINE
+    }
+}
+
+/// The device with object `id`.
+pub fn device(id: u32) -> Option<Device> {
+    if id == MAIN { .Some(main_device()) } else if id == ENGINE { .Some(engine_device()) } else { .None }
+}
+
+/// The device a stream belongs to, for streams.
+pub fn stream_device(id: u32) -> Option<Device> {
+    if id == MAIN_IN || id == MAIN_OUT { .Some(main_device()) } else if id == ENGINE_IN || id == ENGINE_OUT { .Some(engine_device()) } else { .None }
+}
+
+/// Volume follows a square law: gain = scalar², so dB = 40·log10(scalar), no lower than `MIN_DB`.
+pub fn scalar_to_db(scalar: f32) -> f32 {
+    let s = std.f32.min(std.f32.max(scalar, 0.0), 1.0)
+    if s <= 0.0 { MIN_DB } else { std.f32.max(40.0 * std.f32.log10(s), MIN_DB) }
+}
+
+pub fn db_to_scalar(db: f32) -> f32 {
+    let d = std.f32.min(std.f32.max(db, MIN_DB), 0.0)
+    if d <= MIN_DB { 0.0 } else { std.f32.pow(10.0, d / 40.0) }
+}
+
+/// A property's value, as Core Audio wants it laid out.
+pub enum Value {
+    U32(u32)
+    F32(f32)
+    F64(f64)
+    /// A CFString, made when written.
+    Text(str)
+    U32s(Vec<u32>)
+    /// Our one AudioStreamBasicDescription.
+    Format
+    /// Our one AudioStreamRangedDescription.
+    Formats
+    /// One AudioValueRange.
+    Range(f64, f64)
+}
+
+/// The whole value's size in bytes; lists may be cut short to fit the caller's room.
+pub fn Value.size(v: Value) -> u32 {
+    match v {
+        .U32(_) | .F32(_) => 4
+        .F64(_) | .Text(_) => 8
+        .U32s(ids) => ids.len().to_u32() * 4
+        .Format => 40
+        .Formats => 56
+        .Range(_, _) => 16
+    }
+}
+
+/// Writes the value at `out`, which has room for `room` bytes. Returns how many bytes it wrote.
+pub fn Value.write(v: Value, out: u64, room: u32) -> u32 needs { Sys, std.Unsafe } fails { Status } {
+    if v is .U32s(ids) {
+        let n = std.num.min(ids.len(), (room / 4).to_u64())
+        for i in 0..n { wr32(out + i * 4, ids[i]) }
+        return n.to_u32() * 4
+    }
+    let size = v.size()
+    if room < size { fail Status { code: BAD_SIZE } }
+    match v {
+        .U32(x) => wr32(out, x)
+        .F32(x) => wrf32(out, x)
+        .F64(x) => wrf64(out, x)
+        .Text(s) => {
+            let b = std.bytes.of_str(s)
+            let n = b.len().to_i64()
+            if b.is_empty() { b.push(0) }
+            let cf = Sys.cf_string(0, b.view_of(), n, UTF8, 0)
+            if cf == 0 { fail Status { code: UNSPECIFIED } }
+            wr64(out, cf)
+        }
+        .Format => write_format(out)
+        .Formats => {
+            write_format(out)
+            wrf64(out + 40, RATE)
+            wrf64(out + 48, RATE)
+        }
+        .Range(low, high) => {
+            wrf64(out, low)
+            wrf64(out + 8, high)
+        }
+        .U32s(_) => {}
+    }
+    size
+}
+
+priv fn write_format(out: u64) needs { std.Unsafe } {
+    wrf64(out, RATE)
+    wr32(out + 8, LPCM)
+    wr32(out + 12, FLOAT_PACKED)
+    wr32(out + 16, 4 * CHANNELS)
+    wr32(out + 20, 1)
+    wr32(out + 24, 4 * CHANNELS)
+    wr32(out + 28, CHANNELS)
+    wr32(out + 32, 32)
+    wr32(out + 36, 0)
+}
+
+/// Whether an AudioStreamBasicDescription at `at` is our format.
+pub fn format_ok(at: u64) -> bool needs { std.Unsafe } {
+    rdf64(at) == RATE && rd32(at + 8) == LPCM && rd32(at + 28) == CHANNELS && rd32(at + 32) == 32 && rd32(at + 12) & 1 != 0
+}
+
+/// What the driver's state says, for answering properties.
+pub struct Facts {
+    pub published: bool
+    pub main_running: bool
+    pub engine_running: bool
+    pub volume: f32
+    pub muted: bool
+}
+
+/// The objects the plug-in has now: Relay only while the engine runs.
+pub fn devices(f: Facts) -> Vec<u32> { if f.published { [MAIN, ENGINE] } else { [ENGINE] } }
+
+/// Reads property `sel` in `scope` of object `obj`. `uid` is the qualifier of a UID lookup.
+pub fn property(f: Facts, obj: u32, sel: u32, scope: u32, uid: str) -> Value fails { Status } {
+    let unknown = Status { code: NO_PROPERTY }
+    if obj == PLUGIN {
+        if sel == BASE_CLASS { return .U32(CLASS_OBJECT) }
+        if sel == CLASS { return .U32(CLASS_PLUGIN) }
+        if sel == OWNER { return .U32(0) }
+        if sel == MANUFACTURER { return .Text(MAKER) }
+        if sel == OWNED_OBJECTS || sel == DEVICE_LIST { return .U32s(devices(f)) }
+        if sel == UID_TO_DEVICE {
+            if uid == MAIN_UID && f.published { return .U32(MAIN) }
+            return .U32(if uid == ENGINE_UID { ENGINE } else { 0 })
+        }
+        if sel == RESOURCE_BUNDLE { return .Text("") }
+        fail unknown
+    }
+    if device(obj) is .Some(d) { return device_property(f, d, sel, scope)? }
+    if stream_device(obj) is .Some(d) {
+        let input = obj == d.input
+        if sel == BASE_CLASS { return .U32(CLASS_OBJECT) }
+        if sel == CLASS { return .U32(CLASS_STREAM) }
+        if sel == OWNER { return .U32(d.id) }
+        if sel == OWNED_OBJECTS { return .U32s([]) }
+        if sel == STREAM_ACTIVE { return .U32(1) }
+        if sel == DIRECTION { return .U32(if input { 1 } else { 0 }) }
+        if sel == TERMINAL { return .U32(if input { d.input_terminal } else { d.output_terminal }) }
+        if sel == STARTING_CHANNEL { return .U32(1) }
+        if sel == LATENCY { return .U32(0) }
+        if sel == VIRTUAL_FORMAT || sel == PHYSICAL_FORMAT { return .Format }
+        if sel == VIRTUAL_FORMATS || sel == PHYSICAL_FORMATS { return .Formats }
+        fail unknown
+    }
+    if obj == VOLUME || obj == MUTE {
+        let volume = obj == VOLUME
+        if sel == BASE_CLASS { return .U32(if volume { CLASS_LEVEL } else { CLASS_BOOLEAN }) }
+        if sel == CLASS { return .U32(if volume { CLASS_VOLUME } else { CLASS_MUTE }) }
+        if sel == OWNER { return .U32(MAIN) }
+        if sel == OWNED_OBJECTS { return .U32s([]) }
+        if sel == CONTROL_SCOPE { return .U32(SCOPE_OUTPUT) }
+        if sel == CONTROL_ELEMENT { return .U32(0) }
+        if volume {
+            if sel == SCALAR { return .F32(f.volume) }
+            if sel == DECIBELS { return .F32(scalar_to_db(f.volume)) }
+            if sel == DECIBEL_RANGE { return .Range(MIN_DB.to_f64(), 0.0) }
+            // The value to convert comes in the caller's buffer (`get_property`).
+            if sel == SCALAR_TO_DB || sel == DB_TO_SCALAR { return .F32(0.0) }
+        } else if sel == BOOLEAN_VALUE {
+            return .U32(if f.muted { 1 } else { 0 })
+        }
+        fail unknown
+    }
+    fail Status { code: BAD_OBJECT }
+}
+
+priv fn device_property(f: Facts, d: Device, sel: u32, scope: u32) -> Value fails { Status } {
+    let main = d.id == MAIN
+    let streams: Vec<u32> = if scope == SCOPE_INPUT { [d.input] } else if scope == SCOPE_OUTPUT { [d.output] } else { [d.input, d.output] }
+    let controls: Vec<u32> = if main && scope != SCOPE_INPUT { [VOLUME, MUTE] } else { [] }
+    if sel == BASE_CLASS { return .U32(CLASS_OBJECT) }
+    if sel == CLASS { return .U32(CLASS_DEVICE) }
+    if sel == OWNER { return .U32(PLUGIN) }
+    if sel == NAME { return .Text(d.name.clone()) }
+    if sel == MANUFACTURER { return .Text(MAKER) }
+    if sel == STREAMS { return .U32s(streams) }
+    if sel == OWNED_OBJECTS {
+        let all = streams
+        for c in controls { all.push(c) }
+        return .U32s(all)
+    }
+    if sel == CONTROL_LIST { return .U32s(if main { [VOLUME, MUTE] } else { [] }) }
+    if sel == DEVICE_UID { return .Text(d.uid.clone()) }
+    if sel == MODEL_UID { return .Text(MODEL) }
+    if sel == TRANSPORT { return .U32(VIRTUAL) }
+    if sel == RELATED { return .U32s([d.id]) }
+    if sel == CLOCK_DOMAIN { return .U32(CLOCK_RELAY) }
+    if sel == IS_ALIVE { return .U32(if !main || f.published { 1 } else { 0 }) }
+    if sel == IS_RUNNING { return .U32(if (if main { f.main_running } else { f.engine_running }) { 1 } else { 0 }) }
+    if sel == CAN_BE_DEFAULT || sel == CAN_BE_SYSTEM_DEFAULT { return .U32(if main { 1 } else { 0 }) }
+    if sel == LATENCY || sel == SAFETY_OFFSET { return .U32(0) }
+    if sel == NOMINAL_RATE { return .F64(RATE) }
+    if sel == RATES { return .Range(RATE, RATE) }
+    if sel == IS_HIDDEN { return .U32(if d.hidden { 1 } else { 0 }) }
+    if sel == STEREO_CHANNELS { return .U32s([1, 2]) }
+    if sel == ZERO_PERIOD { return .U32(ZERO_TIME_PERIOD) }
+    if sel == CLOCK_STABLE { return .U32(1) }
+    fail Status { code: NO_PROPERTY }
+}
+
+/// Whether property `sel` of `obj` can be set.
+pub fn settable(obj: u32, sel: u32) -> bool {
+    obj == VOLUME && (sel == SCALAR || sel == DECIBELS) || obj == MUTE && sel == BOOLEAN_VALUE
+        || device(obj).is_some() && sel == NOMINAL_RATE
+        || stream_device(obj).is_some() && (sel == VIRTUAL_FORMAT || sel == PHYSICAL_FORMAT)
+}

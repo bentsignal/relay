@@ -1,0 +1,10 @@
+/// `hal`: Relay's virtual sound devices on macOS, an AudioServerPlugIn that Core Audio's server
+/// loads from `/Library/Audio/Plug-Ins/HAL/RelayAudio.driver`. All Blood: `scripts/mac/build-driver.sh`
+/// builds it with `--emit cdylib` and makes the bundle.
+Package {
+    name: "hal"
+    ffi: Ffi {
+        symbols: ["*", "@indirect"]
+        macos: Link { frameworks: ["CoreFoundation"] }
+    }
+}

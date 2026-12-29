@@ -1,0 +1,435 @@
+/// The driver Core Audio's server talks to: its table of functions and its state, in memory the
+/// driver allocates once. The server holds a pointer to the driver's first word, which points at the
+/// table; every call gets that pointer back, so it is how the functions find the state.
+///
+/// Several of the server's threads call in at once, the realtime IO thread among them. Counters
+/// change with libSystem's atomic adds; single words are written whole, behind fences.
+namespace hal
+
+// Where things are in the driver's memory.
+priv const TABLE: u64 = 0
+priv const HOST: u64 = 8
+priv const REFS: u64 = 16
+priv const MAIN_IO: u64 = 20
+priv const ENGINE_IO: u64 = 24
+priv const PUBLISHED: u64 = 28
+priv const WATCHING: u64 = 32
+priv const VOLUME_BITS: u64 = 36
+priv const MUTED: u64 = 40
+priv const STOP: u64 = 44
+priv const LAST_ENGINE_IO: u64 = 48
+priv const ANCHOR: u64 = 56
+priv const TICKS_PER_SEC: u64 = 64
+priv const TICKS_PER_FRAME: u64 = 72
+/// Relay's output, read by Relay Engine's input.
+priv const TO_ENGINE: u64 = 80
+/// Relay Engine's output, read by Relay's input.
+priv const TO_MAIN: u64 = 88
+priv const THREAD: u64 = 96
+priv const MAGIC: u64 = 120
+priv const SIZE: u64 = 128
+priv const MAGIC_WORD: u64 = 0x4148_5f59_414c_4552
+
+/// How long engine IO may stop before Relay is withdrawn, and how often that is checked.
+priv const ENGINE_TIMEOUT_SECS: f64 = 1.0
+priv const WATCH_US: u32 = 100_000
+
+// kAudioServerPlugInTypeUUID, kAudioServerPlugInDriverInterfaceUUID and IUnknown's, in memory order.
+priv const TYPE_LO: u64 = 0x1a49_b3e7_b8ba_3a44
+priv const TYPE_HI: u64 = 0xdb30_7018_b9be_85b9
+priv const DRIVER_LO: u64 = 0xf149_43cc_3d77_a5ee
+priv const DRIVER_HI: u64 = 0x173b_d2e7_968f_008e
+priv const UNKNOWN_LO: u64 = 0
+priv const UNKNOWN_HI: u64 = 0x4600_0000_0000_00c0
+priv const NO_INTERFACE: i32 = -2147483644
+
+/// A new driver: its table, state and rings. 0 when there is no memory.
+pub fn driver_new() -> u64 needs { Sys, Entries, std.Unsafe } {
+    let table = Sys.calloc(23, 8)
+    let me = Sys.calloc(1, SIZE)
+    let to_engine = ring_new()
+    let to_main = ring_new()
+    if table == 0 || me == 0 || to_engine == 0 || to_main == 0 { return 0 }
+    let fns: Vec<u64> = [
+        0
+        Entries.query_interface().raw()
+        Entries.add_ref().raw()
+        Entries.release().raw()
+        Entries.initialize().raw()
+        Entries.create_device().raw()
+        Entries.destroy_device().raw()
+        // AddDeviceClient, RemoveDeviceClient, PerformDeviceConfigurationChange, AbortDeviceConfigurationChange
+        Entries.client().raw()
+        Entries.client().raw()
+        Entries.config_change().raw()
+        Entries.config_change().raw()
+        Entries.has_property().raw()
+        Entries.is_settable().raw()
+        Entries.property_size().raw()
+        Entries.property().raw()
+        Entries.set_property().raw()
+        Entries.start_io().raw()
+        Entries.stop_io().raw()
+        Entries.zero_time().raw()
+        Entries.will_do().raw()
+        // BeginIOOperation, DoIOOperation, EndIOOperation
+        Entries.begin_end().raw()
+        Entries.do_io().raw()
+        Entries.begin_end().raw()
+    ]
+    for i in 0..fns.len() { wr64(table + i * 8, fns[i]) }
+    let info: [u32; 2] = [0, 0]
+    let ok = Sys.timebase(mut info) == 0 && info[0] != 0
+    let per_sec = if ok { 1e9 * info[1].to_f64() / info[0].to_f64() } else { 1e9 }
+    wr64(me + TABLE, table)
+    wr32(me + VOLUME_BITS, std.f32.to_bits(1.0))
+    wr64(me + ANCHOR, Sys.mach_time())
+    wrf64(me + TICKS_PER_SEC, per_sec)
+    wrf64(me + TICKS_PER_FRAME, per_sec / RATE)
+    wr64(me + TO_ENGINE, to_engine)
+    wr64(me + TO_MAIN, to_main)
+    wr64(me + MAGIC, MAGIC_WORD)
+    me
+}
+
+/// Whether `d` is a driver this made.
+priv fn ours(d: u64) -> bool needs { std.Unsafe } { d != 0 && rd64(d + MAGIC) == MAGIC_WORD }
+
+priv fn volume(me: u64) -> f32 needs { std.Unsafe } { std.f32.from_bits(rd32(me + VOLUME_BITS)) }
+
+/// The gain on what apps play to Relay.
+pub fn output_gain(me: u64) -> f32 needs { std.Unsafe } {
+    if rd32(me + MUTED) != 0 { return 0.0 }
+    let s = volume(me)
+    if s <= 0.0 { 0.0 } else { s * s }
+}
+
+pub fn facts(me: u64) -> Facts needs { std.Unsafe } {
+    Facts {
+        published: rd32(me + PUBLISHED) != 0
+        main_running: rd32(me + MAIN_IO) != 0
+        engine_running: rd32(me + ENGINE_IO) != 0
+        volume: volume(me)
+        muted: rd32(me + MUTED) != 0
+    }
+}
+
+/// Tells the server that properties of `object` changed.
+priv fn notify(me: u64, object: u32, selectors: Vec<u32>) needs { Os, std.Unsafe } {
+    let host = rd64(me + HOST)
+    if host == 0 { return }
+    let addrs: Vec<Address> = []
+    for s in selectors { addrs.push(Address { selector: s }) }
+    let _ = Host.properties_changed(rd64(host), host, object, addrs.len().to_u32(), addrs)
+}
+
+/// Whether the engine has done IO on Relay Engine lately, at host time `now`.
+pub fn engine_alive(me: u64, now: u64) -> bool needs { std.Unsafe } {
+    if rd32(me + ENGINE_IO) == 0 { return false }
+    let last = rd64(me + LAST_ENGINE_IO)
+    let since = if now > last { (now - last).to_f64() } else { 0.0 }
+    since < ENGINE_TIMEOUT_SECS * rdf64(me + TICKS_PER_SEC)
+}
+
+/// Lists or withdraws Relay to match the engine. True when that changed.
+pub fn sync_published(me: u64) -> bool needs { Os, std.Unsafe } {
+    let want: i32 = if engine_alive(me, Sys.mach_time()) { 1 } else { 0 }
+    let had: i32 = if want == 1 { 0 } else { 1 }
+    if Sys.swap32_if(had, want, me + PUBLISHED) == 0 { return false }
+    notify(me, PLUGIN, [DEVICE_LIST, OWNED_OBJECTS])
+    true
+}
+
+/// The latest zero timestamp at or before host time `now`, the same for both devices: its sample
+/// time and host time.
+pub fn zero_time(me: u64, now: u64) -> (f64, u64) needs { std.Unsafe } {
+    let anchor = rd64(me + ANCHOR)
+    let period = rdf64(me + TICKS_PER_FRAME) * ZERO_TIME_PERIOD.to_f64()
+    let n = std.f64.floor((if now > anchor { now - anchor } else { 0 }).to_f64() / period)
+    (n * ZERO_TIME_PERIOD.to_f64(), anchor + (n * period).to_u64())
+}
+
+/// Moves one IO cycle's sound: what is played into a ring, what is recorded out of the other one.
+pub fn move_sound(me: u64, dev: u32, op: u32, frames: u32, info: u64, buf: u64) -> i32 needs { Sys, std.Unsafe } {
+    let to_engine = rd64(me + TO_ENGINE)
+    let to_main = rd64(me + TO_MAIN)
+    let (from, to) = if dev == MAIN { (to_main, to_engine) } else if dev == ENGINE { (to_engine, to_main) } else { return BAD_DEVICE }
+    if dev == ENGINE { wr64(me + LAST_ENGINE_IO, Sys.mach_time()) }
+    if buf == 0 || frames == 0 { return 0 }
+    if op == OP_READ {
+        // The input time's sample time, in the cycle info.
+        let _ = ring_read(from, std.f64.round(rdf64(info + 80)).to_i64(), buf, frames.to_u64())
+    } else if op == OP_WRITE {
+        let gain = if dev == MAIN { output_gain(me) } else { 1.0 }
+        ring_write(to, std.f64.round(rdf64(info + 144)).to_i64(), buf, frames.to_u64(), gain)
+    }
+    0
+}
+
+priv const OP_READ: u32 = 0x7265_6164
+priv const OP_WRITE: u32 = 0x7269_7465
+
+/// The UID a UID lookup asks about: a CFString in the qualifier.
+priv fn qualifier_uid(size: u32, q: u64) -> str needs { Sys, std.Unsafe } {
+    if size < 8 || q == 0 { return "" }
+    let s = rd64(q)
+    if s == 0 || Sys.cf_type(s) != Sys.cf_string_type() { return "" }
+    let buf = Vec.filled(256, 0u8)
+    if Sys.cf_utf8(s, mut buf.view_of_mut(), 256, 0x0800_0100) == 0 { return "" }
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 { n += 1 }
+    std.text.from_utf8_slice(buf.view_of()[0..n]) ?? ""
+}
+
+/// GetPropertyData.
+pub fn get_property(me: u64, obj: u32, addr: u64, qsize: u32, q: u64, room: u32, size_out: u64, out: u64) -> i32 needs { Sys, std.Unsafe } {
+    let sel = rd32(addr)
+    if obj == VOLUME && (sel == SCALAR_TO_DB || sel == DB_TO_SCALAR) {
+        if room < 4 { return BAD_SIZE }
+        let v = rdf32(out)
+        wrf32(out, if sel == SCALAR_TO_DB { scalar_to_db(v) } else { db_to_scalar(v) })
+        wr32(size_out, 4)
+        return 0
+    }
+    try {
+        let v = property(facts(me), obj, sel, rd32(addr + 4), if sel == UID_TO_DEVICE { qualifier_uid(qsize, q) } else { "" })?
+        wr32(size_out, v.write(out, room)?)
+        0
+    } catch {
+        Status { code } => code
+    }
+}
+
+/// GetPropertyDataSize.
+pub fn property_size(me: u64, obj: u32, addr: u64, size_out: u64) -> i32 needs { std.Unsafe } {
+    try {
+        let v = property(facts(me), obj, rd32(addr), rd32(addr + 4), "")?
+        wr32(size_out, v.size())
+        0
+    } catch {
+        Status { code } => code
+    }
+}
+
+/// SetPropertyData.
+pub fn set_property(me: u64, obj: u32, addr: u64, size: u32, data: u64) -> i32 needs { Os, std.Unsafe } {
+    let sel = rd32(addr)
+    let known = try { let _ = property(facts(me), obj, sel, rd32(addr + 4), "")?; 0 } catch { Status { code } => code }
+    if known != 0 { return known }
+    if !settable(obj, sel) { return UNSUPPORTED }
+    if data == 0 { return BAD_SIZE }
+    if sel == SCALAR || sel == DECIBELS {
+        if size < 4 { return BAD_SIZE }
+        let v = rdf32(data)
+        let scalar = if sel == SCALAR { std.f32.min(std.f32.max(v, 0.0), 1.0) } else { db_to_scalar(v) }
+        if scalar != scalar { return ILLEGAL }
+        let bits = std.f32.to_bits(scalar)
+        if rd32(me + VOLUME_BITS) != bits {
+            wr32(me + VOLUME_BITS, bits)
+            notify(me, VOLUME, [SCALAR, DECIBELS])
+        }
+        return 0
+    }
+    if sel == BOOLEAN_VALUE {
+        if size < 4 { return BAD_SIZE }
+        let on: u32 = if rd32(data) != 0 { 1 } else { 0 }
+        if rd32(me + MUTED) != on {
+            wr32(me + MUTED, on)
+            notify(me, MUTE, [BOOLEAN_VALUE])
+        }
+        return 0
+    }
+    if sel == NOMINAL_RATE {
+        if size < 8 { return BAD_SIZE }
+        return if rdf64(data) == RATE { 0 } else { ILLEGAL }
+    }
+    if size < 40 { return BAD_SIZE }
+    if format_ok(data) { 0 } else { BAD_FORMAT }
+}
+
+/// StartIO and StopIO: how many clients run each device.
+pub fn count_io(me: u64, dev: u32, start: bool) -> i32 needs { Sys, std.Unsafe } {
+    let at = if dev == MAIN { me + MAIN_IO } else if dev == ENGINE { me + ENGINE_IO } else { return BAD_DEVICE }
+    if start {
+        if dev == ENGINE { wr64(me + LAST_ENGINE_IO, Sys.mach_time()) }
+        let _ = Sys.add32(1, at)
+        return 0
+    }
+    loop {
+        let now = std.ffi.Ptr<i32>.from_raw(at).read()
+        if now <= 0 || Sys.swap32_if(now, now - 1, at) != 0 { break }
+    }
+    0
+}
+
+/// Starts the thread that lists and withdraws Relay, once.
+priv fn start_watching(me: u64) needs { Sys, Entries, std.Unsafe } {
+    if Sys.swap32_if(0, 1, me + WATCHING) == 0 { return }
+    if Sys.thread(me + THREAD, 0, Entries.watch().raw(), me) != 0 {
+        wr32(me + WATCHING, 0)
+        return
+    }
+    let _ = Sys.detach(rd64(me + THREAD))
+}
+
+/// Stops the watching thread; for tests.
+pub fn stop_watching(me: u64) needs { std.Unsafe } { wr32(me + STOP, 1) }
+
+// The functions in the driver's table. Each checks the driver is ours and hands over to the above.
+
+/// The CFPlugIn factory that Info.plist names.
+@target(os: "macos") @export("RelayAudio_Create") pub fn create(_alloc: u64, kind: u64) -> u64 {
+    provide { std.Unsafe } { provide { Sys, Entries } {
+        if kind == 0 { return 0 }
+        let u = Sys.uuid_bytes(kind)
+        if u.lo != TYPE_LO || u.hi != TYPE_HI { return 0 }
+        let me = driver_new()
+        if me != 0 { let _ = Sys.add32(1, me + REFS) }
+        me
+    } }
+}
+
+@target(os: "macos") @c_fn("relay_hal_query_interface") pub fn query_interface(d: u64, lo: u64, hi: u64, out: u64) -> i32 {
+    provide { std.Unsafe } { provide { Sys } {
+        if !ours(d) || out == 0 { return BAD_OBJECT }
+        if lo == DRIVER_LO && hi == DRIVER_HI || lo == UNKNOWN_LO && hi == UNKNOWN_HI {
+            let _ = Sys.add32(1, d + REFS)
+            wr64(out, d)
+            return 0
+        }
+        wr64(out, 0)
+        NO_INTERFACE
+    } }
+}
+
+@target(os: "macos") @c_fn("relay_hal_add_ref") pub fn add_ref(d: u64) -> u32 {
+    provide { std.Unsafe } { provide { Sys } { if ours(d) { Sys.add32(1, d + REFS).to_u32() } else { 0 } } }
+}
+
+/// The driver lives as long as the server, so nothing is freed when the count reaches zero.
+@target(os: "macos") @c_fn("relay_hal_release") pub fn release(d: u64) -> u32 {
+    provide { std.Unsafe } { provide { Sys } {
+        if !ours(d) { return 0 }
+        loop {
+            let now = std.ffi.Ptr<i32>.from_raw(d + REFS).read()
+            if now <= 0 { return 0 }
+            if Sys.swap32_if(now, now - 1, d + REFS) != 0 { return (now - 1).to_u32() }
+        }
+    } }
+}
+
+@target(os: "macos") @c_fn("relay_hal_initialize") pub fn initialize(d: u64, host: u64) -> i32 {
+    provide { std.Unsafe } { provide { Sys, Entries } {
+        if !ours(d) { return BAD_OBJECT }
+        wr64(d + HOST, host)
+        std.sync.fence(.SeqCst)
+        start_watching(d)
+        0
+    } }
+}
+
+@target(os: "macos") @c_fn("relay_hal_create_device") pub fn create_device(_d: u64, _desc: u64, _client: u64, _out: u64) -> i32 { UNSUPPORTED }
+@target(os: "macos") @c_fn("relay_hal_destroy_device") pub fn destroy_device(_d: u64, _dev: u32) -> i32 { UNSUPPORTED }
+
+@target(os: "macos") @c_fn("relay_hal_client") pub fn client(d: u64, dev: u32, _info: u64) -> i32 {
+    provide { std.Unsafe } { if !ours(d) { BAD_OBJECT } else if device(dev).is_none() { BAD_DEVICE } else { 0 } }
+}
+
+@target(os: "macos") @c_fn("relay_hal_config_change") pub fn config_change(d: u64, dev: u32, _action: u64, _info: u64) -> i32 {
+    provide { std.Unsafe } { if !ours(d) { BAD_OBJECT } else if device(dev).is_none() { BAD_DEVICE } else { 0 } }
+}
+
+@target(os: "macos") @c_fn("relay_hal_has_property") pub fn has_property(d: u64, obj: u32, _pid: i32, addr: u64) -> u8 {
+    provide { std.Unsafe } {
+        if !ours(d) || addr == 0 { return 0 }
+        try { let _ = property(facts(d), obj, rd32(addr), rd32(addr + 4), "")?; 1 } catch { Status { .. } => 0 }
+    }
+}
+
+@target(os: "macos") @c_fn("relay_hal_is_settable") pub fn is_settable(d: u64, obj: u32, _pid: i32, addr: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        if !ours(d) || addr == 0 || out == 0 { return BAD_OBJECT }
+        let sel = rd32(addr)
+        try {
+            let _ = property(facts(d), obj, sel, rd32(addr + 4), "")?
+            wr8(out, if settable(obj, sel) { 1 } else { 0 })
+            0
+        } catch {
+            Status { code } => code
+        }
+    }
+}
+
+@target(os: "macos") @c_fn("relay_hal_property_size") pub fn get_property_size(d: u64, obj: u32, _pid: i32, addr: u64, _qsize: u32, _q: u64, size_out: u64) -> i32 {
+    provide { std.Unsafe } {
+        if !ours(d) || addr == 0 || size_out == 0 { return BAD_OBJECT }
+        property_size(d, obj, addr, size_out)
+    }
+}
+
+@target(os: "macos") @c_fn("relay_hal_property") pub fn get_property_data(d: u64, obj: u32, _pid: i32, addr: u64, qsize: u32, q: u64, room: u32, size_out: u64, out: u64) -> i32 {
+    provide { std.Unsafe } { provide { Sys } {
+        if !ours(d) || addr == 0 || size_out == 0 || out == 0 { return BAD_OBJECT }
+        get_property(d, obj, addr, qsize, q, room, size_out, out)
+    } }
+}
+
+@target(os: "macos") @c_fn("relay_hal_set_property") pub fn set_property_data(d: u64, obj: u32, _pid: i32, addr: u64, _qsize: u32, _q: u64, size: u32, data: u64) -> i32 {
+    provide { std.Unsafe } { provide { Sys, Host } {
+        if !ours(d) || addr == 0 { return BAD_OBJECT }
+        set_property(d, obj, addr, size, data)
+    } }
+}
+
+@target(os: "macos") @c_fn("relay_hal_start_io") pub fn start_io(d: u64, dev: u32, _client: u32) -> i32 {
+    provide { std.Unsafe } { provide { Sys } { if ours(d) { count_io(d, dev, true) } else { BAD_OBJECT } } }
+}
+
+@target(os: "macos") @c_fn("relay_hal_stop_io") pub fn stop_io(d: u64, dev: u32, _client: u32) -> i32 {
+    provide { std.Unsafe } { provide { Sys } { if ours(d) { count_io(d, dev, false) } else { BAD_OBJECT } } }
+}
+
+@target(os: "macos") @c_fn("relay_hal_zero_time") pub fn get_zero_time(d: u64, dev: u32, _client: u32, sample_out: u64, host_out: u64, seed_out: u64) -> i32 {
+    provide { std.Unsafe } { provide { Sys } {
+        if !ours(d) || sample_out == 0 || host_out == 0 || seed_out == 0 { return BAD_OBJECT }
+        if device(dev).is_none() { return BAD_DEVICE }
+        let (sample, host) = zero_time(d, Sys.mach_time())
+        wrf64(sample_out, sample)
+        wr64(host_out, host)
+        wr64(seed_out, 1)
+        0
+    } }
+}
+
+@target(os: "macos") @c_fn("relay_hal_will_do") pub fn will_do(d: u64, dev: u32, _client: u32, op: u32, will_out: u64, in_place_out: u64) -> i32 {
+    provide { std.Unsafe } {
+        if !ours(d) || will_out == 0 || in_place_out == 0 { return BAD_OBJECT }
+        if device(dev).is_none() { return BAD_DEVICE }
+        wr8(will_out, if op == OP_READ || op == OP_WRITE { 1 } else { 0 })
+        wr8(in_place_out, 1)
+        0
+    }
+}
+
+@target(os: "macos") @c_fn("relay_hal_begin_end") pub fn begin_end(d: u64, dev: u32, _client: u32, _op: u32, _frames: u32, _info: u64) -> i32 {
+    provide { std.Unsafe } { if !ours(d) { BAD_OBJECT } else if device(dev).is_none() { BAD_DEVICE } else { 0 } }
+}
+
+@target(os: "macos") @c_fn("relay_hal_do_io") pub fn do_io(d: u64, dev: u32, _stream: u32, _client: u32, op: u32, frames: u32, info: u64, buf: u64, _other: u64) -> i32 {
+    provide { std.Unsafe } { provide { Sys } {
+        if !ours(d) || info == 0 { return BAD_OBJECT }
+        move_sound(d, dev, op, frames, info, buf)
+    } }
+}
+
+/// The watching thread: every 100 ms, lists or withdraws Relay.
+@target(os: "macos") @c_fn("relay_hal_watch") pub fn watch(me: u64) -> u64 {
+    provide { std.Unsafe } { provide { Sys, Host } {
+        while rd32(me + STOP) == 0 {
+            let _ = Sys.usleep(WATCH_US)
+            let _ = sync_published(me)
+        }
+        wr32(me + WATCHING, 0)
+        0
+    } }
+}
