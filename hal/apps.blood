@@ -1,0 +1,212 @@
+/// Each app's own volume on Relay's speakers, as Windows' volume mixer has per program.
+///
+/// Core Audio's server tells the driver about every client of a device (`AddDeviceClient`), with its
+/// process, and lets the driver work on each client's sound before it is mixed (`ProcessOutput`).
+/// So the driver keeps a table of the speakers' clients and a table of volumes by process and
+/// speaker, and scales each client's sound by its process's volume. The engine reads the clients and
+/// sets the volumes through the custom property `APPS`.
+///
+/// The realtime thread reads both tables without the lock; others change them under it, a word at a
+/// time, so a torn read costs at most one cycle at an old volume.
+namespace hal
+
+/// The engine's custom property for apps: reading it gives a line per client of a speaker,
+/// `slot pid playing volume muted`; setting it takes lines of `slot pid volume muted`.
+pub const APPS: u32 = 0x7261_7070
+
+/// Where the tables are in the driver's memory, after the names.
+pub const CLIENTS: u64 = 768
+pub const MOST_CLIENTS: u64 = 64
+priv const CLIENT_SIZE: u64 = 32
+pub const LEVELS: u64 = CLIENTS + MOST_CLIENTS * CLIENT_SIZE
+pub const MOST_LEVELS: u64 = 64
+priv const LEVEL_SIZE: u64 = 16
+pub const APPS_END: u64 = LEVELS + MOST_LEVELS * LEVEL_SIZE
+
+// A client: in use, its ID, its process, its slot, how many times it started IO, when it last played
+// something not silent (host time).
+priv const C_USED: u64 = 0
+priv const C_ID: u64 = 4
+priv const C_PID: u64 = 8
+priv const C_SLOT: u64 = 12
+priv const C_IO: u64 = 16
+priv const C_HEARD: u64 = 24
+
+// A volume: the process (0 for a free entry), the slot, the volume (0 to 1, f32 bits), muted.
+priv const L_PID: u64 = 0
+priv const L_SLOT: u64 = 4
+priv const L_VOLUME: u64 = 8
+priv const L_MUTED: u64 = 12
+
+/// How long after its last sound a client still counts as playing.
+priv const PLAYING_SECS: f64 = 2.0
+
+priv fn client_at(me: u64, i: u64) -> u64 { me + CLIENTS + i * CLIENT_SIZE }
+priv fn level_at(me: u64, i: u64) -> u64 { me + LEVELS + i * LEVEL_SIZE }
+
+/// The table entry of client `id`, if it is one of the speakers'.
+priv fn find_client(me: u64, id: u32) -> Option<u64> needs { std.Unsafe } {
+    for i in 0..MOST_CLIENTS {
+        let c = client_at(me, i)
+        if rd32(c + C_USED) == 1 && rd32(c + C_ID) == id { return .Some(c) }
+    }
+    .None
+}
+
+priv fn find_level(me: u64, pid: u32, slot: u32) -> Option<u64> needs { std.Unsafe } {
+    if pid == 0 { return .None }
+    for i in 0..MOST_LEVELS {
+        let l = level_at(me, i)
+        if rd32(l + L_PID) == pid && rd32(l + L_SLOT) == slot { return .Some(l) }
+    }
+    .None
+}
+
+/// AddDeviceClient: remembers a speaker's client and its process. `info` is an
+/// AudioServerPlugInClientInfo: the client's ID, then its process ID.
+pub fn add_client(me: u64, dev: u32, info: u64) needs { Sys, std.Unsafe } {
+    let .Some(d) = device(dev) else { return }
+    if dev == ENGINE || !is_speaker(d.slot) || info == 0 { return }
+    let id = rd32(info)
+    lock(me)
+    if find_client(me, id).is_none() {
+        for i in 0..MOST_CLIENTS {
+            let c = client_at(me, i)
+            if rd32(c + C_USED) == 1 { continue }
+            wr32(c + C_ID, id)
+            wr32(c + C_PID, rd32(info + 4))
+            wr32(c + C_SLOT, d.slot)
+            wr32(c + C_IO, 0)
+            wr64(c + C_HEARD, 0)
+            std.sync.fence(.Release)
+            wr32(c + C_USED, 1)
+            break
+        }
+    }
+    unlock(me)
+}
+
+/// RemoveDeviceClient. A process's volume stays while another of its clients is left.
+pub fn remove_client(me: u64, info: u64) needs { Sys, std.Unsafe } {
+    if info == 0 { return }
+    lock(me)
+    if find_client(me, rd32(info)) is .Some(c) {
+        let pid = rd32(c + C_PID)
+        wr32(c + C_USED, 0)
+        let others = false
+        for i in 0..MOST_CLIENTS {
+            let o = client_at(me, i)
+            if rd32(o + C_USED) == 1 && rd32(o + C_PID) == pid { others = true }
+        }
+        if !others {
+            for i in 0..MOST_LEVELS { let l = level_at(me, i); if rd32(l + L_PID) == pid { wr32(l + L_PID, 0) } }
+        }
+    }
+    unlock(me)
+}
+
+/// StartIO and StopIO for a speaker's client.
+pub fn count_client_io(me: u64, id: u32, start: bool) needs { Sys, std.Unsafe } {
+    let .Some(c) = find_client(me, id) else { return }
+    let at = c + C_IO
+    if start { let _ = Sys.add32(1, at); return }
+    loop {
+        let now = std.ffi.Ptr<i32>.from_raw(at).read()
+        if now <= 0 || Sys.swap32_if(now, now - 1, at) != 0 { break }
+    }
+}
+
+/// The gain on client `id`'s sound: its process's volume on its speaker, squared as the speakers'
+/// own volume is.
+pub fn client_gain(me: u64, id: u32) -> f32 needs { std.Unsafe } {
+    let .Some(c) = find_client(me, id) else { return 1.0 }
+    let .Some(l) = find_level(me, rd32(c + C_PID), rd32(c + C_SLOT)) else { return 1.0 }
+    if rd32(l + L_MUTED) != 0 { return 0.0 }
+    let v = std.f32.from_bits(rd32(l + L_VOLUME))
+    if v <= 0.0 { 0.0 } else if v >= 1.0 { 1.0 } else { v * v }
+}
+
+/// ProcessOutput: notes that client `id` plays something, and scales its `frames` stereo frames at
+/// `buf` by its volume. On the realtime thread: no lock, no allocation.
+pub fn process_client(me: u64, id: u32, frames: u32, buf: u64) needs { Sys, std.Unsafe } {
+    let .Some(c) = find_client(me, id) else { return }
+    let n = frames.to_u64() * 2
+    let heard = false
+    for i in 0..n {
+        let x = rdf32(buf + i * 4)
+        if x > 0.00001 || x < -0.00001 { heard = true; break }
+    }
+    if heard { wr64(c + C_HEARD, Sys.mach_time()) }
+    let g = client_gain(me, id)
+    if g == 1.0 { return }
+    for i in 0..n { wrf32(buf + i * 4, rdf32(buf + i * 4) * g) }
+}
+
+/// What `APPS` reads: a line per client of a speaker, `slot pid playing volume muted`, at host time
+/// `now`.
+pub fn apps_text(me: u64, now: u64) -> str needs { Sys, std.Unsafe } {
+    let lines: Vec<str> = []
+    let recent = (PLAYING_SECS * rdf64(me + TICKS_PER_SEC)).to_u64()
+    lock(me)
+    for i in 0..MOST_CLIENTS {
+        let c = client_at(me, i)
+        if rd32(c + C_USED) != 1 { continue }
+        let pid = rd32(c + C_PID)
+        let slot = rd32(c + C_SLOT)
+        let heard = rd64(c + C_HEARD)
+        let playing = std.ffi.Ptr<i32>.from_raw(c + C_IO).read() > 0 && heard != 0 && now - std.num.min(heard, now) < recent
+        let (volume, muted) = match find_level(me, pid, slot) {
+            .Some(l) => (std.f32.from_bits(rd32(l + L_VOLUME)), rd32(l + L_MUTED) != 0)
+            .None => (1.0f32, false)
+        }
+        lines.push("${slot} ${pid} ${if playing { "1" } else { "0" }} ${volume} ${if muted { "1" } else { "0" }}")
+    }
+    unlock(me)
+    std.text.join(lines, "\n")
+}
+
+/// One volume `APPS` was set to.
+@derive(Eq)
+pub struct AppLevel { pub slot: u32, pub pid: u32, pub volume: f32, pub muted: bool }
+
+/// The lines of a value `APPS` is set to; ones that don't read as `slot pid volume muted` are left out.
+pub fn parse_levels(text: str) -> Vec<AppLevel> {
+    let out: Vec<AppLevel> = []
+    for line in text.split("\n") {
+        let w = line.trim().split(" ")
+        if w.len() != 4 { continue }
+        let read: Option<AppLevel> = try {
+            .Some(AppLevel { slot: std.num.parse_u64(w[0])?.to_u32(), pid: std.num.parse_u64(w[1])?.to_u32(), volume: std.num.parse_f64(w[2])?.to_f32(), muted: w[3] == "1" })
+        } catch { _ => .None }
+        let .Some(a) = read else { continue }
+        if a.slot >= MOST || a.pid == 0 || a.volume != a.volume { continue }
+        out.push(AppLevel { slot: a.slot, pid: a.pid, volume: std.f32.clamp(a.volume, 0.0, 1.0), muted: a.muted })
+    }
+    out
+}
+
+/// Sets a process's volume on a speaker. Full volume, unmuted, frees its entry.
+pub fn set_level(me: u64, a: AppLevel) needs { Sys, std.Unsafe } {
+    lock(me)
+    let plain = a.volume >= 1.0 && !a.muted
+    match find_level(me, a.pid, a.slot) {
+        .Some(l) => {
+            wr32(l + L_VOLUME, std.f32.to_bits(a.volume))
+            wr32(l + L_MUTED, if a.muted { 1 } else { 0 })
+            if plain { wr32(l + L_PID, 0) }
+        }
+        .None => if !plain {
+            for i in 0..MOST_LEVELS {
+                let l = level_at(me, i)
+                if rd32(l + L_PID) != 0 { continue }
+                wr32(l + L_SLOT, a.slot)
+                wr32(l + L_VOLUME, std.f32.to_bits(a.volume))
+                wr32(l + L_MUTED, if a.muted { 1 } else { 0 })
+                std.sync.fence(.Release)
+                wr32(l + L_PID, a.pid)
+                break
+            }
+        }
+    }
+    unlock(me)
+}

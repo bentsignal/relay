@@ -13,8 +13,6 @@
 namespace net
 
 pub const DEFAULT_PORT: u16 = 47800
-/// What the window says when macOS keeps Relay off the local network.
-pub const LOCAL_NETWORK_OFF: str = "This Mac doesn't let Relay use the local network. Turn Relay on in System Settings > Privacy & Security > Local Network."
 /// The I/O loop wakes at least this often to run timers.
 priv const IO_WAIT: u64 = 5 * MS
 /// Video goes out in bursts of this many datagrams, one burst a millisecond (about 37 MB/s), so a

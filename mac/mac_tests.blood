@@ -125,3 +125,17 @@ test "a wide stream gives frames of its width to a stereo output" {
         Stream.close(move s)
     }
 }
+
+test "the driver's apps read one per line, and odd lines are left out" {
+    let c = parse_clients("0 512 1 0.5 0\nbad line\n1 77 0 1.0 1\n")
+    assert c.len() == 2
+    assert c[0] == RelayClient { slot: 0, pid: 512, playing: true, volume: 0.5, muted: false }
+    assert c[1].slot == 1 && c[1].pid == 77 && !c[1].playing && c[1].muted
+}
+
+test "a helper inside an app counts as the app" {
+    let a = app_at("/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper")
+    assert a.name == "Google Chrome" && a.process == "Google Chrome" && a.path == "/Applications/Google Chrome.app"
+    let b = app_at("/usr/local/bin/mpv")
+    assert b.name == "mpv" && b.path == "/usr/local/bin/mpv"
+}

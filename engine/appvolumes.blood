@@ -1,6 +1,8 @@
 /// Programs' own volumes on the outputs that Computer sound inputs record, as Windows' volume mixer
 /// sets them. Read about once a second on the engine's task while a window is open; never on the
-/// mixer's.
+/// mixer's. On a Mac, Relay's driver sets them on its own speakers and forgets an app when it quits,
+/// so the engine remembers what was set (`app_levels`), sets it again when the app comes back, and
+/// reads them while no window is open too.
 namespace engine
 
 /// The outputs Computer sound records: Relay's virtual speakers and loopbacks, each once.
@@ -30,10 +32,37 @@ pub fn Engine.poll_app_volumes(mut e: Engine) needs { video.Os, std.Unsafe } {
             found.push(proto.AppVolume { key: key.clone(), process: a.process.clone(), name: a.name.clone(), percent: std.f32.round(a.scalar * 100.0), muted: a.muted, playing: a.playing, path: a.path.clone() })
         }
     }
+    if std.os.target() is .MacOs {
+        e.driver_update = win.mac_driver_outdated()
+        let again: Vec<proto.AppVolume> = []
+        for a in found {
+            for r in e.app_levels { if r.key == a.key && r.process == a.process && (r.percent != a.percent || r.muted != a.muted) { again.push(r.clone()) } }
+        }
+        for r in again {
+            win.set_app_volume(r.key, r.process, r.percent / 100.0)
+            if r.muted { win.set_app_muted(r.key, r.process, true) }
+            for a in mut found { if a.key == r.key && a.process == r.process { a.percent = r.percent; a.muted = r.muted } }
+        }
+    }
     if found != e.app_volumes {
         e.app_volumes = found
         e.dirty = true
     }
+}
+
+/// Remembers, on a Mac, what an app was set to on output `key`; full volume is nothing to remember.
+priv fn Engine.remember_level(mut e: Engine, key: str, process: str, cmd: proto.Command) {
+    let was = 100.0f32
+    let muted = false
+    for a in e.app_volumes { if a.key == key && std.text.eq_ignore_ascii_case(a.process, process) { was = a.percent; muted = a.muted } }
+    for r in e.app_levels { if r.key == key && std.text.eq_ignore_ascii_case(r.process, process) { was = r.percent; muted = r.muted } }
+    let (percent, mute) = match cmd {
+        .SetAppVolume { percent, .. } => (std.f32.round(std.f32.clamp(percent, 0.0, 100.0)), false)
+        .SetAppMute { mute, .. } => (was, mute)
+        _ => return
+    }
+    e.app_levels.retain({ r => !(r.key == key && std.text.eq_ignore_ascii_case(r.process, process)) })
+    if percent < 100.0 || mute { e.app_levels.push(proto.AppVolume { key: key.clone(), process: process.clone(), name: "", percent, muted: mute }) }
 }
 
 /// `SetAppVolume` and `SetAppMute`. An empty key means every output the program is listed on.
@@ -52,6 +81,7 @@ pub fn Engine.app_volume_command(mut e: Engine, cmd: proto.Command) needs { vide
         return
     }
     for k in keys {
+        if std.os.target() is .MacOs { e.remember_level(k, process, cmd) }
         match cmd {
             .SetAppVolume { percent, .. } => win.set_app_volume(k, process, std.f32.clamp(percent, 0.0, 100.0) / 100.0)
             .SetAppMute { mute, .. } => win.set_app_muted(k, process, mute)

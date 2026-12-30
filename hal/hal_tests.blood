@@ -236,8 +236,55 @@ test "property data is laid out as Core Audio reads it" {
         assert rd32(size) == 8
         assert property_size(me, ENGINE, address(0x6e6f_7065), size) == NO_PROPERTY
         // The engine's custom property: NAMES, a CFString.
-        assert get_property(me, ENGINE, address(0x6375_7374), 0, 0, 12, size, out) == 0
-        assert rd32(size) == 12 && rd32(out) == NAMES && rd32(out + 4) == 0x6366_7374
+        assert get_property(me, ENGINE, address(0x6375_7374), 0, 0, 24, size, out) == 0
+        assert rd32(size) == 24 && rd32(out) == NAMES && rd32(out + 4) == 0x6366_7374 && rd32(out + 12) == APPS
+    } }
+}
+
+/// An AudioServerPlugInClientInfo for client `id` of process `pid`.
+priv fn client_info(id: u32, pid: u32) -> u64 needs { Sys, std.Unsafe } {
+    let info = Sys.calloc(3, 8)
+    wr32(info, id)
+    wr32(info + 4, pid)
+    info
+}
+
+/// Sets `APPS` as the engine does.
+priv fn set_apps(me: u64, lines: str) -> i32 needs { Os, std.Unsafe } {
+    let b = std.bytes.of_str(lines)
+    let cf = Sys.cf_string(0, b.view_of(), b.len().to_i64(), 0x0800_0100, 0)
+    let data = Sys.calloc(1, 8)
+    wr64(data, cf)
+    set_property(me, ENGINE, address(APPS), 8, data)
+}
+
+test "each app's volume scales its own sound on a speaker" {
+    provide { std.Unsafe } { provide { Sys, Host, Entries } {
+        let me = driver_new()
+        add_client(me, slot_device(0), client_info(7, 500))
+        add_client(me, slot_device(0), client_info(8, 501))
+        // Microphones and the engine's device have no apps to list.
+        add_client(me, slot_device(4), client_info(9, 502))
+        add_client(me, ENGINE, client_info(10, 503))
+        count_client_io(me, 7, true)
+        let buf = buffer(32)
+        ramp(buf, 1, 16)
+        process_client(me, 7, 16, buf)
+        assert is_ramp(buf, 1, 16)
+        let lines = apps_text(me, Sys.mach_time()).split("\n")
+        assert lines.len() == 2 && lines[0] == "0 500 1 1.0 0" && lines[1] == "0 501 0 1.0 0"
+        assert set_apps(me, "0 500 0.5 0") == 0
+        assert client_gain(me, 7) == 0.25 && client_gain(me, 8) == 1.0
+        process_client(me, 7, 16, buf)
+        assert rdf32(buf) == 0.25 && rdf32(buf + 4) == -0.25
+        assert set_apps(me, "0 501 1 1\nnonsense\n9 500 0.1 0") == 0
+        assert client_gain(me, 8) == 0.0 && client_gain(me, 7) == 0.25
+        assert apps_text(me, Sys.mach_time()).split("\n")[1] == "0 501 0 1.0 1"
+        // A process that goes away takes its volume along; a new one starts at full volume.
+        remove_client(me, client_info(7, 500))
+        add_client(me, slot_device(0), client_info(11, 500))
+        assert client_gain(me, 11) == 1.0
+        assert get_property(me, ENGINE, address(APPS), 0, 0, 8, Sys.calloc(1, 4), Sys.calloc(1, 8)) == 0
     } }
 }
 

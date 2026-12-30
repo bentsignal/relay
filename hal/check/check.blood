@@ -35,6 +35,8 @@ pub shareable extern service Table {
     @indirect fn io(fp: u64, d: u64, dev: u32, client: u32) -> i32;
     @indirect fn zero(fp: u64, d: u64, dev: u32, client: u32, sample: u64, host: u64, seed: u64) -> i32;
     @indirect fn do_io(fp: u64, d: u64, dev: u32, stream: u32, client: u32, op: u32, frames: u32, info: u64, buf: u64, other: u64) -> i32;
+    @indirect fn client(fp: u64, d: u64, dev: u32, info: u64) -> i32;
+    @indirect fn will(fp: u64, d: u64, dev: u32, client: u32, op: u32, will_out: u64, in_place_out: u64) -> i32;
 }
 
 @target(os: "macos")
@@ -118,17 +120,20 @@ priv fn device_for(dr: Driver, uid: str) -> u32 needs { Cf, Table, std.Unsafe } 
 }
 
 /// Names the devices as the engine does, through Relay Engine's custom property.
-priv fn name_all(dr: Driver, engine: u32, lines: str) needs { Cf, Table, std.Unsafe } fails { Bad } {
+priv fn name_all(dr: Driver, engine: u32, lines: str) needs { Cf, Table, std.Unsafe } fails { Bad } { set_text(dr, engine, "rnam", lines)? }
+
+/// Sets one of Relay Engine's custom properties, a CFString.
+priv fn set_text(dr: Driver, engine: u32, sel: str, lines: str) needs { Cf, Table, std.Unsafe } fails { Bad } {
     let b = std.bytes.of_str(lines)
     let s = Cf.string(0, b.view_of(), b.len().to_i64(), 0x0800_0100, 0)
     let addr = dr.scratch
-    w32(addr, code("rnam"))
+    w32(addr, code(sel))
     w32(addr + 4, code("glob"))
     w32(addr + 8, 0)
     w64(dr.scratch + 32, s)
     let e = Table.set(fp(dr, 15), dr.d, engine, 0, addr, 0, 0, 8, dr.scratch + 32)
     Cf.release(s)
-    if e != 0 { fail bad("setting the names: ${e}") }
+    if e != 0 { fail bad("setting ${sel}: ${e}") }
 }
 
 priv fn say(s: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.write_out("${s}\n")?; true } catch { std.sys.IoError { .. } => false } }
@@ -136,11 +141,14 @@ priv fn say(s: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.write_
 priv fn check(ok: bool, what: str) fails { Bad } { if !ok { fail bad(what) } }
 
 /// One IO cycle of `frames` frames on `dev`, at sample time `t`.
-priv fn cycle(dr: Driver, dev: u32, op: str, frames: u32, t: f64, buf: u64) -> i32 needs { Cf, Table, std.Unsafe } {
+priv fn cycle(dr: Driver, dev: u32, op: str, frames: u32, t: f64, buf: u64) -> i32 needs { Cf, Table, std.Unsafe } { cycle_of(dr, dev, 7, op, frames, t, buf) }
+
+/// The same for client `client`.
+priv fn cycle_of(dr: Driver, dev: u32, client: u32, op: str, frames: u32, t: f64, buf: u64) -> i32 needs { Cf, Table, std.Unsafe } {
     let info = Cf.calloc(28, 8)
     wf64(info + 80, t)
     wf64(info + 144, t)
-    Table.do_io(fp(dr, 21), dr.d, dev, 0, 7, code(op), frames, info, buf, 0)
+    Table.do_io(fp(dr, 21), dr.d, dev, 0, client, code(op), frames, info, buf, 0)
 }
 
 priv fn run(path: str) needs { Cf, Table, Stand, std.Unsafe, std.sys.Stdio } fails { Bad } {
@@ -214,6 +222,30 @@ priv fn run(path: str) needs { Cf, Table, Stand, std.Unsafe, std.sys.Stdio } fai
         check(rf32(wide + i * 32) == 0.0, "nothing was played to the first speaker")?
     }
     say("Game -> Relay Engine's channels 3 and 4: ${frames} frames the same")
+
+    // An app on Game: listed with its process, and its own volume scales only its sound.
+    let info = Cf.calloc(3, 8)
+    w32(info, 42)
+    w32(info + 4, 4242)
+    check(Table.client(fp(dr, 7), d, speaker, info) == 0, "AddDeviceClient")?
+    check(Table.io(fp(dr, 16), d, speaker, 42) == 0, "the app's StartIO")?
+    check(Table.will(fp(dr, 19), d, speaker, 42, code("pout"), scratch + 96, scratch + 104) == 0 && std.ffi.Ptr<u8>.from_raw(scratch + 96).read() == 1, "Game should process each app's output")?
+    check(Table.will(fp(dr, 19), d, mic, 42, code("pout"), scratch + 96, scratch + 104) == 0 && std.ffi.Ptr<u8>.from_raw(scratch + 96).read() == 0, "a microphone has no apps' output")?
+    let mine = Cf.calloc(n, 4)
+    for i in 0..n { wf32(mine + i * 4, rf32(tone + i * 4)) }
+    check(cycle_of(dr, speaker, 42, "pout", frames, t, mine) == 0, "the app's ProcessOutput")?
+    for i in 0..n { check(rf32(mine + i * 4) == rf32(tone + i * 4), "at full volume the app's sound is untouched")? }
+    let apps = text(dr, engine, "rapp")?
+    say("apps on Relay's speakers: ${apps}")
+    check(apps == "1 4242 1 1.0 0", "the app should be listed as playing on Game")?
+    set_text(dr, engine, "rapp", "1 4242 0.5 0")?
+    check(cycle_of(dr, speaker, 42, "pout", frames, t, mine) == 0, "the app's ProcessOutput")?
+    for i in 0..n { check(rf32(mine + i * 4) == rf32(tone + i * 4) * 0.25, "at half volume the app plays a quarter as loud")? }
+    check(text(dr, engine, "rapp")? == "1 4242 1 0.5 0", "the app's volume should read back")?
+    say("an app's own volume: half on its slider, a quarter as loud")
+    check(Table.io(fp(dr, 17), d, speaker, 42) == 0, "the app's StopIO")?
+    check(Table.client(fp(dr, 8), d, speaker, info) == 0, "RemoveDeviceClient")?
+    check(text(dr, engine, "rapp")? == "", "the app should be gone")?
     for i in 0..n * 4 { wf32(wide + i * 4, 0.0) }
     for i in 0..frames.to_u64() {
         wf32(wide + i * 32, -rf32(tone + i * 8))

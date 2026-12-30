@@ -80,9 +80,9 @@ pub struct AppVolume {
 }
 
 /// The programs with a sound session on endpoint `key`, and their volumes. Each program once, by
-/// its quietest session. None on macOS, which has no volume per program.
+/// its quietest session. On a Mac, Relay's driver keeps them for its speakers (`mac_app_volumes`).
 pub fn app_volumes(key: str) -> Vec<AppVolume> needs { Os, std.Unsafe } {
-    if std.os.target() is .MacOs { return [] }
+    if std.os.target() is .MacOs { return mac_app_volumes(key) }
     let found: Vec<AppVolume> = []
     let procs = processes()
     let me = Api.process_id()
@@ -116,7 +116,7 @@ pub fn app_volumes(key: str) -> Vec<AppVolume> needs { Os, std.Unsafe } {
 
 /// Sets the volume (0 to 1) of every session program `process` has on endpoint `key`, and unmutes it.
 pub fn set_app_volume(key: str, process: str, scalar: f32) needs { Os, std.Unsafe } {
-    if std.os.target() is .MacOs { return }
+    if std.os.target() is .MacOs { return mac_set_app(key, process, .Some(scalar), false) }
     let procs = processes()
     let _ = sessions_of(key) { pid, volume, _ =>
         let is_it = match procs.find_index({ p => p.pid == pid }) {
@@ -133,7 +133,7 @@ pub fn set_app_volume(key: str, process: str, scalar: f32) needs { Os, std.Unsaf
 
 /// Mutes or unmutes every session program `process` has on endpoint `key`.
 pub fn set_app_muted(key: str, process: str, muted: bool) needs { Os, std.Unsafe } {
-    if std.os.target() is .MacOs { return }
+    if std.os.target() is .MacOs { return mac_set_app(key, process, .None, muted) }
     let procs = processes()
     let _ = sessions_of(key) { pid, volume, _ =>
         let is_it = match procs.find_index({ p => p.pid == pid }) {

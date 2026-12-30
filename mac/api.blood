@@ -76,6 +76,8 @@ pub shareable extern service Api {
     fn pid_alive(pid: i32) -> i32 = "relay_pid_alive";
     fn activate_self() = "relay_activate_self";
     fn activate_pid(pid: i32) -> i32 = "relay_activate_pid";
+    fn icon_rgba(@ptr path: [u8], px: i32, @ptr mut out: [u8]) -> i32 = "relay_icon_rgba";
+    fn open_url(@ptr url: [u8]) -> i32 = "relay_open_url";
     fn dark_mode() -> i32 = "relay_dark_mode";
     fn computer_name(@ptr mut out: [u8], size: i32) -> i32 = "relay_computer_name";
     fn set_env(@ptr name: [u8], @ptr value: [u8]) = "relay_set_env";
@@ -93,6 +95,8 @@ pub shareable extern service Api {
     fn access(@ptr path: [u8], mode: i32) -> i32 = "access";
     fn list_pids(@ptr mut pids: [i32], bytes: i32) -> i32 = "proc_listallpids";
     fn pid_path(pid: i32, @ptr mut buf: [u8], size: u32) -> i32 = "proc_pidpath";
+    /// The app a helper process works for, such as the browser of a tab's process.
+    fn responsible_pid(pid: i32) -> i32 = "responsibility_get_pid_responsible_for_pid";
     fn timebase(@ptr mut info: [u32]) -> i32 = "mach_timebase_info";
     fn wait_until(deadline: u64) -> i32 = "mach_wait_until";
     fn set_qos(class: u32, priority: i32) -> i32 = "pthread_set_qos_class_self_np";

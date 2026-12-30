@@ -196,7 +196,7 @@ pub enum Value {
     Formats(u32)
     /// One AudioValueRange.
     Range(f64, f64)
-    /// The engine's custom properties: `NAMES`, a CFString.
+    /// The engine's custom properties: `NAMES` and `APPS`, CFStrings.
     Custom
 }
 
@@ -209,7 +209,7 @@ pub fn Value.size(v: Value) -> u32 {
         .Format(_) => 40
         .Formats(_) => 56
         .Range(_, _) => 16
-        .Custom => 12
+        .Custom => 24
     }
 }
 
@@ -248,6 +248,9 @@ pub fn Value.write(v: Value, out: u64, room: u32) -> u32 needs { Sys, std.Unsafe
             wr32(out, NAMES)
             wr32(out + 4, CUSTOM_CFSTRING)
             wr32(out + 8, 0)
+            wr32(out + 12, APPS)
+            wr32(out + 16, CUSTOM_CFSTRING)
+            wr32(out + 20, 0)
         }
         .U32s(_) => {}
     }
@@ -386,6 +389,8 @@ priv fn device_property(f: Facts, d: Device, sel: u32, scope: u32) -> Value fail
     if sel == CLOCK_STABLE { return .U32(1) }
     if engine && sel == CUSTOM_INFO { return .Custom }
     if engine && sel == NAMES { return .Text(std.text.join(f.names, "\n")) }
+    // Read in `get_property`, which has the clients.
+    if engine && sel == APPS { return .Text("") }
     fail Status { code: NO_PROPERTY }
 }
 
@@ -393,7 +398,7 @@ priv fn device_property(f: Facts, d: Device, sel: u32, scope: u32) -> Value fail
 pub fn settable(obj: u32, sel: u32) -> bool {
     control_slot(obj) is .Some(c) && (if c.1 { sel == SCALAR || sel == DECIBELS } else { sel == BOOLEAN_VALUE })
         || device(obj).is_some() && sel == NOMINAL_RATE
-        || obj == ENGINE && sel == NAMES
+        || obj == ENGINE && (sel == NAMES || sel == APPS)
         || stream_device(obj).is_some() && (sel == VIRTUAL_FORMAT || sel == PHYSICAL_FORMAT)
 }
 

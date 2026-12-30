@@ -1,0 +1,102 @@
+/// The apps playing to Relay's speakers and their volumes, which Relay's driver keeps (its custom
+/// property `rapp`, `hal/apps.blood`), and which app a process belongs to.
+namespace mac
+
+priv const RELAY_APPS: u32 = 0x7261_7070
+
+/// A process playing to one of Relay's speakers, as the driver lists it.
+@derive(Eq)
+pub struct RelayClient {
+    /// The speaker: Relay's driver's slot, the N of `relay.device.speaker.N`.
+    pub slot: u32
+    pub pid: u32
+    pub playing: bool
+    /// From 0 to 1.
+    pub volume: f32
+    pub muted: bool
+}
+
+/// The processes playing to Relay's speakers; none when the driver loaded is too old to say.
+pub fn relay_apps(engine_uid: str) -> Option<Vec<RelayClient>> needs { Os } {
+    let id = device_by_uid(engine_uid)
+    if id == 0 || Api.has_property(id, Address { selector: RELAY_APPS }) == 0 { return .None }
+    .Some(parse_clients(text_of(id, RELAY_APPS)))
+}
+
+/// The driver's lines, `slot pid playing volume muted`; others are left out.
+pub fn parse_clients(text: str) -> Vec<RelayClient> {
+    let out: Vec<RelayClient> = []
+    for line in text.split("\n") {
+        let w = line.trim().split(" ")
+        if w.len() != 5 { continue }
+        let read: Option<RelayClient> = try {
+            .Some(RelayClient { slot: std.num.parse_u64(w[0])?.to_u32(), pid: std.num.parse_u64(w[1])?.to_u32(), playing: w[2] == "1", volume: std.num.parse_f64(w[3])?.to_f32(), muted: w[4] == "1" })
+        } catch { _ => .None }
+        if read is .Some(c) { out.push(c) }
+    }
+    out
+}
+
+/// Sets process `pid`'s volume (0 to 1) and mute on speaker `slot`.
+pub fn set_relay_app(engine_uid: str, slot: u32, pid: u32, volume: f32, muted: bool) -> bool needs { Os } {
+    let id = device_by_uid(engine_uid)
+    if id == 0 { return false }
+    let cf = cf_from("${slot} ${pid} ${std.f32.clamp(volume, 0.0, 1.0)} ${if muted { "1" } else { "0" }}")
+    if cf == 0 { return false }
+    let v: Vec<u64> = [cf]
+    let ok = Api.set_property_u64s(id, Address { selector: RELAY_APPS }, 0, 0, 8, v.view_of()) == 0
+    Api.cf_release(cf)
+    ok
+}
+
+/// The app a process plays for.
+@derive(Eq)
+pub struct AppOf {
+    /// Its program's file name, such as `Spotify`.
+    pub process: str
+    /// As people know it: the app's name.
+    pub name: str
+    /// The app's bundle, or the program when it has none; for its icon.
+    pub path: str
+}
+
+/// The app process `pid` plays for. A helper (a browser's tabs, Safari's sound) counts as the app
+/// responsible for it; empty when the process is gone.
+pub fn app_of(pid: u32) -> AppOf needs { Os } {
+    let boss = Api.responsible_pid(pid.to_i32())
+    let path = pid_path(if boss > 0 { boss.to_u32() } else { pid })
+    if path.is_empty() { path = pid_path(pid) }
+    if path.is_empty() { return AppOf { process: "", name: "", path: "" } }
+    app_at(path)
+}
+
+/// `app_of` for a program at `path`: the outermost `.app` it is inside names it.
+pub fn app_at(path: str) -> AppOf {
+    let file = file_name(path)
+    let bundle = try { let i = path.find(".app/")?; path[0..i + 4].clone() } catch { NotFound { .. } => if path.ends_with(".app") { path.clone() } else { "" } }
+    if bundle.is_empty() { return AppOf { process: file.clone(), name: file.clone(), path: path.clone() } }
+    let name = file_name(bundle)
+    AppOf { process: name[0..name.len() - 4].clone(), name: name[0..name.len() - 4].clone(), path: bundle }
+}
+
+priv fn file_name(path: str) -> str {
+    try { let i = path.rfind("/")?; path[i + 1..path.len()].clone() } catch { NotFound { .. } => path.clone() }
+}
+
+/// A process's program file, or empty.
+pub fn pid_path(pid: u32) -> str needs { Os } {
+    let buf = Vec.filled(4096, 0u8)
+    let len = Api.pid_path(pid.to_i32(), mut buf.view_of_mut(), 4096)
+    if len <= 0 { return "" }
+    std.text.from_utf8_slice(buf.view_of()[0..len.to_u64()]) ?? ""
+}
+
+/// The icon Finder shows for `path`, `px` pixels square, as straight RGBA; empty when there is none.
+pub fn icon_rgba(path: str, px: u32) -> Vec<u8> needs { Os } {
+    let out = Vec.filled(px.to_u64() * px.to_u64() * 4, 0u8)
+    if Api.icon_rgba(cstr(path).view_of(), px.to_i32(), mut out.view_of_mut()) == 0 { return [] }
+    out
+}
+
+/// Opens a URL, such as a pane of System Settings.
+pub fn open_url(url: str) -> bool needs { Os } { Api.open_url(cstr(url).view_of()) != 0 }

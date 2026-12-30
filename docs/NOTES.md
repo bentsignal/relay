@@ -34,6 +34,12 @@ Things that aren't obvious from the code.
   beacons and the window says where to turn it on. Unsigned programs started from a terminal are
   refused too, so two engines on one Mac talk over `RELAY_PEER_HINT=127.0.0.1:PORT`.
 
+## macOS app volumes
+
+- macOS has no volume per app, so Relay's driver keeps one for its own speakers: Core Audio's server tells it each client and its process (`AddDeviceClient`), and asks it to work on each client's sound before mixing (`ProcessOutput`), where it applies the app's volume (`hal/apps.blood`). The engine reads and sets them through Relay Engine's custom property `rapp`, and counts a helper (a browser's tab, Safari's sound) as the app responsible for it.
+- The driver forgets an app's volume when its last client goes; the engine remembers what was set and sets it again when the app comes back.
+- A driver from before this has no `rapp`: the window then offers to update it, which installs it again (an administrator's password, and the Mac's sound stops for a moment).
+
 ## macOS updates
 
 - Velopack 1.2 packs a `.app` for the `osx` channel: `Relay-V-osx-full.nupkg`, `releases.osx.json` and `Relay-osx-Setup.pkg` (renamed `Relay-Setup.pkg`). It adds `UpdateMac` and `sq.version` (a link into `Resources`) to `Contents/MacOS` and so signs the bundle again; `--signAppIdentity -` keeps an ad hoc seal, with Relay's entitlements under the hardened runtime.

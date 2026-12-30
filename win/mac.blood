@@ -141,3 +141,66 @@ pub fn mac_download_read(handle: u64, mut into: Vec<u8>) -> u64 needs { Os } fai
         .Err(code) => fail Error { what: "finish a download", hr: code.cast_unsigned() }
     }
 }
+
+/// Relay's driver's hidden device, through which the engine reaches the others.
+pub const MAC_RELAY_ENGINE: str = "relay.device.engine"
+priv const MAC_SPEAKER_UID: str = "relay.device.speaker."
+
+/// The driver's slot of the Relay speaker an endpoint key names.
+priv fn mac_speaker_slot(key: str) -> Option<u32> {
+    let (uid, input) = mac_uid(key)
+    if input || !uid.starts_with(MAC_SPEAKER_UID) { return .None }
+    try { .Some(std.num.parse_u64(uid[MAC_SPEAKER_UID.len()..uid.len()])?.to_u32()) } catch { _ => .None }
+}
+
+/// The apps playing to one of Relay's speakers, each once, by its quietest process. Other devices
+/// have none: macOS keeps no volume per app.
+pub fn mac_app_volumes(key: str) -> Vec<AppVolume> needs { Os } {
+    let found: Vec<AppVolume> = []
+    let .Some(slot) = mac_speaker_slot(key) else { return found }
+    let .Some(clients) = mac.relay_apps(MAC_RELAY_ENGINE) else { return found }
+    let me = mac.pid()
+    let mine: Vec<(mac.RelayClient, str)> = []
+    for c in clients {
+        if c.slot != slot || c.pid == me { continue }
+        let a = mac.app_of(c.pid)
+        if a.process.is_empty() { continue }
+        mine.push((c.clone(), a.process.clone()))
+        match found.find_index({ x => x.process == a.process }) {
+            .Some(j) => {
+                if c.volume < found[j].scalar { found[j].scalar = c.volume }
+                if c.muted { found[j].muted = true }
+                if c.playing { found[j].playing = true }
+            }
+            .None => found.push(AppVolume { pid: c.pid, process: a.process.clone(), name: a.name.clone(), scalar: c.volume, muted: c.muted, playing: c.playing, path: a.path.clone() })
+        }
+    }
+    // A process an app starts later (a browser's new tab) begins at full volume: it takes the app's.
+    for a in found {
+        if a.scalar >= 1.0 && !a.muted { continue }
+        for m in mine {
+            let (c, process) = m
+            if process == a.process && (c.volume != a.scalar || c.muted != a.muted) { let _ = mac.set_relay_app(MAC_RELAY_ENGINE, slot, c.pid, a.scalar, a.muted) }
+        }
+    }
+    found
+}
+
+/// Sets the volume (and unmutes), or with no volume the mute, of every process of app `process` on
+/// the Relay speaker `key` names.
+pub fn mac_set_app(key: str, process: str, volume: Option<f32>, muted: bool) needs { Os } {
+    let .Some(slot) = mac_speaker_slot(key) else { return }
+    let .Some(clients) = mac.relay_apps(MAC_RELAY_ENGINE) else { return }
+    for c in clients {
+        if c.slot != slot || !std.text.eq_ignore_ascii_case(mac.app_of(c.pid).process, process) { continue }
+        let _ = match volume {
+            .Some(v) => mac.set_relay_app(MAC_RELAY_ENGINE, slot, c.pid, v, false)
+            .None => mac.set_relay_app(MAC_RELAY_ENGINE, slot, c.pid, c.volume, muted)
+        }
+    }
+}
+
+/// Whether the loaded driver is older than app volumes: it then needs installing again.
+pub fn mac_driver_outdated() -> bool needs { Os } {
+    mac.device_by_uid(MAC_RELAY_ENGINE) != 0 && mac.relay_apps(MAC_RELAY_ENGINE).is_none()
+}

@@ -34,7 +34,8 @@ priv const VOLUME_BITS: u64 = 192
 priv const NAME_LEN: u64 = 224
 priv const NAME_BYTES: u64 = 256
 priv const NAME_ROOM: u64 = 64
-priv const SIZE: u64 = 768
+/// The apps' tables follow (`apps.blood`).
+priv const SIZE: u64 = APPS_END
 priv const MAGIC_WORD: u64 = 0x4148_5f59_414c_4552
 
 /// How long engine IO may stop before the devices are withdrawn, and how often that is checked.
@@ -70,8 +71,8 @@ pub fn driver_new() -> u64 needs { Sys, Entries, std.Unsafe } {
         Entries.create_device().raw()
         Entries.destroy_device().raw()
         // AddDeviceClient, RemoveDeviceClient, PerformDeviceConfigurationChange, AbortDeviceConfigurationChange
-        Entries.client().raw()
-        Entries.client().raw()
+        Entries.add_client().raw()
+        Entries.remove_client().raw()
         Entries.config_change().raw()
         Entries.config_change().raw()
         Entries.has_property().raw()
@@ -114,8 +115,8 @@ pub fn output_gain(me: u64, s: u32) -> f32 needs { std.Unsafe } {
     if v <= 0.0 { 0.0 } else { v * v }
 }
 
-priv fn lock(me: u64) needs { Sys, std.Unsafe } { while Sys.swap32_if(0, 1, me + LOCK) == 0 { let _ = Sys.usleep(10) } }
-priv fn unlock(me: u64) needs { std.Unsafe } { std.sync.fence(.SeqCst); wr32(me + LOCK, 0) }
+pub fn lock(me: u64) needs { Sys, std.Unsafe } { while Sys.swap32_if(0, 1, me + LOCK) == 0 { let _ = Sys.usleep(10) } }
+pub fn unlock(me: u64) needs { std.Unsafe } { std.sync.fence(.SeqCst); wr32(me + LOCK, 0) }
 
 /// Every slot's name, empty for none.
 pub fn names(me: u64) -> Vec<str> needs { Sys, std.Unsafe } {
@@ -234,6 +235,8 @@ pub fn move_sound(me: u64, dev: u32, op: u32, frames: u32, info: u64, buf: u64) 
 
 priv const OP_READ: u32 = 0x7265_6164
 priv const OP_WRITE: u32 = 0x7269_7465
+/// ProcessOutput: one client's sound, before the server mixes it.
+priv const OP_PROCESS_OUTPUT: u32 = 0x706f_7574
 
 /// The text in the CFString at `s`, up to `room` bytes.
 priv fn cf_text(s: u64, room: u64) -> str needs { Sys, std.Unsafe } {
@@ -260,6 +263,11 @@ pub fn get_property(me: u64, obj: u32, addr: u64, qsize: u32, q: u64, room: u32,
         wrf32(out, if sel == SCALAR_TO_DB { scalar_to_db(v) } else { db_to_scalar(v) })
         wr32(size_out, 4)
         return 0
+    }
+    if obj == ENGINE && sel == APPS {
+        if room < 8 { return BAD_SIZE }
+        let v: Value = .Text(apps_text(me, Sys.mach_time()))
+        return try { wr32(size_out, v.write(out, room)?); 0 } catch { Status { code } => code }
     }
     try {
         let v = property(facts(me), obj, sel, rd32(addr + 4), if sel == UID_TO_DEVICE { qualifier_uid(qsize, q) } else { "" })?
@@ -296,6 +304,11 @@ pub fn set_property(me: u64, obj: u32, addr: u64, size: u32, data: u64) -> i32 n
             for s in 0..SLOTS { if changed >> s & 1 == 1 && rd32(me + PUBLISHED) >> s & 1 == 1 { notify(me, slot_device(s), [NAME]) } }
             let _ = sync_published(me)
         }
+        return 0
+    }
+    if obj == ENGINE && sel == APPS {
+        if size < 8 { return BAD_SIZE }
+        for a in parse_levels(cf_text(rd64(data), 4096)) { set_level(me, a) }
         return 0
     }
     if control_slot(obj) is .Some(c) {
@@ -417,8 +430,22 @@ pub fn stop_watching(me: u64) needs { std.Unsafe } { wr32(me + STOP, 1) }
 @target(os: "macos") @c_fn("relay_hal_create_device") pub fn create_device(_d: u64, _desc: u64, _client: u64, _out: u64) -> i32 { UNSUPPORTED }
 @target(os: "macos") @c_fn("relay_hal_destroy_device") pub fn destroy_device(_d: u64, _dev: u32) -> i32 { UNSUPPORTED }
 
-@target(os: "macos") @c_fn("relay_hal_client") pub fn client(d: u64, dev: u32, _info: u64) -> i32 {
-    provide { std.Unsafe } { if !ours(d) { BAD_OBJECT } else if device(dev).is_none() { BAD_DEVICE } else { 0 } }
+@target(os: "macos") @c_fn("relay_hal_add_client") pub fn add_client_entry(d: u64, dev: u32, info: u64) -> i32 {
+    provide { std.Unsafe } { provide { Sys } {
+        if !ours(d) { return BAD_OBJECT }
+        if device(dev).is_none() { return BAD_DEVICE }
+        add_client(d, dev, info)
+        0
+    } }
+}
+
+@target(os: "macos") @c_fn("relay_hal_remove_client") pub fn remove_client_entry(d: u64, dev: u32, info: u64) -> i32 {
+    provide { std.Unsafe } { provide { Sys } {
+        if !ours(d) { return BAD_OBJECT }
+        if device(dev).is_none() { return BAD_DEVICE }
+        remove_client(d, info)
+        0
+    } }
 }
 
 @target(os: "macos") @c_fn("relay_hal_config_change") pub fn config_change(d: u64, dev: u32, _action: u64, _info: u64) -> i32 {
@@ -467,12 +494,20 @@ pub fn stop_watching(me: u64) needs { std.Unsafe } { wr32(me + STOP, 1) }
     } }
 }
 
-@target(os: "macos") @c_fn("relay_hal_start_io") pub fn start_io(d: u64, dev: u32, _client: u32) -> i32 {
-    provide { std.Unsafe } { provide { Sys } { if ours(d) { count_io(d, dev, true) } else { BAD_OBJECT } } }
+@target(os: "macos") @c_fn("relay_hal_start_io") pub fn start_io(d: u64, dev: u32, client: u32) -> i32 {
+    provide { std.Unsafe } { provide { Sys } {
+        if !ours(d) { return BAD_OBJECT }
+        count_client_io(d, client, true)
+        count_io(d, dev, true)
+    } }
 }
 
-@target(os: "macos") @c_fn("relay_hal_stop_io") pub fn stop_io(d: u64, dev: u32, _client: u32) -> i32 {
-    provide { std.Unsafe } { provide { Sys } { if ours(d) { count_io(d, dev, false) } else { BAD_OBJECT } } }
+@target(os: "macos") @c_fn("relay_hal_stop_io") pub fn stop_io(d: u64, dev: u32, client: u32) -> i32 {
+    provide { std.Unsafe } { provide { Sys } {
+        if !ours(d) { return BAD_OBJECT }
+        count_client_io(d, client, false)
+        count_io(d, dev, false)
+    } }
 }
 
 @target(os: "macos") @c_fn("relay_hal_zero_time") pub fn get_zero_time(d: u64, dev: u32, _client: u32, sample_out: u64, host_out: u64, seed_out: u64) -> i32 {
@@ -490,8 +525,9 @@ pub fn stop_watching(me: u64) needs { std.Unsafe } { wr32(me + STOP, 1) }
 @target(os: "macos") @c_fn("relay_hal_will_do") pub fn will_do(d: u64, dev: u32, _client: u32, op: u32, will_out: u64, in_place_out: u64) -> i32 {
     provide { std.Unsafe } {
         if !ours(d) || will_out == 0 || in_place_out == 0 { return BAD_OBJECT }
-        if device(dev).is_none() { return BAD_DEVICE }
-        wr8(will_out, if op == OP_READ || op == OP_WRITE { 1 } else { 0 })
+        let .Some(dv) = device(dev) else { return BAD_DEVICE }
+        let per_app = op == OP_PROCESS_OUTPUT && dev != ENGINE && is_speaker(dv.slot)
+        wr8(will_out, if op == OP_READ || op == OP_WRITE || per_app { 1 } else { 0 })
         wr8(in_place_out, 1)
         0
     }
@@ -501,9 +537,13 @@ pub fn stop_watching(me: u64) needs { std.Unsafe } { wr32(me + STOP, 1) }
     provide { std.Unsafe } { if !ours(d) { BAD_OBJECT } else if device(dev).is_none() { BAD_DEVICE } else { 0 } }
 }
 
-@target(os: "macos") @c_fn("relay_hal_do_io") pub fn do_io(d: u64, dev: u32, _stream: u32, _client: u32, op: u32, frames: u32, info: u64, buf: u64, _other: u64) -> i32 {
+@target(os: "macos") @c_fn("relay_hal_do_io") pub fn do_io(d: u64, dev: u32, _stream: u32, client: u32, op: u32, frames: u32, info: u64, buf: u64, _other: u64) -> i32 {
     provide { std.Unsafe } { provide { Sys } {
         if !ours(d) || info == 0 { return BAD_OBJECT }
+        if op == OP_PROCESS_OUTPUT {
+            if buf != 0 { process_client(d, client, frames, buf) }
+            return 0
+        }
         move_sound(d, dev, op, frames, info, buf)
     } }
 }

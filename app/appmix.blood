@@ -1,7 +1,8 @@
 /// Each app's own volume under a Computer sound input: "3 apps" on the input opens a panel with a
 /// slider and a mute for every program playing on what it records. It sets the program's volume in
-/// Windows, so it agrees with Windows' volume mixer. The engine reads and sets them
-/// (`engine/appvolumes.blood`); macOS has none, so nothing shows there.
+/// Windows, so it agrees with Windows' volume mixer; macOS has no volume per app, so there Relay's
+/// driver keeps them for Relay's own speakers. The engine reads and sets them
+/// (`engine/appvolumes.blood`).
 namespace app
 
 /// A program's slider being dragged.
@@ -196,7 +197,7 @@ pub fn apps_panel(s: State, strip: u32, x: f32, y: f32, w: f32, h: f32, mut v: u
                     icon(mut v, "icon", .App, 14.0, t.muted)
                     say_fit(mut v, "title", "App volumes", APPS_W - 60.0, T_LABEL, ui.FACE_SEMIBOLD, t.text)
                 }
-                hover_tip(mut v, "Each app's own volume in ${proto.os_name()}, as its volume mixer sets it. ${st.name} hears them at these volumes.")
+                hover_tip(mut v, if std.os.target() is .MacOs { "Each app's own volume on ${st.name}, which hears them at these volumes." } else { "Each app's own volume in ${proto.os_name()}, as its volume mixer sets it. ${st.name} hears them at these volumes." })
                 if list.is_empty() {
                     v.row("none", ui.Box { h: .Fixed(APP_ROW), align: .Center }) { mut v =>
                         say(mut v, "text", "Nothing is playing here.", T_LABEL, ui.FACE_REGULAR, t.muted)

@@ -211,7 +211,7 @@ pub fn Core.network(c: Core) -> proto.Network {
         if a.paired != b.paired { if a.paired { Ordering.Less } else { Ordering.Greater } } else { std.bytes.cmp(a.name, b.name) }
     }
     proto.Network {
-        this_id: c.me.id.clone(), this_name: c.name.clone(), enabled: c.enabled, problem: if c.local_network_off { .Some(LOCAL_NETWORK_OFF) } else { c.problem.clone() },
+        this_id: c.me.id.clone(), this_name: c.name.clone(), enabled: c.enabled, problem: if c.local_network_off { .Some(proto.LOCAL_NETWORK_OFF) } else { c.problem.clone() },
         port: c.port, peers, firewall_blocked: c.firewall_blocked,
     }
 }

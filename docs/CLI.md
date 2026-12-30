@@ -181,7 +181,8 @@ relayctl play Speakers voice.wav         # plays a WAV file on an output
 
 The programs playing on what Computer sound records (Relay's virtual speakers, or an output it loops back),
 with their own volume as Windows' volume mixer shows it. The window shows them under "N apps" on a Computer
-sound input. macOS has no volume per program, so the list is empty there.
+sound input. macOS has no volume per program, so there Relay's driver keeps one for each app on Relay's own
+speakers, and the list holds those.
 
 ```sh
 relayctl apps [--json]                   # each program, its volume, whether it plays, and on which output

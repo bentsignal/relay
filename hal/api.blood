@@ -46,7 +46,8 @@ pub shareable extern service Entries {
     @c_symbol("relay_hal_initialize") fn initialize() -> std.ffi.CFn<fn(u64, u64) -> i32>;
     @c_symbol("relay_hal_create_device") fn create_device() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>;
     @c_symbol("relay_hal_destroy_device") fn destroy_device() -> std.ffi.CFn<fn(u64, u32) -> i32>;
-    @c_symbol("relay_hal_client") fn client() -> std.ffi.CFn<fn(u64, u32, u64) -> i32>;
+    @c_symbol("relay_hal_add_client") fn add_client() -> std.ffi.CFn<fn(u64, u32, u64) -> i32>;
+    @c_symbol("relay_hal_remove_client") fn remove_client() -> std.ffi.CFn<fn(u64, u32, u64) -> i32>;
     @c_symbol("relay_hal_config_change") fn config_change() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>;
     @c_symbol("relay_hal_has_property") fn has_property() -> std.ffi.CFn<fn(u64, u32, i32, u64) -> u8>;
     @c_symbol("relay_hal_is_settable") fn is_settable() -> std.ffi.CFn<fn(u64, u32, i32, u64, u64) -> i32>;

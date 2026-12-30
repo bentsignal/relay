@@ -113,6 +113,8 @@ pub enum Msg {
     BarLeave
     DismissNotice
     QuitRelay
+    /// Opens a page of the system's settings.
+    OpenUrl { url: str }
     /// Each app's own volume (`appmix.blood`).
     Apps { m: AppMsg }
 }
@@ -359,6 +361,7 @@ pub fn State.on(mut s: State, p: Post, move m: Msg) needs { win.Os } {
             p.send(.Command { command: .Quit })
             s.quitting = true
         }
+        .OpenUrl { url } => if std.os.target() is .MacOs { let _ = mac.open_url(url) }
         .Apps { m } => s.on_apps(p, m)
     }
 }

@@ -177,12 +177,20 @@ pub struct VirtualAudio {
     pub devices: Vec<VirtualDevice> = []
     /// How many of each kind there may be.
     pub most: u8 = 4
+    /// On a Mac, the driver loaded is older than this build's, which installing again brings.
+    pub driver_update: bool = false
 }
 
 // ------------------------------------------------------------------ Network
 
 @derive(Copy, Eq, std.Json)
 pub enum Platform { Windows, Macos, Linux, Other }
+
+/// The network's problem when macOS keeps Relay off the local network; the window offers to open
+/// the setting.
+pub const LOCAL_NETWORK_OFF: str = "This Mac doesn't let Relay use the local network. Turn Relay on in System Settings > Privacy & Security > Local Network."
+/// Where macOS turns that on.
+pub const LOCAL_NETWORK_SETTINGS: str = "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork"
 
 /// The system this build runs on, as texts name it: "Windows", "macOS".
 pub fn os_name() -> str { if std.os.target() is .MacOs { "macOS" } else { "Windows" } }

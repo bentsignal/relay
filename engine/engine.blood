@@ -48,6 +48,10 @@ pub linear struct Engine {
     pub apps: Vec<proto.AppInfo> = []
     /// Programs' volumes on what Computer sound records (`appvolumes.blood`).
     pub app_volumes: Vec<proto.AppVolume> = []
+    /// On a Mac, the app volumes set, to set again when an app comes back.
+    pub app_levels: Vec<proto.AppVolume> = []
+    /// On a Mac, the loaded driver is older than this build's: install it again.
+    pub driver_update: bool = false
     priv watcher: Option<win.Watcher>
     priv heard: u32 = 0
     priv jobs: std.sync.Sink<Job>
@@ -691,7 +695,7 @@ pub fn Engine.tick(mut e: Engine) needs { video.Os, win.Opened, std.Unsafe, std.
             e.dirty = true
         }
     }
-    if e.ticks % 2 == 1 && e.windows > 0 { e.poll_app_volumes() }
+    if e.ticks % 2 == 1 && (e.windows > 0 || std.os.target() is .MacOs) { e.poll_app_volumes() }
     // The mixer's load.
     let m = e.graph.meters()
     let (cycles, busy) = std.sync.Shared.with(m) { b => (b.cycles.load(.Relaxed), b.busy_ns.load(.Relaxed)) }
@@ -862,7 +866,7 @@ pub fn Engine.state(e: Engine) -> proto.EngineState needs { video.Os } {
         mixer: mx
         devices: e.devices.clone()
         apps: e.apps.clone()
-        virtual_audio: proto.VirtualAudio { state: virt, is_default: e.cfg.relay_default && e.defaults_applied, devices: e.virtual_list(), most: MOST_VIRTUAL.to_u8() }
+        virtual_audio: proto.VirtualAudio { state: virt, is_default: e.cfg.relay_default && e.defaults_applied, devices: e.virtual_list(), most: MOST_VIRTUAL.to_u8(), driver_update: e.driver_update }
         network
         video: e.video_state()
         update: e.update.clone()

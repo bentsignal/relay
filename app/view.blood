@@ -184,6 +184,9 @@ priv fn banner_list(s: State) -> Vec<Banner> {
         .NeedsInstall => out.push(Banner { key: "va", color: t.warn, text: "Relay's audio devices need a one-time install before apps can use them.", actions: [("Install", .Cmd { command: .InstallVirtualAudio }, true)] })
         .Installing => out.push(Banner { key: "va", color: t.accent, text: "Installing Relay's audio devices…", actions: [] })
         .Error { why } => out.push(Banner { key: "va", color: t.bad, text: "Relay's audio devices failed: ${why}", actions: [("Try again", .Cmd { command: .InstallVirtualAudio }, false)] })
+        .Ready => if e.virtual_audio.driver_update {
+            out.push(Banner { key: "va", color: t.accent, text: "Update Relay's audio driver to set each app's volume. Sound stops for a moment.", actions: [("Update", .Cmd { command: .InstallVirtualAudio }, true)] })
+        }
         _ => {}
     }
     for p in e.network.peers {

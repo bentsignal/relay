@@ -36,7 +36,14 @@ pub fn network_page(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
             say_fit(mut v, "name", net.this_name, NET_W - 260.0, T_LABEL, ui.FACE_SEMIBOLD, t.text)
             button(mut v, "rename", "Rename", t, .StartRename { what: .Device })
         }
-        if net.problem is .Some(why) { warning(mut v, "problem", why, t.bad, "", .CloseMenu, t) }
+        if net.problem is .Some(why) {
+            if why == proto.LOCAL_NETWORK_OFF {
+                warning(mut v, "problem", "macOS keeps Relay off the local network.", t.bad, "Open Settings", .OpenUrl { url: proto.LOCAL_NETWORK_SETTINGS }, t)
+                hover_tip(mut v, "Turn Relay on in Privacy & Security > Local Network, so other computers can find this one.")
+            } else {
+                warning(mut v, "problem", why, t.bad, "", .CloseMenu, t)
+            }
+        }
         if net.firewall_blocked { warning(mut v, "firewall", "Windows Firewall is blocking other computers from reaching this one.", t.warn, "Fix", .Cmd { command: .FixFirewall }, t) }
         if net.peers.is_empty() && net.problem.is_none() {
             v.col("looking", ui.Box { w: .Fixed(NET_W), pad: ui.Insets.xy(0.0, 24.0), align: .Center, gap: 6.0 }) { mut v =>

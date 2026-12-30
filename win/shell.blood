@@ -14,7 +14,11 @@ pub fn thumbnail(path: str, w: u32, h: u32) -> Picture needs { Os, std.Unsafe } 
 
 /// The icon Explorer shows for a program or file, `size` pixels square, with its transparency.
 pub fn program_icon(path: str, size: u32) -> Picture needs { Os, std.Unsafe } fails { Error } {
-    if std.os.target() is .MacOs { fail Error { what: "read an icon", hr: 0 } }
+    if std.os.target() is .MacOs {
+        let rgba = mac.icon_rgba(path, size)
+        if rgba.is_empty() { fail Error { what: "read an icon", hr: 0 } }
+        return Picture { w: size, h: size, rgba }
+    }
     // SIIGBF_ICONONLY
     let p = shell_image(path, size, size, 4, "read an icon")?
     straight_rgba(mut p.rgba)

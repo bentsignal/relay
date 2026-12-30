@@ -168,3 +168,40 @@ void relay_set_env(const char *name, const char *value) { setenv(name, value, 1)
 // first, without waiting, and opens once allowed.
 int relay_mic_access(void) { return (int)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio]; }
 void relay_mic_request(void) { [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) { (void)granted; }]; }
+
+// The icon Finder shows for `path`, drawn `px` pixels square into `out` as straight RGBA. 0 when
+// there is none. Safe off the main thread: it draws into a bitmap of its own.
+int32_t relay_icon_rgba(const char *path, int32_t px, uint8_t *out) {
+    @autoreleasepool {
+        if (px <= 0) return 0;
+        NSImage *icon = [[NSWorkspace sharedWorkspace] iconForFile:@(path)];
+        if (!icon) return 0;
+        NSRect r = NSMakeRect(0, 0, px, px);
+        CGImageRef image = [icon CGImageForProposedRect:&r context:nil hints:nil];
+        if (!image) return 0;
+        CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef c = CGBitmapContextCreate(out, px, px, 8, (size_t)px * 4, rgb, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(rgb);
+        if (!c) return 0;
+        CGContextClearRect(c, CGRectMake(0, 0, px, px));
+        CGContextSetInterpolationQuality(c, kCGInterpolationHigh);
+        CGContextDrawImage(c, CGRectMake(0, 0, px, px), image);
+        CGContextRelease(c);
+        for (int32_t i = 0; i < px * px; i++) {
+            uint8_t *p = out + i * 4;
+            if (p[3] != 0 && p[3] != 255) {
+                p[0] = (uint8_t)((p[0] * 255 + p[3] / 2) / p[3]);
+                p[1] = (uint8_t)((p[1] * 255 + p[3] / 2) / p[3]);
+                p[2] = (uint8_t)((p[2] * 255 + p[3] / 2) / p[3]);
+            }
+        }
+        return 1;
+    }
+}
+
+// Opens a URL, such as a pane of System Settings. 0 when nothing opened it.
+int32_t relay_open_url(const char *text) {
+    NSURL *url = [NSURL URLWithString:@(text)];
+    if (!url) return 0;
+    return [[NSWorkspace sharedWorkspace] openURL:url] ? 1 : 0;
+}
