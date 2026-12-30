@@ -10,6 +10,11 @@ Relay is still taking shape and shipped to nobody, work goes straight onto `main
 request only for an either/or the owner should compare, or when they ask. Do all of that without being asked, and
 never tell them to run a file from here.
 
+**Windows and macOS have the same features, always.** Every change lands on both in the same piece of work: built,
+tested and published as **main** on each (the Mac's from the Mac, silently, see macOS below). Something that can't
+work the same way on one of them gets that system's nearest equivalent, not a gap; if there is none, say so to the
+owner rather than leave it out quietly.
+
 - Making a change: [.agents/skills/relay-change](.agents/skills/relay-change/SKILL.md)
 - Releasing: [.agents/skills/relay-release](.agents/skills/relay-release/SKILL.md). Only when the owner asks.
 - Driving the running Relay from a terminal: `relayctl help`, [docs/CLI.md](docs/CLI.md).
