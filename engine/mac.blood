@@ -19,6 +19,15 @@ priv fn mac_start(first: str) -> MacStart needs { video.Os, std.sys.Fs, std.sys.
         return .Exit(0)
     }
     if first == "quit" { return .Exit(if mac_ask_quit() { 0 } else { 1 }) }
+    // Relay.app's own program is this, the engine, because macOS's Local Network setting for an app
+    // covers only that program; LaunchServices starts the window through it, as `--window`, and the
+    // process becomes the window.
+    if first == "--window" {
+        mac.exec(mac_window_path())
+        return .Exit(1)
+    }
+    // Velopack runs its hooks only on Windows; should one come, it mustn't start an engine.
+    if first.starts_with("--veloapp-") { return .Exit(0) }
     // At login, launchd starts this and would stop the engine with it when the item is turned off,
     // so the engine runs apart.
     if first == "--login" {
@@ -54,16 +63,20 @@ priv fn mac_ask_quit() -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Env } {
     } catch { std.sys.IoError { .. } => false }
 }
 
+/// The window's program, `Relay` beside the engine.
+pub fn mac_window_path() -> str needs { video.Os } { std.path.join(win.folder_of(mac.program_path()), "Relay") }
+
 /// The window: the app bundle the engine runs in, or `Relay` beside it.
 pub fn mac_app_path() -> str needs { video.Os } {
-    let me = mac.program_path()
-    let bundle = mac.bundle_of(me)
-    if !bundle.is_empty() { return bundle }
-    std.path.join(win.folder_of(me), "Relay")
+    let bundle = mac.bundle_of(mac.program_path())
+    if bundle.is_empty() { mac_window_path() } else { bundle }
 }
 
-/// Starts the window.
-pub fn mac_open_app() needs { video.Os } { mac.open_path(mac_app_path(), "") }
+/// Starts the window: through LaunchServices from a bundle, so that it comes forward as an app.
+pub fn mac_open_app() needs { video.Os } {
+    let path = mac_app_path()
+    mac.open_path(path, if path.ends_with(".app") { "--window" } else { "" })
+}
 
 /// Brings the window that runs forward, and false when none runs.
 pub fn mac_bring_window(lock: str) -> bool needs { video.Os } {
@@ -95,8 +108,7 @@ priv fn mac_messages(s: Shared) needs { video.Os } {
 }
 
 priv fn mac_close_window() needs { video.Os } {
-    let window = std.path.join(win.folder_of(mac.program_path()), "Relay")
-    for pid in mac.pids_running(window) { mac.terminate(pid) }
+    for pid in mac.pids_running(mac_window_path()) { mac.terminate(pid) }
 }
 
 /// The mixer thread's clock on a Mac: mach time, and `mach_wait_until`, which wakes within microseconds.

@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # Builds Relay.app into out/mac: bash scripts/mac/build-app.sh
 #
-# Inside: the window (Contents/MacOS/Relay), the engine and relayctl beside it, and the audio
-# driver in Resources, which the engine installs when the user asks. Needs Blood 0.0.23 and the
+# Inside: the engine (Contents/MacOS/relay-engine), which is the app's own program, the window
+# (Relay) and relayctl beside it, and the audio driver in Resources, which the engine installs when
+# the user asks. The engine is the app's program because macOS's Local Network setting for an app
+# covers that program (it caches its build UUID), and only programs answering to it; the engine
+# outlives the window that may have started it. LaunchServices opens the window as
+# `relay-engine --window`, which becomes the window. Needs Blood 0.0.23 and the
 # Opus and RNNoise libraries (codec/native/build-macos.sh).
 #
 # RELAY_SIGN names a codesigning identity, such as "Developer ID Application: ..."; without it
@@ -44,7 +48,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleExecutable</key>
-    <string>Relay</string>
+    <string>relay-engine</string>
     <key>CFBundleIdentifier</key>
     <string>io.github.bentsignal.relay</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -120,17 +124,17 @@ cat > "$app/Contents/Library/LaunchAgents/io.github.bentsignal.relay.login.plist
 PLIST
 plutil -lint "$app/Contents/Library/LaunchAgents/io.github.bentsignal.relay.login.plist" >/dev/null
 
-# Inside out: the driver was signed by build-driver.sh, then the programs, then the bundle. With
-# the hardened runtime a signed app needs entitlements for the microphone and camera. The engine
-# carries the app's identifier: macOS judges its Local Network, microphone and camera by it, so the
-# one Relay switch in Privacy & Security covers it, and a Developer ID identity keeps them granted
-# from build to build. pack.sh keeps these signatures (vpk --signDisableDeep).
+# Inside out: the driver was signed by build-driver.sh, then the helper programs, then the bundle,
+# which signs the engine as its program. With the hardened runtime a signed app needs entitlements
+# for the microphone and camera. The window carries the app's identifier too, so everything is the
+# one Relay in Privacy & Security, and a Developer ID identity keeps it granted from build to build.
+# pack.sh keeps these signatures (vpk --signDisableDeep).
 if [[ -n "${RELAY_SIGN:-}" ]]; then
     sign=(codesign --force --options runtime --timestamp --entitlements scripts/mac/relay.entitlements --sign "$RELAY_SIGN")
 else
     sign=(codesign --force --sign - --timestamp=none)
 fi
-"${sign[@]}" --identifier io.github.bentsignal.relay "$app/Contents/MacOS/relay-engine"
+"${sign[@]}" --identifier io.github.bentsignal.relay "$app/Contents/MacOS/Relay"
 "${sign[@]}" --identifier io.github.bentsignal.relay.relayctl "$app/Contents/MacOS/relayctl"
 "${sign[@]}" "$app"
 codesign --verify --strict --deep "$app"

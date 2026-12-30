@@ -69,8 +69,10 @@ pub shareable extern service Api {
     fn menubar_show(@ptr tip: [u8], @ptr open: [u8], @ptr quit: [u8]) = "relay_menubar_show";
     fn menubar_remove() = "relay_menubar_remove";
     fn shell_pump(ms: i32) -> i32 = "relay_shell_pump";
-    fn open_app(@ptr path: [u8]) -> i32 = "relay_open_app";
+    fn open_app(@ptr path: [u8], @ptr arg: [u8]) -> i32 = "relay_open_app";
     fn spawn(@ptr path: [u8], @ptr a: [u8], @ptr b: [u8]) -> i32 = "relay_spawn";
+    fn spawn_apart(@ptr path: [u8], @ptr a: [u8], @ptr b: [u8]) -> i32 = "relay_spawn_apart";
+    fn exec(@ptr path: [u8]) -> i32 = "relay_exec";
     fn wait_pid(pid: i32) -> i32 = "relay_wait";
     fn spawn_list(@ptr path: [u8], @ptr args: [u8]) -> i32 = "relay_spawn_list";
     fn caches_dir(@ptr mut out: [u8], size: i32) -> i32 = "relay_caches_dir";

@@ -3,6 +3,7 @@
 ///     relay-engine.exe                 start, and open the window
 ///     relay-engine.exe --background    start without opening anything (at sign-in)
 ///     relay-engine --login             on a Mac, start the engine apart, as --background, and end
+///     relay-engine --window            on a Mac, become the window (LaunchServices opens it this way)
 ///     relay-engine.exe quit            stop the running engine
 ///     relay-engine.exe --version
 namespace engine

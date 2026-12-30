@@ -13,6 +13,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+// libSystem has it, without a header.
+extern int responsibility_spawnattrs_setdisclaim(posix_spawnattr_t *attr, int disclaim);
+
 static _Atomic int32_t chosen;
 
 @interface RelayMenuTarget : NSObject
@@ -110,14 +113,15 @@ int32_t relay_shell_pump(int32_t ms) {
     return atomic_exchange(&chosen, 0);
 }
 
-// Starts the app bundle's program in front, as a copy of its own: LaunchServices counts the engine,
-// which runs from the same bundle, as the app, and would only bring that forward. The copy gets
-// this program's RELAY_ settings, so a test copy's window finds its own engine.
-int32_t relay_open_app(const char *path) {
+// Starts the app bundle's program in front, with `arg` when it isn't empty, as a copy of its own:
+// LaunchServices counts the engine, the bundle's program, as the app, and would only bring that
+// forward. The copy gets this program's RELAY_ settings, so a test copy's window finds its own engine.
+int32_t relay_open_app(const char *path, const char *arg) {
     NSURL *url = [NSURL fileURLWithPath:@(path)];
     NSWorkspaceOpenConfiguration *c = [NSWorkspaceOpenConfiguration configuration];
     c.activates = YES;
     c.createsNewApplicationInstance = YES;
+    if (arg[0]) c.arguments = @[@(arg)];
     NSMutableDictionary *env = [NSMutableDictionary dictionary];
     [[[NSProcessInfo processInfo] environment] enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSString *v, BOOL *stop) {
         (void)stop;
@@ -133,16 +137,24 @@ int32_t relay_open_app(const char *path) {
 
 // Starts `path` with up to two arguments (empty ones end the list) and doesn't wait. Its pid, or 0.
 // In a session of its own, so that it outlives this program and whatever started it.
-int32_t relay_spawn(const char *path, const char *a, const char *b) {
+static int32_t spawn_setsid(const char *path, const char *a, const char *b, int disclaim) {
     pid_t pid = 0;
     char *argv[4] = {(char *)path, a[0] ? (char *)a : NULL, a[0] && b[0] ? (char *)b : NULL, NULL};
     posix_spawnattr_t attr;
     posix_spawnattr_init(&attr);
     posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
+    if (disclaim) responsibility_spawnattrs_setdisclaim(&attr, 1);
     int r = posix_spawn(&pid, path, NULL, &attr, argv, *_NSGetEnviron());
     posix_spawnattr_destroy(&attr);
     return r == 0 ? pid : 0;
 }
+
+int32_t relay_spawn(const char *path, const char *a, const char *b) { return spawn_setsid(path, a, b, 0); }
+
+// As relay_spawn, and the program answers for itself instead of for this one. macOS judges a
+// program's privacy settings (Local Network above all) by the process responsible for it, and once
+// that process ends, by the program itself: the engine, Relay.app's own program, is then Relay.
+int32_t relay_spawn_apart(const char *path, const char *a, const char *b) { return spawn_setsid(path, a, b, 1); }
 
 // Starts `path` with the arguments in `args`, one per line, and doesn't wait. Its pid, or 0.
 int32_t relay_spawn_list(const char *path, const char *args) {
@@ -173,6 +185,13 @@ int32_t relay_wait(int32_t pid) {
     int status = 0;
     if (waitpid(pid, &status, 0) != pid) return -1;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+// Becomes the program at `path`, with no arguments. Returns only when it can't.
+int32_t relay_exec(const char *path) {
+    char *argv[2] = {(char *)path, NULL};
+    execv(path, argv);
+    return 0;
 }
 
 // Starts this program again in place with `name` set to `value`. Returns only when it can't.

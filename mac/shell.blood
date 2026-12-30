@@ -55,12 +55,18 @@ pub fn bundle_of(path: str) -> str {
     path[0..at + 4].clone()
 }
 
-/// Starts an app bundle's program as a copy of its own and brings it forward, or starts a program
-/// with `arg`, without waiting.
+/// Starts an app bundle's program as a copy of its own and brings it forward, or starts a program,
+/// with `arg` and without waiting. A program inside a bundle answers for itself, so macOS judges it as
+/// that app even after whatever started it ends; one outside stays with what started it, such as the
+/// terminal, which macOS lets use the local network.
 pub fn open_path(path: str, arg: str) needs { Os } {
-    if path.ends_with(".app") { let _ = Api.open_app(cstr(path).view_of()); return }
-    let _ = Api.spawn(cstr(path).view_of(), cstr(arg).view_of(), cstr("").view_of())
+    if path.ends_with(".app") { let _ = Api.open_app(cstr(path).view_of(), cstr(arg).view_of()); return }
+    if bundle_of(path).is_empty() { let _ = Api.spawn(cstr(path).view_of(), cstr(arg).view_of(), cstr("").view_of()); return }
+    let _ = Api.spawn_apart(cstr(path).view_of(), cstr(arg).view_of(), cstr("").view_of())
 }
+
+/// Becomes the program at `path`, with no arguments, keeping this process. Returns only when it can't.
+pub fn exec(path: str) needs { Os } { let _ = Api.exec(cstr(path).view_of()) }
 
 /// Runs `path` with two arguments and waits for it: its exit status, or -1 when it didn't run.
 pub fn run_wait(path: str, a: str, b: str) -> i32 needs { Os } {

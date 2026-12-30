@@ -44,6 +44,13 @@ Things that aren't obvious from the code.
   `io.github.bentsignal.relay`, so the engine is signed with that identifier too. Before, vpk's deep signing
   renamed it `relay-engine-<hash>` on every build, which no rule matched: the engine reached a paired PC but
   its beacons were refused, and the window said Local Network was off while the switch was on.
+- The rule is found through the UUID of the app's own program (`CFBundleExecutable`), which nehelper caches
+  (`/Library/Preferences/com.apple.networkextension.uuidcache.plist`) when the app is installed. Another
+  program in the bundle is judged by its responsible process, and once that ends, by its own UUID, which isn't
+  cached. With the window as the app's program, an engine it started lost Local Network the moment the window
+  closed (an update relaunch did exactly that): sends kept working, but most datagrams from the LAN never
+  reached its socket, and links to a PC dropped with "packet loss". So the engine is the app's program, and
+  programs in the bundle start it with responsibility disclaimed (`relay_spawn_apart`).
 - Only the beacon to Relay's group is the test (a broadcast or a VPN's /24 can be unreachable for other
   reasons), and only while the Mac has a LAN address.
 - Signed with a Developer ID identity (`git config relay.macSign`), the designated requirement is the

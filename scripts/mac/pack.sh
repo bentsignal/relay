@@ -65,7 +65,7 @@ SHIM
   notary=relay-api-key
 fi
 [[ -z "$notary" || -z "$identity" ]] || sign+=(--notaryProfile "$notary")
-vpk pack -u Relay -v "$version" -p "$app" -e Relay --packTitle Relay --packAuthors "Bent Signal" \
+vpk pack -u Relay -v "$version" -p "$app" -e relay-engine --packTitle Relay --packAuthors "Bent Signal" \
   -o "$work/packed" --delta None --noPortable --skip-updates -x "${sign[@]}"
 
 out="$work/release"
@@ -80,8 +80,13 @@ mv "$check/lib/app" "$check/Relay.app"
 # Velopack stores links as files that say where they point.
 find "$check/Relay.app" -name '*.__symlink' | while read -r f; do ln -s "$(cat "$f")" "${f%.__symlink}"; rm "$f"; done
 codesign --verify --strict --deep "$check/Relay.app" || { echo "The packed Relay.app isn't sealed." >&2; exit 1; }
-engine_id="$(codesign -dv "$check/Relay.app/Contents/MacOS/relay-engine" 2>&1 | sed -n 's/^Identifier=//p')"
-[[ "$engine_id" == io.github.bentsignal.relay ]] || { echo "The engine is signed as $engine_id." >&2; exit 1; }
+# The engine is the app's program (Local Network covers only that), and everything is signed as Relay.
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$check/Relay.app/Contents/Info.plist")" == relay-engine ]] \
+  || { echo "The app's program isn't the engine." >&2; exit 1; }
+for f in Relay relay-engine; do
+  id="$(codesign -dv "$check/Relay.app/Contents/MacOS/$f" 2>&1 | sed -n 's/^Identifier=//p')"
+  [[ "$id" == io.github.bentsignal.relay ]] || { echo "$f is signed as $id." >&2; exit 1; }
+done
 for f in Relay relay-engine relayctl UpdateMac sq.version; do
   [[ -e "$check/Relay.app/Contents/MacOS/$f" ]] || { echo "The package has no Contents/MacOS/$f." >&2; exit 1; }
 done

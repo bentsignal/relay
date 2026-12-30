@@ -174,12 +174,17 @@ packages. The Rust version, the reference for the port, is in history (`git show
   private aggregate device of its own (`mac/native/tap.m`), which the IOProc records like any device.
 - **One engine per user** is a `flock` on `<ipc name>.lock` in the data folder; a second window brings the first
   forward through another lock that holds the window's process ID.
+- **The engine is Relay.app's own program** (`CFBundleExecutable` is `relay-engine`; the window, `Relay`, is the
+  helper beside it). macOS's Local Network setting covers an app's own program (it caches that program's build
+  UUID) and whatever answers to it, and the engine outlives the window, so the engine had to be that program.
+  Opening Relay.app (the Finder, the installer, an update) starts the engine, which opens the window as before.
 - The menu bar item replaces the tray. Relay is never in the Dock: the bundle is `LSUIElement` and the window
-  turns itself into an accessory app. The engine runs apart from the window (its own session), stops in good
-  order on a Quit AppleEvent, and keeps AppKit from terminating it for having no windows. LaunchServices
-  counts the engine as the running Relay.app, so its Open (and opening Relay.app from the Finder, which
-  reaches the engine as a reopen) starts the window as a new instance, or brings the one that holds the
-  window lock forward and has it show itself (`.Show`).
+  turns itself into an accessory app. The engine stops in good order on a Quit AppleEvent, and keeps AppKit from
+  terminating it for having no windows. Its Open (and opening Relay.app from the Finder, which reaches the
+  engine as a reopen) has LaunchServices start a new instance as `relay-engine --window`, which `exec`s the
+  window, or brings the one that holds the window lock forward and has it show itself (`.Show`). A program
+  inside the bundle starts the engine apart (`mac.open_path`: its own session, and responsible for itself),
+  so it is judged as Relay even after what started it ends; a loose one stays with its terminal.
 - **Starting at login** is the launch agent `Contents/Library/LaunchAgents/io.github.bentsignal.relay.login.plist`,
   which the engine registers through `SMAppService` (Login Items lists it as Relay), and turns on once after an
   install. It runs `relay-engine --login`, which starts the engine apart and ends, so turning it off leaves Relay
@@ -191,7 +196,7 @@ packages. The Rust version, the reference for the port, is in history (`git show
   at a release's tag, adds the Mac's files to the release Windows made. Without `git config relay.macSign` (a
   Developer ID Application identity in the keychain; `relay.macInstallerSign` and `relay.notaryProfile` beside
   it) everything is signed ad hoc and runs only on the Mac that built it, and each build is a new app to macOS's
-  permissions. The engine is signed with the app's identifier, which macOS's Local Network switch goes by.
+  permissions. The window is signed with the app's identifier too, so everything is the one Relay there.
 - **Building**: `bash scripts/mac/build-app.sh` makes `out/mac/Relay.app` (window, engine, driver, signed ad hoc,
   or with the identity `RELAY_SIGN` names); `bash scripts/mac/build-driver.sh` only the driver, and
   `bash scripts/mac/install-driver.sh` installs it, which needs an administrator's password.
