@@ -15,6 +15,9 @@ pub struct Stream {
     /// Channels per frame that `take` and `give` move: 2, or more for `open_wide`.
     pub width: u16 = 2
     io: u64
+    /// A recording of what the Mac plays: its process tap and the aggregate device it is read from.
+    tap: u32 = 0
+    aggregate: u32 = 0
     stopping: std.sync.Atomic<bool>
     failure: std.sync.Atomic<u32>
     moved: std.sync.Atomic<u64>
@@ -27,6 +30,8 @@ pub struct Error { pub what: str, pub status: i32 }
 pub fn Error.text(e: Error) -> str { if e.status == 0 { e.what.clone() } else { "couldn't ${e.what} (${status_text(e.status)})" } }
 
 pub const MIC_ASKING: str = "Waiting for permission to use the microphone"
+pub const CAPTURE_ASKING: str = "Waiting for permission to record what the Mac plays"
+pub const CAPTURE_DENIED: str = "Relay may not record what the Mac plays: allow it in System Settings > Privacy & Security > Screen & System Audio Recording"
 pub const MIC_DENIED: str = "Relay may not record: allow it in System Settings > Privacy & Security > Microphone"
 
 /// A ring this long holds what a slow reader leaves behind.
@@ -59,6 +64,35 @@ pub fn Stream.open_wide(uid: str, input: bool, low_latency: bool, width: u16) ->
     let io = Api.io_open(id, if input { 1 } else { 0 }, d.rate.to_u64() / RING_SECONDS_DIV, width.to_u32(), mut status)
     if io == 0 { fail Error { what: "open the sound device", status } }
     Stream { input, uid: uid.clone(), device: id, rate: d.rate, channels: channels.to_u16(), width, io, stopping: std.sync.Atomic.new(false), failure: std.sync.Atomic.new(0u32), moved: std.sync.Atomic.new(0u64) }
+}
+
+/// Records what the Mac plays (`native/tap.m`): everything output device `uid` plays, or with `uid`
+/// empty, what the processes `pids` play, in stereo.
+pub fn Stream.open_tap(uid: str, pids: [i32]) -> Stream needs { Os } fails { Error } {
+    if !uid.is_empty() && device_by_uid(uid) == 0 { fail Error { what: "find the sound device", status: 0x2177_6865 } }
+    // Core Audio waits, without returning, for the answer to macOS's question; Relay.app asks first.
+    let access = Api.capture_access()
+    if access == 1 { fail Error { what: CAPTURE_DENIED, status: 0 } }
+    if access == 2 {
+        if !bundle_of(program_path()).is_empty() { Api.capture_request() }
+        fail Error { what: CAPTURE_ASKING, status: 0 }
+    }
+    let aggregate: u32 = 0
+    let status: i32 = 0
+    let tap = Api.tap_open(cstr(uid).view_of(), pids, pids.len().to_i32(), mut aggregate, mut status)
+    if tap == 0 { fail Error { what: if uid.is_empty() { "record the app" } else { "record what the device plays" }, status } }
+    let d = device(aggregate)
+    let rate = if d.rate > 0 { d.rate } else { 48_000 }
+    let io = Api.io_open(aggregate, 1, rate.to_u64() / RING_SECONDS_DIV, 2, mut status)
+    if io == 0 { Api.tap_close(tap, aggregate); fail Error { what: "record what the Mac plays", status } }
+    Stream { input: true, uid: uid.clone(), device: aggregate, rate, channels: 2, io, tap, aggregate, stopping: std.sync.Atomic.new(false), failure: std.sync.Atomic.new(0u32), moved: std.sync.Atomic.new(0u64) }
+}
+
+/// The processes Core Audio knows, or only those playing now.
+pub fn audio_pids(playing: bool) -> Vec<i32> needs { Os } {
+    let out = Vec.filled(1024, 0i32)
+    let n = Api.audio_pids(mut out.view_of_mut(), 1024, if playing { 1 } else { 0 })
+    out[0..std.num.max(n, 0).to_u64()].to_vec()
 }
 
 /// Records until `stop` or a failure, handing each piece to `heard` as interleaved stereo. Blocks, so
@@ -134,7 +168,10 @@ pub fn Stream.cycles(s: Stream) -> u64 needs { Os } { Api.io_cycles(s.io) }
 pub fn Stream.gaps(s: Stream) -> u64 needs { Os } { Api.io_lost(s.io) + Api.io_missed(s.io) }
 
 /// Frees the stream once `record_with` or `play_with` has returned.
-pub fn Stream.close(move s: Stream) needs { Os } { if s.io != 0 { Api.io_close(s.io) } }
+pub fn Stream.close(move s: Stream) needs { Os } {
+    if s.io != 0 { Api.io_close(s.io) }
+    if s.tap != 0 { Api.tap_close(s.tap, s.aggregate) }
+}
 
 /// For a task that moves sound itself instead of `record_with` and `play_with`: starts the device;
 /// 0, or Core Audio's status.

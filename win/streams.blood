@@ -78,7 +78,7 @@ pub fn Stream.open(kind: Kind, key: str, low_latency: bool) -> Stream needs { Os
 /// Records what the process `pid` and the processes it started play (process loopback, Windows 10
 /// 2004 and later), as 48 kHz stereo. See `app_process` for finding `pid`.
 pub fn Stream.open_app(pid: u32) -> Stream needs { Os, Opened, std.Unsafe } fails { Error } {
-    if std.os.target() is .MacOs { return mac_stream(.App, "", false)? }
+    if std.os.target() is .MacOs { return mac_open_app(pid)? }
     com()
     // Never freed: Windows may still hold it.
     let handler = listening_object(Opened.done().raw())

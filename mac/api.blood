@@ -56,6 +56,12 @@ pub shareable extern service Api {
     fn io_read(io: u64, @ptr mut out: [f32], frames: u64) -> u64 = "relay_io_read";
     fn io_write(io: u64, @ptr samples: [f32], frames: u64) -> u64 = "relay_io_write";
     fn device_changes() -> u32 = "relay_device_changes";
+    // native/tap.m
+    fn tap_open(@ptr uid: [u8], @ptr pids: [i32], n: i32, mut aggregate: u32, mut status: i32) -> u32 = "relay_tap_open";
+    fn tap_close(tap: u32, aggregate: u32) = "relay_tap_close";
+    fn audio_pids(@ptr mut out: [i32], most: i32, playing: i32) -> i32 = "relay_audio_pids";
+    fn capture_access() -> i32 = "relay_capture_access";
+    fn capture_request() = "relay_capture_request";
     fn device_counter() -> u64 = "relay_device_counter";
 
     // native/shell.m

@@ -82,16 +82,59 @@ pub fn mac_watcher(count_at: u64) -> Watcher { Watcher { enumerator: 0, client: 
 pub fn mac_heard_offset() -> u64 { 72 }
 
 pub fn mac_stream(kind: Kind, key: str, low_latency: bool) -> Stream needs { Os } fails { Error } {
-    if kind == .Loopback || kind == .App { fail Error { what: "record what a Mac plays", hr: 0x8000_4001u32 } }
-    let (uid, input) = mac_uid(key)
-    let opened: Result<mac.Stream, Error> = try { .Ok(mac.Stream.open(uid, kind == .Capture, low_latency)?) } catch {
+    if kind == .App { fail Error { what: "open a program's sound by key", hr: 0x8007_0057u32 } }
+    let (uid, _) = mac_uid(key)
+    let opened: Result<mac.Stream, Error> = try {
+        .Ok(if kind == .Loopback { mac.Stream.open_tap(uid, [])? } else { mac.Stream.open(uid, kind == .Capture, low_latency)? })
+    } catch {
         mac.Error { what, status } => .Err(Error { what, hr: status.to_u32() })
     }
+    mac_wrap(kind, key, move opened)?
+}
+
+/// Records what app `pid` belongs to plays: every process of it Core Audio knows, helpers too, as
+/// Windows records a program's process tree.
+pub fn mac_open_app(pid: u32) -> Stream needs { Os } fails { Error } {
+    let app = mac.app_of(pid).process
+    let pids: Vec<i32> = []
+    for p in mac.audio_pids(false) { if p.to_u32() == pid || !app.is_empty() && mac.app_of(p.to_u32()).process == app { pids.push(p) } }
+    if pids.is_empty() { pids.push(pid.to_i32()) }
+    let opened: Result<mac.Stream, Error> = try { .Ok(mac.Stream.open_tap("", pids)?) } catch {
+        mac.Error { what, status } => .Err(Error { what, hr: status.to_u32() })
+    }
+    mac_wrap(.App, "", move opened)?
+}
+
+/// The apps Core Audio knows to play sound, once each, leaving out Relay; for "One app".
+pub fn mac_apps() -> Vec<App> needs { Os } {
+    let found: Vec<App> = []
+    let me = mac.app_of(mac.pid()).process
+    let playing = mac.audio_pids(true)
+    for p in mac.audio_pids(false) {
+        let a = mac.app_of(p.to_u32())
+        // Daemons and helpers outside any app have no place in the menu.
+        if a.process.is_empty() || a.process == me || !a.path.ends_with(".app") { continue }
+        let on = playing.contains(p)
+        match found.find_index({ x => x.process == a.process }) {
+            .Some(j) => if on { found[j].playing = true }
+            .None => found.push(App { pid: p.to_u32(), process: a.process.clone(), name: a.name.clone(), playing: on })
+        }
+    }
+    found.sort_by { a, b => std.text.lower(a.process).cmp(std.text.lower(b.process)) }
+    found
+}
+
+/// A process of the app `process`, or 0 when it has none Core Audio knows.
+pub fn mac_app_process(process: str) -> u32 needs { Os } {
+    for p in mac.audio_pids(false) { if std.text.eq_ignore_ascii_case(mac.app_of(p.to_u32()).process, process) { return p.to_u32() } }
+    0
+}
+
+priv fn mac_wrap(kind: Kind, key: str, move opened: Result<mac.Stream, Error>) -> Stream fails { Error } {
     let m = match move opened {
         .Ok(m) => m
         .Err(e) => fail e
     }
-    let _ = input
     Stream { kind, key: key.clone(), rate: m.rate, channels: m.channels, period: mac.CYCLE_FRAMES, buffer: 0, latency: 0, client: 0, io: 0, event: 0, scratch: 0, stopping: Atomic.new(false), failure: Atomic.new(0u32), moved: Atomic.new(0u64), gaps: Atomic.new(0u64), on_mac: m }
 }
 

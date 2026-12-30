@@ -164,6 +164,9 @@ packages. The Rust version, the reference for the port, is in history (`git show
   the engine stops, macOS falls back to the hardware. Their UIDs (`relay.device.speaker.N`, `relay.device.mic.N`)
   follow the slot, so a renamed device stays the default. Blood has no globals, so the driver allocates its state
   once and finds it from the pointer the server hands back on every call (`mac_virt_task` is the engine's side).
+  macOS has no volume per app, so the driver keeps one for its speakers (`hal/apps.blood`, property `rapp`).
+- **Recording what the Mac plays** (an output device's sound, one app's) is a Core Audio process tap in a
+  private aggregate device of its own (`mac/native/tap.m`), which the IOProc records like any device.
 - **One engine per user** is a `flock` on `<ipc name>.lock` in the data folder; a second window brings the first
   forward through another lock that holds the window's process ID.
 - The menu bar item replaces the tray; the window's process is the Dock app.
@@ -177,9 +180,10 @@ packages. The Rust version, the reference for the port, is in history (`git show
 - **Building**: `bash scripts/mac/build-app.sh` makes `out/mac/Relay.app` (window, engine, driver, signed ad hoc,
   or with the identity `RELAY_SIGN` names); `bash scripts/mac/build-driver.sh` only the driver, and
   `bash scripts/mac/install-driver.sh` installs it, which needs an administrator's password.
-- **Permissions** (Microphone, Camera, Screen Recording, Local Network) are asked for by the app bundle. Core
-  Audio waits, without returning, on a device with inputs until the microphone prompt is answered, so inside the
-  bundle the engine asks first and reports "waiting for permission" instead. A program run outside a bundle is
+- **Permissions** (Microphone, Camera, Screen Recording, System Audio Recording, Local Network) are asked for by
+  the app bundle. Core Audio waits, without returning, on a device with inputs until the microphone prompt is
+  answered, and on a tap until the system audio one is, so inside the bundle the engine asks first and reports
+  "waiting for permission" instead. A program run outside a bundle is
   judged as the terminal that started it: when testing, give the engine a config whose devices have no inputs.
   Without Local Network, sends to the LAN fail (`EHOSTUNREACH`) and only loopback works, so two copies on one Mac
   find each other with `RELAY_PEER_HINT=127.0.0.1:<port>`. Engineering notes are in [docs/NOTES.md](docs/NOTES.md).

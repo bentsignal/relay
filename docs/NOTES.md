@@ -34,6 +34,11 @@ Things that aren't obvious from the code.
   beacons and the window says where to turn it on. Unsigned programs started from a terminal are
   refused too, so two engines on one Mac talk over `RELAY_PEER_HINT=127.0.0.1:PORT`.
 
+## macOS recording what it plays
+
+- "Everything on a device" and "One app" are Core Audio process taps (macOS 14.2): a tap of everything one output device plays, or a stereo mixdown of an app's processes (helpers included, as Windows takes a program's process tree), in a private aggregate device with only the tap in it, so it has no outputs and can't play. `relay_io_open` records it like a device.
+- macOS asks once whether Relay may record the computer's sound (Screen & System Audio Recording). Until it is answered, starting the aggregate device blocks, so the engine checks with TCC's `TCCAccessPreflight` first and asks with `TCCAccessRequest` (inside Relay.app only), showing "Waiting for permission" meanwhile. These are private, as in Apple's own tap samples; without them the check is skipped.
+
 ## macOS app volumes
 
 - macOS has no volume per app, so Relay's driver keeps one for its own speakers: Core Audio's server tells it each client and its process (`AddDeviceClient`), and asks it to work on each client's sound before mixing (`ProcessOutput`), where it applies the app's volume (`hal/apps.blood`). The engine reads and sets them through Relay Engine's custom property `rapp`, and counts a helper (a browser's tab, Safari's sound) as the app responsible for it.

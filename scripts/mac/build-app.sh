@@ -69,6 +69,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>Relay mixes your microphones and other inputs, and sends them where you route them.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Relay can record what an app or a device plays, to mix it or send it to another computer.</string>
     <key>NSCameraUsageDescription</key>
     <string>Relay can send a camera to another computer.</string>
     <key>NSLocalNetworkUsageDescription</key>

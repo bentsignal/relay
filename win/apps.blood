@@ -35,7 +35,7 @@ priv fn processes() -> Vec<Proc_> needs { Os, std.Unsafe } {
 
 /// The top process of the program `exe`: the main `chrome.exe`, not one of its helpers. 0 when it
 /// isn't running.
-pub fn app_process(exe: str) -> u32 needs { Os, std.Unsafe } { if std.os.target() is .MacOs { 0 } else { root_of(exe, processes()) } }
+pub fn app_process(exe: str) -> u32 needs { Os, std.Unsafe } { if std.os.target() is .MacOs { mac_app_process(exe) } else { root_of(exe, processes()) } }
 
 priv fn root_of(exe: str, all: [Proc_]) -> u32 {
     for p in all {
@@ -58,7 +58,7 @@ pub fn pretty_app_name(exe: str) -> str {
 /// Programs with a sound session that hasn't ended on any output, once each and by file name,
 /// leaving out this one.
 pub fn apps() -> Vec<App> needs { Os, std.Unsafe } {
-    if std.os.target() is .MacOs { return [] }
+    if std.os.target() is .MacOs { return mac_apps() }
     let found: Vec<App> = []
     let all = try { enumerator()? } catch { Error { .. } => return found }
     defer release(all)
