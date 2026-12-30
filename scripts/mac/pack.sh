@@ -11,7 +11,9 @@
 # it (on the Mac that built it, or after right-clicking Open).
 #   git config relay.macSign "Developer ID Application: ..."   the identity, already in the keychain
 #   git config relay.macInstallerSign "Developer ID Installer: ..."
-#   git config relay.notaryProfile NAME                        a notarytool keychain profile
+#   git config relay.notaryProfile NAME                        a notarytool keychain profile, or
+#   git config relay.notaryKey FILE.p8                         an App Store Connect API key, with
+#   git config relay.notaryKeyId ID; git config relay.notaryIssuer ISSUER
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 version="${1:?which version?}"
@@ -24,6 +26,7 @@ mkdir -p "$work/packed"
 identity="$(git config --get relay.macSign || true)"
 installer="$(git config --get relay.macInstallerSign || true)"
 notary="$(git config --get relay.notaryProfile || true)"
+notary_key="$(git config --get relay.notaryKey || true)"
 
 RELAY_VERSION="$version" RELAY_SIGN="$identity" bash scripts/mac/build-app.sh >/dev/null
 app="$work/Relay.app"
@@ -41,6 +44,26 @@ cp LICENSE THIRD-PARTY-NOTICES.md "$app/Contents/Resources/"
 # Not deep, which would sign the engine again under a name made up per build (see build-app.sh).
 sign=(--signAppIdentity "${identity:--}" --signEntitlements scripts/mac/relay.entitlements --signDisableDeep)
 [[ -z "$installer" ]] || sign+=(--signInstallIdentity "$installer")
+# vpk notarizes only through a keychain profile, which can't be stored where nobody answers the keychain's
+# prompt; given an API key instead, an xcrun only vpk sees swaps the profile for the key.
+if [[ -n "$notary_key" ]]; then
+  export RELAY_NOTARY_KEY="${notary_key/#\~/$HOME}"
+  export RELAY_NOTARY_KEY_ID="$(git config --get relay.notaryKeyId)" RELAY_NOTARY_ISSUER="$(git config --get relay.notaryIssuer)"
+  shim="$(cd "$work" && pwd)/xcrun"
+  mkdir -p "$shim"
+  cat > "$shim/xcrun" <<'SHIM'
+#!/usr/bin/env bash
+[[ "$1 $2" == "notarytool submit" ]] || exec /usr/bin/xcrun "$@"
+args=()
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == --keychain-profile ]]; then shift 2; else args+=("$1"); shift; fi
+done
+exec /usr/bin/xcrun "${args[@]}" --key "$RELAY_NOTARY_KEY" --key-id "$RELAY_NOTARY_KEY_ID" --issuer "$RELAY_NOTARY_ISSUER"
+SHIM
+  chmod +x "$shim/xcrun"
+  export PATH="$shim:$PATH"
+  notary=relay-api-key
+fi
 [[ -z "$notary" || -z "$identity" ]] || sign+=(--notaryProfile "$notary")
 vpk pack -u Relay -v "$version" -p "$app" -e Relay --packTitle Relay --packAuthors "Bent Signal" \
   -o "$work/packed" --delta None --noPortable --skip-updates -x "${sign[@]}"
