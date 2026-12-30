@@ -14,6 +14,8 @@ pub struct Config {
     pub channel: str = ""
     /// Relay's folder was put on the user's PATH once, for `relayctl`.
     pub on_path: bool = false
+    /// On a Mac, Relay was set to start at login once, after it was installed.
+    pub login_item: bool = false
     /// Keep Relay's virtual devices as the Windows defaults.
     pub relay_default: bool = true
     /// Set once the first-run layout has been made.

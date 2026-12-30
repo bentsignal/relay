@@ -174,6 +174,10 @@ packages. The Rust version, the reference for the port, is in history (`git show
 - The menu bar item replaces the tray. Relay is never in the Dock: the bundle is `LSUIElement` and the window
   turns itself into an accessory app. The engine runs apart from the window (its own session), stops in good
   order on a Quit AppleEvent, and keeps AppKit from terminating it for having no windows.
+- **Starting at login** is the launch agent `Contents/Library/LaunchAgents/io.github.bentsignal.relay.login.plist`,
+  which the engine registers through `SMAppService` (Login Items lists it as Relay), and turns on once after an
+  install. It runs `relay-engine --login`, which starts the engine apart and ends, so turning it off leaves Relay
+  running.
 - **Updates** work as on Windows, from Velopack's `osx` channel: `releases.osx.json` in the latest release,
   `dev.osx.json` for builds to try, the packages in `~/Library/Caches/Relay/packages`, and Velopack's `UpdateMac`
   in `Contents/MacOS` swapping the bundle (`mac/http.blood` fetches through `NSURLSession`). `pack.sh` hands over

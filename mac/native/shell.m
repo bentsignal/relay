@@ -111,6 +111,7 @@ int32_t relay_open_app(const char *path) {
 }
 
 // Starts `path` with up to two arguments (empty ones end the list) and doesn't wait. Its pid, or 0.
+// In a session of its own, so that it outlives this program and whatever started it.
 int32_t relay_spawn(const char *path, const char *a, const char *b) {
     pid_t pid = 0;
     char *argv[4] = {(char *)path, a[0] ? (char *)a : NULL, a[0] && b[0] ? (char *)b : NULL, NULL};
@@ -246,4 +247,30 @@ int32_t relay_open_url(const char *text) {
     NSURL *url = [NSURL URLWithString:@(text)];
     if (!url) return 0;
     return [[NSWorkspace sharedWorkspace] openURL:url] ? 1 : 0;
+}
+
+// Starting at login: the launch agent in Contents/Library/LaunchAgents, which System Settings lists
+// under Login Items as Relay. 1 on, 2 waiting for the user to allow it there, 0 off.
+static NSString *const login_plist = @"io.github.bentsignal.relay.login.plist";
+
+int32_t relay_login_item(void) {
+    @autoreleasepool {
+        switch ([SMAppService agentServiceWithPlistName:login_plist].status) {
+            case SMAppServiceStatusEnabled: return 1;
+            case SMAppServiceStatusRequiresApproval: return 2;
+            default: return 0;
+        }
+    }
+}
+
+// Turns it on or off; then as `relay_login_item`. When macOS wants the user to allow it, Login Items opens.
+int32_t relay_set_login_item(int32_t on) {
+    @autoreleasepool {
+        SMAppService *s = [SMAppService agentServiceWithPlistName:login_plist];
+        NSError *error = nil;
+        BOOL ok = on ? [s registerAndReturnError:&error] : [s unregisterAndReturnError:&error];
+        if (!ok) fprintf(stderr, "relay: login item: %s\n", error.localizedDescription.UTF8String);
+        if (on && s.status == SMAppServiceStatusRequiresApproval) [SMAppService openSystemSettingsLoginItems];
+        return relay_login_item();
+    }
 }

@@ -2,6 +2,7 @@
 ///
 ///     relay-engine.exe                 start, and open the window
 ///     relay-engine.exe --background    start without opening anything (at sign-in)
+///     relay-engine --login             on a Mac, start the engine apart, as --background, and end
 ///     relay-engine.exe quit            stop the running engine
 ///     relay-engine.exe --version
 namespace engine
@@ -96,6 +97,11 @@ priv fn run(open_window: bool) -> u8 needs { video.Os, win.Opened, win.Spawn, Pr
     if install_root().len() > 0 && !cfg.on_path {
         put_on_path(win.folder_of(win.program_path()))
         cfg.on_path = true
+    }
+    // On a Mac, as the installer does on Windows: Relay starts at login until the user says otherwise.
+    if std.os.target() is .MacOs && install_root().len() > 0 && !cfg.login_item {
+        let _ = mac_set_start_at_login(true)
+        cfg.login_item = true
     }
     let client = usbip.find_client()
     let mic_terminal = usbip.mic_terminal_type()

@@ -19,6 +19,12 @@ priv fn mac_start(first: str) -> MacStart needs { video.Os, std.sys.Fs, std.sys.
         return .Exit(0)
     }
     if first == "quit" { return .Exit(if mac_ask_quit() { 0 } else { 1 }) }
+    // At login, launchd starts this and would stop the engine with it when the item is turned off,
+    // so the engine runs apart.
+    if first == "--login" {
+        mac.open_path(mac.program_path(), "--background")
+        return .Exit(0)
+    }
     // As on Windows: every stream waits in Core Audio, holding one of Blood's task slots.
     if std.sys.Env.var_non_empty("BLOOD_THREADS").is_none() {
         let _ = mac.restart_with_env("BLOOD_THREADS", "${TASK_SLOTS}")
@@ -295,8 +301,9 @@ priv fn mac_setup() -> ChoreDone needs { mac.Os, std.Log } {
     .Setup { ok: false, why: "The audio driver wasn't installed." }
 }
 
-/// Relay starts when the user logs in to the Mac.
-pub fn mac_start_at_login() -> bool { false }
+/// Relay starts when the user logs in to the Mac: the launch agent in the bundle, which runs
+/// `relay-engine --login`, is on. One waiting for the user to allow it in Login Items counts as on.
+pub fn mac_start_at_login() -> bool needs { mac.Os } { mac.login_item() != .Off }
 
 /// Turns starting at login on or off, and says whether it is on now.
-pub fn mac_set_start_at_login(on: bool) -> bool { false }
+pub fn mac_set_start_at_login(on: bool) -> bool needs { mac.Os } { mac.set_login_item(on) != .Off }

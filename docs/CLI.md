@@ -234,7 +234,8 @@ relayctl quit                           # stops it
 ```
 
 Only a copy installed with `Relay-Setup.exe` (`Relay-Setup.pkg` on a Mac) can update itself or change builds.
-`login off` on Windows is the same as turning Relay off in Startup apps, and lasts through updates.
+`login off` on Windows is the same as turning Relay off in Startup apps, and lasts through updates. On a Mac it is
+Relay under Login Items in System Settings.
 
 ## Anything else
 

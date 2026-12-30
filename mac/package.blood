@@ -8,7 +8,7 @@ Package {
         macos: Link {
             c_sources: ["native/audio.c", "native/shell.m", "native/video.m", "native/http.m", "native/tap.m"]
             c_flags: ["-O2", "-fobjc-arc"]
-            frameworks: ["CoreAudio", "CoreFoundation", "AudioToolbox", "AppKit", "AVFoundation", "ScreenCaptureKit", "CoreMedia", "CoreVideo", "VideoToolbox", "QuartzCore"]
+            frameworks: ["CoreAudio", "CoreFoundation", "AudioToolbox", "AppKit", "AVFoundation", "ScreenCaptureKit", "CoreMedia", "CoreVideo", "VideoToolbox", "QuartzCore", "ServiceManagement"]
         }
     }
 }

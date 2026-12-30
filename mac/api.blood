@@ -90,6 +90,8 @@ pub shareable extern service Api {
     fn set_env(@ptr name: [u8], @ptr value: [u8]) = "relay_set_env";
     fn mic_access() -> i32 = "relay_mic_access";
     fn mic_request() = "relay_mic_request";
+    fn login_item() -> i32 = "relay_login_item";
+    fn set_login_item(on: i32) -> i32 = "relay_set_login_item";
     fn write_fd(fd: i32, @ptr data: [u8], n: u64) -> i64 = "write";
     fn read_fd(fd: i32, @ptr mut data: [u8], n: u64) -> i64 = "read";
     fn truncate_fd(fd: i32, size: i64) -> i32 = "ftruncate";

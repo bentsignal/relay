@@ -86,6 +86,40 @@ cat > "$app/Contents/Info.plist" <<PLIST
 PLIST
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 
+# Starting at login: the engine turns this agent on and off (SMAppService), and System Settings lists
+# it under Login Items as Relay. It starts the engine apart and ends, so turning it off leaves Relay running.
+mkdir -p "$app/Contents/Library/LaunchAgents"
+cat > "$app/Contents/Library/LaunchAgents/io.github.bentsignal.relay.login.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.github.bentsignal.relay.login</string>
+    <key>BundleProgram</key>
+    <string>Contents/MacOS/relay-engine</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>relay-engine</string>
+        <string>--login</string>
+    </array>
+    <key>AssociatedBundleIdentifiers</key>
+    <array>
+        <string>io.github.bentsignal.relay</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>AbandonProcessGroup</key>
+    <true/>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+</dict>
+</plist>
+PLIST
+plutil -lint "$app/Contents/Library/LaunchAgents/io.github.bentsignal.relay.login.plist" >/dev/null
+
 # Inside out: the driver was signed by build-driver.sh, then the programs, then the bundle. With
 # the hardened runtime a signed app needs entitlements for the microphone and camera.
 if [[ -n "${RELAY_SIGN:-}" ]]; then

@@ -67,6 +67,22 @@ pub fn run_wait(path: str, a: str, b: str) -> i32 needs { Os } {
     if pid <= 0 { -1 } else { Api.wait_pid(pid) }
 }
 
+/// Whether Relay starts at login: `.On`, `.Off`, or waiting for the user to allow it in Login Items.
+@derive(Copy, Eq) pub enum LoginItem { Off, On, NeedsApproval }
+
+priv fn login_item_of(code: i32) -> LoginItem {
+    match code {
+        1 => .On
+        2 => .NeedsApproval
+        _ => .Off
+    }
+}
+
+pub fn login_item() -> LoginItem needs { Os } { login_item_of(Api.login_item()) }
+
+/// Turns starting at login on or off, and says how it is now.
+pub fn set_login_item(on: bool) -> LoginItem needs { Os } { login_item_of(Api.set_login_item(if on { 1 } else { 0 })) }
+
 /// Asks `pid` to end (SIGTERM).
 pub fn terminate(pid: u32) needs { Os } { let _ = Api.kill(pid.to_i32(), 15) }
 
