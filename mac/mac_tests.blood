@@ -139,3 +139,13 @@ test "a helper inside an app counts as the app" {
     let b = app_at("/usr/local/bin/mpv")
     assert b.name == "mpv" && b.path == "/usr/local/bin/mpv"
 }
+
+/// The file is made readable by its owner, so another copy finds it held instead of failing to open it.
+test "a lock holds against a second taker, and names its holder" {
+    provide { Api } {
+        let path = "/tmp/relay-lock-test-${pid()}.lock"
+        assert hold_lock(path)
+        assert !hold_lock(path)
+        assert lock_holder(path) == pid()
+    }
+}

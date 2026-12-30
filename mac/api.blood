@@ -98,6 +98,7 @@ pub shareable extern service Api {
 
     // files, time and threads
     fn open_file(@ptr path: [u8], flags: i32, mode: i32) -> i32 = "open";
+    fn open_private(@ptr path: [u8]) -> i32 = "relay_open_private";
     fn flock(fd: i32, how: i32) -> i32 = "flock";
     fn access(@ptr path: [u8], mode: i32) -> i32 = "access";
     fn list_pids(@ptr mut pids: [i32], bytes: i32) -> i32 = "proc_listallpids";

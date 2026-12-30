@@ -1,9 +1,11 @@
 // What Blood can't do for AppKit: an object for the menu bar item's menu to call, and the run loop
 // that delivers its clicks. The engine pumps the loop from its main thread and reads what was
-// chosen. Also starting programs, which needs an argv of C strings.
+// chosen. Also starting programs, which needs an argv of C strings, and starting at login.
 #import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
+#import <ServiceManagement/ServiceManagement.h>
 #include <crt_externs.h>
+#include <fcntl.h>
 #include <spawn.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -132,6 +134,10 @@ int32_t relay_exec_with_env(const char *name, const char *value) {
     execv(path, *_NSGetArgv());
     return 0;
 }
+
+// Opens `path` to read and write, made for this user alone when new. Here because open's mode is a
+// variadic argument, which a call from Blood doesn't pass where Apple silicon looks for it.
+int32_t relay_open_private(const char *path) { return open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600); }
 
 // Whether `pid` is running.
 int32_t relay_pid_alive(int32_t pid) { return pid > 0 && kill(pid, 0) == 0 ? 1 : 0; }

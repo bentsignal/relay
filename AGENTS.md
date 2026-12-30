@@ -133,6 +133,8 @@ folder with each other, so one must cope with what another saved.
 - On Windows, `Net.recv_upto` blocks even on a nonblocking socket, so reads first ask `Net.readable` how much is
   waiting. Links send a ping every second and give up after 5 s of silence.
 - Only a program's entry `main` may provide `std.Unsafe`, so a library has no `main`s (hence `videodemo`).
+- A C function with variadic arguments (`open` with a mode) doesn't get them from Blood on Apple silicon; such
+  calls go through a small C wrapper (`relay_open_private`).
 
 - `--emit cdylib` exports `@export` functions and every `@c_fn`, so code that only tests the driver lives in its
   own package (`halcheck`). Calls from threads Blood didn't start just work.

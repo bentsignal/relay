@@ -82,8 +82,7 @@ pub fn pid() -> u32 needs { Os } { Api.getpid().to_u32() }
 /// Holds the lock on `path` until the process ends, so only one copy runs, and writes this
 /// process's pid in it. False when another copy holds it.
 pub fn hold_lock(path: str) -> bool needs { Os } {
-    // O_RDWR | O_CREAT | O_CLOEXEC, 0600
-    let fd = Api.open_file(cstr(path).view_of(), 0x0102 | 0x0100_0000, 0x180)
+    let fd = Api.open_private(cstr(path).view_of())
     if fd < 0 { return true }
     // LOCK_EX | LOCK_NB; the descriptor stays open for the life of the process.
     if Api.flock(fd, 2 | 4) != 0 { let _ = Api.close_fd(fd); return false }
