@@ -213,8 +213,8 @@ test "the wheel slides the cards smoothly and a trackpad moves them as far as it
         // Over a group's title, where nothing else takes the wheel.
         let .Some(head) = w.rect_of(cards_key().child(group_key(.Mics)).child("head")) else { assert false; return }
         let (hx, hy) = (head.x + 20.0, head.y + 10.0)
-        // One notch down: the cards ease 96 points left and land there.
-        w.input_with(mut s, ui.Input.Wheel { x: hx, y: hy, dy: 24.0 }, draw, test_on)
+        // One notch down (24 points on Windows, 40 on a Mac): the cards ease 96 points left and land there.
+        w.input_with(mut s, ui.Input.Wheel { x: hx, y: hy, dy: if std.os.target() is .MacOs { 40.0 } else { 24.0 } }, draw, test_on)
         settle(mut s, p)
         assert s.scroll_to == 96.0 && s.scroll_x == 0.0
         let turns: u64 = 0
@@ -224,14 +224,14 @@ test "the wheel slides the cards smoothly and a trackpad moves them as far as it
         let .Some(r) = w.rect_of(mic) else { assert false; return }
         assert std.f32.abs(r.x - (x0 - 96.0)) < 0.01
         // A trackpad's small step moves them at once, by as much.
-        w.input_with(mut s, ui.Input.Wheel { x: hx, y: hy, dx: 5.0, dy: 0.0 }, draw, test_on)
+        w.input_with(mut s, ui.Input.Wheel { x: hx, y: hy, dx: 5.0, dy: 0.0, precise: true }, draw, test_on)
         settle(mut s, p)
         assert s.scroll_x == 101.0 && !s.tick(s.now + SECOND / 60)
         // Over a fader, a sideways swipe slides the cards too, and leaves the gain alone.
         step(mut w, s)
         let gain = s.gain_of(.Strip { id: 1 })
         let .Some(f) = w.rect_of(part(.Strip { id: 1 }, .Mics).child("fader").child("track")) else { assert false; return }
-        w.input_with(mut s, ui.Input.Wheel { x: f.x + f.w / 2.0, y: f.y + f.h / 2.0, dx: 4.0, dy: 0.0 }, draw, test_on)
+        w.input_with(mut s, ui.Input.Wheel { x: f.x + f.w / 2.0, y: f.y + f.h / 2.0, dx: 4.0, dy: 0.0, precise: true }, draw, test_on)
         settle(mut s, p)
         assert s.scroll_x == 105.0 && s.gain_of(.Strip { id: 1 }) == gain
         let Post { mail } = move p

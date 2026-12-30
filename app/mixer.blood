@@ -26,8 +26,10 @@ priv const STATUS_H: f32 = 18.0
 /// One line of wheel travel in the toolkit's points. A notch is 24 points here, and three lines
 /// (Windows' default) in the Rust window, whose steps were per line.
 pub const WHEEL_LINE: f32 = 8.0
-/// A notch of the wheel, in the toolkit's points, and how far it moves the cards.
+/// A notch of the wheel, in the toolkit's points, and how far it moves the cards. A Mac's notch is
+/// 40 points, and the Mac says which events come from a wheel.
 priv const NOTCH: f32 = 24.0
+priv const MAC_NOTCH: f32 = 40.0
 priv const NOTCH_TRAVEL: f32 = 96.0
 /// The bar under the cards when they don't all fit: how tall it is (all of it takes the
 /// pointer), its thumb at rest and under the pointer, and the narrowest the thumb gets.
@@ -196,11 +198,19 @@ pub fn scroll_most(s: State, w: f32) -> f32 { std.f32.max(row_w(lanes(s.engine.m
 
 /// What a turn of the wheel does: a notch eases most of a card along; a trackpad's finer steps
 /// move the cards as far as the fingers went.
-pub fn wheel_scroll(d: f32, precise: bool, most: f32) -> Msg {
-    let notches = d / NOTCH
+pub fn wheel_scroll(d: f32, precise: bool, most: f32) -> Msg { wheel_scroll_on(d, precise, most, std.os.target() is .MacOs) }
+
+pub fn wheel_scroll_on(d: f32, precise: bool, most: f32, mac: bool) -> Msg {
+    let notches = d / (if mac { MAC_NOTCH } else { NOTCH })
     // Windows doesn't say which is which: a notch comes in whole steps.
-    let notch = !precise && std.f32.abs(notches - std.f32.round(notches)) < 0.01
+    let notch = !precise && (mac || std.f32.abs(notches - std.f32.round(notches)) < 0.01)
     .Scroll { by: if notch { notches * NOTCH_TRAVEL } else { d }, most, smooth: notch }
+}
+
+/// A wheel's travel over a fader, in lines: a Mac's notch moves it as far as a Windows notch.
+pub fn wheel_lines(dy: f32, precise: bool) -> f32 {
+    let per = if std.os.target() is .MacOs && !precise { WHEEL_LINE * MAC_NOTCH / NOTCH } else { WHEEL_LINE }
+    0.0 - dy / per
 }
 
 /// The row the groups are in.
@@ -526,7 +536,7 @@ priv fn meter_and_fader(s: State, target: Target, gain_db: f32, h: f32, mut v: u
                 // Sideways, or with Shift, the wheel slides the cards instead.
                 .Wheel { dx, dy, precise } => if e.mods.shift || std.f32.abs(dx) > std.f32.abs(dy) {
                     if most > 0.0 { .Send(wheel_scroll(if std.f32.abs(dx) > std.f32.abs(dy) { dx } else { dy }, precise, most)) } else { .Take }
-                } else { .Send(.Wheel { target, lines: 0.0 - dy / WHEEL_LINE }) }
+                } else { .Send(.Wheel { target, lines: wheel_lines(dy, precise) }) }
                 _ => .Pass
             }
         })

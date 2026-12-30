@@ -87,7 +87,7 @@ priv fn plot(s: State, t: Target, fx: proto.Effects, w: f32, h: f32, mut v: ui.V
                 .Down { clicks, .. } => .Send(.Sound { m: .EqPress { target: t, x: e.x, y: e.y, w: e.rect.w, h: e.rect.h, clicks } })
                 .Move => if dragging { .Send(.DragTo { x: e.x, y: e.y, fine: e.mods.shift }) } else { .Pass }
                 .Up { .. } | .Cancel => .Send(.Release)
-                .Wheel { dy, .. } => .Send(.EqWheel { target: t, x: e.x, y: e.y, w: e.rect.w, h: e.rect.h, lines: 0.0 - dy / WHEEL_LINE })
+                .Wheel { dy, precise, .. } => .Send(.EqWheel { target: t, x: e.x, y: e.y, w: e.rect.w, h: e.rect.h, lines: wheel_lines(dy, precise) })
                 _ => .Pass
             }
         })

@@ -71,10 +71,13 @@ test "the mixer slides by points, glides a wheel's notch there and stays in boun
 priv fn scroll_of(m: Msg) -> (f32, bool) { if m is .Scroll { by, smooth, .. } { (by, smooth) } else { (0.0, false) } }
 
 test "a notch glides most of a card along, and a trackpad as far as it went" {
-    assert scroll_of(wheel_scroll(24.0, false, 500.0)) == (96.0, true)
-    assert scroll_of(wheel_scroll(-48.0, false, 500.0)) == (-192.0, true)
-    assert scroll_of(wheel_scroll(5.5, false, 500.0)) == (5.5, false)
-    assert scroll_of(wheel_scroll(24.0, true, 500.0)) == (24.0, false)
+    assert scroll_of(wheel_scroll_on(24.0, false, 500.0, false)) == (96.0, true)
+    assert scroll_of(wheel_scroll_on(-48.0, false, 500.0, false)) == (-192.0, true)
+    assert scroll_of(wheel_scroll_on(5.5, false, 500.0, false)) == (5.5, false)
+    assert scroll_of(wheel_scroll_on(24.0, true, 500.0, false)) == (24.0, false)
+    // A Mac says which events are a wheel's: its notch is 40 points.
+    assert scroll_of(wheel_scroll_on(40.0, false, 500.0, true)) == (96.0, true)
+    assert scroll_of(wheel_scroll_on(5.5, true, 500.0, true)) == (5.5, false)
 }
 
 test "every demo state reads" {

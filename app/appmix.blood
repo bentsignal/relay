@@ -266,7 +266,7 @@ priv fn app_slider(s: State, a: proto.AppVolume, mut v: ui.View<Msg>) {
             .Down { .. } => .Send(.Apps { m: .Grab { key: key.clone(), process: process.clone(), at } })
             .Move => if dragging { .Send(.Apps { m: .Drag { at } }) } else { .Pass }
             .Up { .. } | .Cancel => .Send(.Apps { m: .Release })
-            .Wheel { dy, .. } => .Send(.Apps { m: .Step { key: key.clone(), process: process.clone(), by: 0.0 - dy / WHEEL_LINE * 2.0 } })
+            .Wheel { dy, precise, .. } => .Send(.Apps { m: .Step { key: key.clone(), process: process.clone(), by: wheel_lines(dy, precise) * 2.0 } })
             _ => .Pass
         }
     })
