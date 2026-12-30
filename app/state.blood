@@ -104,8 +104,13 @@ pub enum Msg {
     /// Slides the mixer's cards sideways by `by` points, no further than `most`; `smooth` eases
     /// there (a wheel's notch), otherwise they move at once (a trackpad).
     Scroll { by: f32, most: f32, smooth: bool }
-    /// Slides them to `at` points (dragging the bar).
-    ScrollTo { at: f32, most: f32 }
+    /// The thumb of the bar under the cards was pressed at window `x`.
+    BarGrab { x: f32, most: f32 }
+    /// The pointer moved over the bar, or while its thumb is held: each point along it slides
+    /// the cards `per` points.
+    BarMove { x: f32, per: f32, most: f32 }
+    BarRelease
+    BarLeave
     DismissNotice
     QuitRelay
     /// Each app's own volume (`appmix.blood`).
@@ -143,6 +148,13 @@ pub struct State {
     /// they are heading.
     pub scroll_x: f32 = 0.0
     pub scroll_to: f32 = 0.0
+    /// Where and when the cards' glide to `scroll_to` began; when is -1 until the next tick.
+    pub glide_from: f32 = 0.0
+    pub glide_at: i64 = 0
+    /// The bar's thumb is held: where the pointer pressed it and where the cards were.
+    pub bar_grab: Option<(f32, f32)> = .None
+    /// The pointer is over the bar.
+    pub bar_hot: bool = false
     pub theme: Theme = Theme.dark()
     /// Showing a state from a file, with no engine.
     pub demo: bool = false
@@ -330,7 +342,18 @@ pub fn State.on(mut s: State, p: Post, move m: Msg) needs { win.Os } {
         }
         .NameCancel => s.naming = .None
         .Scroll { by, most, smooth } => s.scroll_by(by, most, smooth)
-        .ScrollTo { at, most } => { s.scroll_to = std.f32.clamp(at, 0.0, most); s.scroll_x = s.scroll_to }
+        .BarGrab { x, most } => {
+            // It stops where it is, and follows the pointer from there.
+            s.scroll_x = std.f32.clamp(s.scroll_x, 0.0, most)
+            s.scroll_to = s.scroll_x
+            s.bar_grab = .Some((x, s.scroll_x))
+        }
+        .BarMove { x, per, most } => {
+            s.bar_hot = true
+            if s.bar_grab is .Some(g) { s.scroll_to = std.f32.clamp(g.1 + (x - g.0) * per, 0.0, most); s.scroll_x = s.scroll_to }
+        }
+        .BarRelease => s.bar_grab = .None
+        .BarLeave => s.bar_hot = false
         .DismissNotice => s.notice = ""
         .QuitRelay => {
             p.send(.Command { command: .Quit })
@@ -466,22 +489,38 @@ priv fn State.take_level(mut s: State, t: Target, l: proto.Level) {
     s.meters.push(Meter { target: t, d: Disp { l: l.peak_l, r: l.peak_r, rms_l: l.rms_l, rms_r: l.rms_r, red: l.reduction_db, gate: l.gate_db, comp: l.comp_db, limit: l.limit_db, input: l.input_peak } })
 }
 
-/// Slides the mixer's cards by `by` points, from where they are heading.
+/// How long the cards take to glide to where a notch or a page sends them.
+pub const GLIDE: i64 = SECOND * 14 / 100
+
+/// Slides the mixer's cards by `by` points: gliding from where they are to `by` past where they
+/// were heading, so quick notches add up, or at once, stopping any glide where it is.
 pub fn State.scroll_by(mut s: State, by: f32, most: f32, smooth: bool) {
-    let from = std.f32.clamp(s.scroll_to, 0.0, most)
     s.scroll_x = std.f32.clamp(s.scroll_x, 0.0, most)
-    s.scroll_to = std.f32.clamp(from + by, 0.0, most)
-    if !smooth { s.scroll_x = s.scroll_to }
+    if !smooth {
+        s.scroll_x = std.f32.clamp(s.scroll_x + by, 0.0, most)
+        s.scroll_to = s.scroll_x
+        return
+    }
+    let to = std.f32.clamp(std.f32.clamp(s.scroll_to, 0.0, most) + by, 0.0, most)
+    // Against an end, more notches leave the glide alone.
+    if to == s.scroll_to { return }
+    s.scroll_to = to
+    s.glide_from = s.scroll_x
+    // The last tick may have been a while ago, when the window was idle.
+    s.glide_at = -1
 }
 
 pub fn State.gliding(s: State) -> bool { s.scroll_x != s.scroll_to }
 
-/// Eases the cards toward where they are heading: most of the way in a tenth of a second, then
-/// the rest, landing on it. True while they move.
-pub fn State.glide(mut s: State, dt: f32) -> bool {
-    let gap = s.scroll_to - s.scroll_x
-    if gap == 0.0 { return false }
-    s.scroll_x = if std.f32.abs(gap) < 1.0 { s.scroll_to } else { s.scroll_x + gap * (1.0 - std.f32.exp(-20.0 * dt)) }
+/// Moves the cards along their glide: fast at first, slowing to land on it after `GLIDE`, with
+/// no slow crawl at the end. True while they move.
+pub fn State.glide(mut s: State, now: i64) -> bool {
+    if s.scroll_x == s.scroll_to { return false }
+    // It starts a frame along, as that frame is seen a frame from now.
+    if s.glide_at < 0 { s.glide_at = now - SECOND / 120 }
+    let u = std.f32.clamp((now - s.glide_at).to_f32() / GLIDE.to_f32(), 0.0, 1.0)
+    let rest = 1.0 - u
+    s.scroll_x = if u >= 1.0 { s.scroll_to } else { s.glide_from + (s.scroll_to - s.glide_from) * (1.0 - rest * rest * rest) }
     true
 }
 
@@ -491,7 +530,7 @@ pub fn State.tick(mut s: State, now: i64) -> bool {
     let dt = std.f32.clamp((now - s.now).to_f32() / SECOND.to_f32(), 0.0, 0.5)
     s.now = now
     let fall = std.f32.pow(10.0, -24.0 * dt / 20.0)
-    let moved = s.glide(dt)
+    let moved = s.glide(now)
     for m in mut s.meters {
         if m.d.l > 0.0005 || m.d.r > 0.0005 || m.d.rms_l > 0.0005 || m.d.rms_r > 0.0005 { moved = true }
         m.d.l *= fall

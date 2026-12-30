@@ -26,6 +26,12 @@ pub const WHEEL_LINE: f32 = 8.0
 /// A notch of the wheel, in the toolkit's points, and how far it moves the cards.
 priv const NOTCH: f32 = 24.0
 priv const NOTCH_TRAVEL: f32 = 96.0
+/// The bar under the cards when they don't all fit: how tall it is (all of it takes the
+/// pointer), its thumb at rest and under the pointer, and the narrowest the thumb gets.
+priv const BAR_H: f32 = 22.0
+priv const THUMB_H: f32 = 8.0
+priv const THUMB_HOT_H: f32 = 12.0
+priv const THUMB_MIN: f32 = 48.0
 /// Points of drag that sweep a fader end to end, as in the Rust window.
 priv const FADER_SPAN: f32 = 220.0
 /// The shortest a fader is drawn.
@@ -94,7 +100,7 @@ priv fn cards(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
     let ls = lanes(mix)
     let total = row_w(ls)
     let over = total > w
-    let bar_h: f32 = if over { 12.0 } else { 0.0 }
+    let bar_h: f32 = if over { BAR_H } else { 0.0 }
     let most = scroll_most(s, w)
     // Whole points, so text doesn't blur while it rests.
     let off = std.f32.round(std.f32.clamp(s.scroll_x, 0.0, most))
@@ -120,28 +126,49 @@ priv fn cards(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
         }
     }
     if !over { return }
+    v.on_input({ move e => match e.kind { .Wheel { dx, dy, precise } => wheel_reply(dx, dy, precise, most), _ => .Pass } })
+    bar(s, w, off, most, total, mut v)
+}
+
+/// The bar under the cards shows where they are. Its thumb, pressed anywhere, stays under the
+/// pointer while it is dragged; pressing beside it glides the cards a page that way.
+priv fn bar(s: State, w: f32, off: f32, most: f32, total: f32, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let track_w = w - EDGE * 2.0
+    let thumb_w = std.f32.min(std.f32.max(w / total * track_w, THUMB_MIN), track_w)
+    let room = std.f32.max(track_w - thumb_w, 1.0)
+    let at = off / most * room
+    // Points the cards slide for each point the thumb moves.
+    let per = most / room
+    let page = w * 0.8
+    let held = s.bar_grab.is_some()
+    let hot = held || s.bar_hot
+    v.stack("bar", ui.Box { w: .Fixed(w), h: .Fixed(BAR_H) }) { mut v =>
+        let y = BAR_H / 2.0 - 2.0
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(EDGE, y - THUMB_H / 2.0, track_w, THUMB_H), radius: THUMB_H / 2.0, fill: if hot { t.raised } else { tint(t.raised, 0.7) } })
+        let th = if hot { THUMB_HOT_H } else { THUMB_H }
+        let fill = if held { t.muted } else if hot { ui.Color.mix_srgb(t.faint, t.muted, 0.45) } else { t.faint }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(EDGE + at, y - th / 2.0, thumb_w, th), radius: th / 2.0, fill })
+        v.rect("hit", ui.Box { w: .Fill, h: .Fill })
+    }
     v.on_input({ move e =>
+        let x = e.x - EDGE
         match e.kind {
-            .Wheel { dx, dy, precise } => {
-                let d = if std.f32.abs(dx) > std.f32.abs(dy) { dx } else { dy }
-                if std.f32.abs(d) < 0.01 { .Take } else { .Send(wheel_scroll(d, precise, most)) }
-            }
+            .Down { .. } => if x >= at && x <= at + thumb_w { .Send(.BarGrab { x: e.rect.x + e.x, most }) }
+                else { .Send(.Scroll { by: if x < at { 0.0 - page } else { page }, most, smooth: true }) }
+            .Move => .Send(.BarMove { x: e.rect.x + e.x, per, most })
+            .Up { .. } | .Cancel => .Send(.BarRelease)
+            .Leave => .Send(.BarLeave)
+            .Wheel { dx, dy, precise } => wheel_reply(dx, dy, precise, most)
             _ => .Pass
         }
     })
-    // A bar under the cards shows where they are; dragging it moves them.
-    let shown = std.f32.clamp(w / total, 0.05, 1.0)
-    let track_w = w - EDGE * 2.0
-    v.col("bar", ui.Box { h: .Fixed(bar_h), pad: ui.Insets { left: EDGE, top: 0.0, right: EDGE, bottom: 6.0 } }) { mut v =>
-        v.stack("track", ui.Box { h: .Fixed(6.0) }) { mut v =>
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, track_w, 6.0), radius: 3.0, fill: t.raised })
-            let at = off / most * (1.0 - shown) * track_w
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at, 0.0, shown * track_w, 6.0), radius: 3.0, fill: t.faint })
-            v.rect("hit", ui.Box { h: .Fill })
-        }
-        // The middle of the thumb follows the pointer.
-        v.on_drag({ e => if e.kind is .Cancel { .None } else { .Some(.ScrollTo { at: bar_to_scroll(e.ratio_x(), shown, most), most }) } })
-    }
+}
+
+/// The wheel or a trackpad over the cards or the bar: whichever way it moved more slides them.
+priv fn wheel_reply(dx: f32, dy: f32, precise: bool, most: f32) -> ui.Reply<Msg> {
+    let d = if std.f32.abs(dx) > std.f32.abs(dy) { dx } else { dy }
+    if std.f32.abs(d) < 0.01 { .Take } else { .Send(wheel_scroll(d, precise, most)) }
 }
 
 /// How wide the groups are side by side, with the room around them.
@@ -171,12 +198,6 @@ pub fn wheel_scroll(d: f32, precise: bool, most: f32) -> Msg {
     // Windows doesn't say which is which: a notch comes in whole steps.
     let notch = !precise && std.f32.abs(notches - std.f32.round(notches)) < 0.01
     .Scroll { by: if notch { notches * NOTCH_TRAVEL } else { d }, most, smooth: notch }
-}
-
-/// Where the cards go when the bar is dragged to `ratio` of its width, with a thumb `shown` wide.
-pub fn bar_to_scroll(ratio: f32, shown: f32, most: f32) -> f32 {
-    if shown >= 1.0 { return 0.0 }
-    std.f32.clamp((ratio - shown / 2.0) / (1.0 - shown), 0.0, 1.0) * most
 }
 
 /// The row the groups are in.

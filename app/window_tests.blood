@@ -219,7 +219,7 @@ test "the wheel slides the cards smoothly and a trackpad moves them as far as it
         assert s.scroll_to == 96.0 && s.scroll_x == 0.0
         let turns: u64 = 0
         while s.tick(s.now + SECOND / 60) { turns += 1 }
-        assert turns > 3
+        assert turns > 3 && s.scroll_x == 96.0
         step(mut w, s)
         let .Some(r) = w.rect_of(mic) else { assert false; return }
         assert std.f32.abs(r.x - (x0 - 96.0)) < 0.01
@@ -234,6 +234,45 @@ test "the wheel slides the cards smoothly and a trackpad moves them as far as it
         w.input_with(mut s, ui.Input.Wheel { x: f.x + f.w / 2.0, y: f.y + f.h / 2.0, dx: 4.0, dy: 0.0 }, draw, test_on)
         settle(mut s, p)
         assert s.scroll_x == 105.0 && s.gain_of(.Strip { id: 1 }) == gain
+        let Post { mail } = move p
+        let _ = mail.into_inner()
+    } }
+}
+
+test "the bar's thumb stays where it is pressed and follows the pointer; beside it a page glides" {
+    provide { std.Unsafe } { provide { win.Api, win.Call, mac.Api, std.sys.Host } {
+        let p = Post { mail: std.sync.Mutex.new(Mail {}) }
+        let s = State { connected: true, ever: true }
+        if read_demo("app/demo/busy.json") is .Some(e) { s.take_state(e.clone()) }
+        let w = ui.Scene.open<Msg>(4096, 760.0, 620.0)
+        step(mut w, s)
+        let .Some(bar) = w.rect_of(ui.key("window").child("root").child("mixer").child("bar")) else { assert false; return }
+        let y = bar.y + bar.h / 2.0
+        let most = scroll_most(s, 760.0)
+        let thumb_w = std.f32.max(760.0 / row_w(lanes(s.engine.mixer)) * (760.0 - 2.0 * EDGE), 48.0)
+        // The pointer over it shows the thumb can be taken.
+        w.input_with(mut s, .Move { x: bar.x + bar.w / 2.0, y }, draw, test_on)
+        settle(mut s, p)
+        assert s.bar_hot
+        // Pressed near the thumb's right end, at the top of the bar: nothing moves.
+        let x = bar.x + EDGE + thumb_w - 6.0
+        w.input_with(mut s, .Down { x, y: bar.y + 2.0 }, draw, test_on)
+        settle(mut s, p)
+        assert s.scroll_x == 0.0 && s.bar_grab.is_some()
+        // Dragged 40 points: the thumb moves 40, the cards as much more as they are wider.
+        w.input_with(mut s, .Move { x: x + 40.0, y }, draw, test_on)
+        settle(mut s, p)
+        assert std.f32.abs(s.scroll_x - 40.0 * most / (760.0 - 2.0 * EDGE - thumb_w)) < 0.01
+        w.input_with(mut s, .Up { x: x + 40.0, y }, draw, test_on)
+        settle(mut s, p)
+        assert s.bar_grab.is_none()
+        // Pressed at the far right of the bar: a page's glide that way, not a jump.
+        step(mut w, s)
+        let from = s.scroll_x
+        w.input_with(mut s, .Down { x: bar.x + bar.w - EDGE - 2.0, y }, draw, test_on)
+        w.input_with(mut s, .Up { x: bar.x + bar.w - EDGE - 2.0, y }, draw, test_on)
+        settle(mut s, p)
+        assert s.scroll_x == from && s.scroll_to > from && s.bar_grab.is_none()
         let Post { mail } = move p
         let _ = mail.into_inner()
     } }
