@@ -294,3 +294,9 @@ priv fn mac_setup() -> ChoreDone needs { mac.Os, std.Log } {
     std.Log.log(.Warn, "setup", "installing the driver ended with ${code}")
     .Setup { ok: false, why: "The audio driver wasn't installed." }
 }
+
+/// Relay starts when the user logs in to the Mac.
+pub fn mac_start_at_login() -> bool { false }
+
+/// Turns starting at login on or off, and says whether it is on now.
+pub fn mac_set_start_at_login(on: bool) -> bool { false }

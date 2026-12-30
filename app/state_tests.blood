@@ -18,7 +18,8 @@ test "commands change the window's copy at once" {
     s.apply(.SetBusMute { id: 2, mute: true })
     s.apply(.SetStripGain { id: 1, gain_db: -3.0 })
     s.apply(.SetOfferBuilds { on: true })
-    assert s.engine.mixer.buses[1].mute && s.gain_of(.Strip { id: 1 }) == -3.0 && s.engine.update.offer_builds
+    s.apply(.SetStartAtLogin { on: true })
+    assert s.engine.mixer.buses[1].mute && s.gain_of(.Strip { id: 1 }) == -3.0 && s.engine.update.offer_builds && s.engine.start_at_login
 }
 
 test "a state from the engine leaves alone what is being dragged" {

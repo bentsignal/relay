@@ -27,8 +27,8 @@ pub fn main() -> u8 {
         }
         // The installer runs the program around installs and expects it to finish at once.
         if first.starts_with("--veloapp-") {
-            if first == "--veloapp-install" || first == "--veloapp-updated" { set_autostart(true) }
-            if first == "--veloapp-uninstall" { set_autostart(false); take_off_path(win.folder_of(win.program_path())) }
+            if first == "--veloapp-install" || first == "--veloapp-updated" { keep_autostart(run_name()) }
+            if first == "--veloapp-uninstall" { remove_autostart(run_name()); take_off_path(win.folder_of(win.program_path())) }
             if first == "--veloapp-uninstall" || first == "--veloapp-obsolete" { let _ = ask(ASK_QUIT) }
             return 0
         }
@@ -48,7 +48,7 @@ pub fn main() -> u8 {
             return 0
         }
         // Velopack doesn't always run the install hook, so an installed engine sees to it itself.
-        if install_root().len() > 0 { set_autostart(true) }
+        if install_root().len() > 0 { keep_autostart(run_name()) }
         // Windows' timer ticks every 15.6 ms unless asked; the network task paces sound every millisecond.
         provide { Timing } { let _ = Timing.begin_period(1) }
         keep_full_speed()
@@ -80,6 +80,8 @@ pub struct Shared {
     /// A build to try's data folder, which the released Relay empties before it changes to one; empty when
     /// `RELAY_DATA_DIR` points elsewhere.
     pub dev_data: str = ""
+    /// The name of the entry that starts Relay at sign-in (`run_name`).
+    pub run_name: str = "Relay"
 }
 
 priv fn run(open_window: bool) -> u8 needs { video.Os, win.Opened, win.Spawn, Proc, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Poll, std.tasks.Tasks, codec.Native, std.Log, mixer.Pacer, usbip.Realtime, net.SocketOptions } {
@@ -109,7 +111,7 @@ priv fn run(open_window: bool) -> u8 needs { video.Os, win.Opened, win.Spawn, Pr
     let net_stop = std.sync.Atomic.new(false)
     let video_jobs: std.sync.Channel<VideoJob> = std.sync.Channel.new(16)
     let owner = video.CameraOwner.new()
-    let s = Shared { control: std.sync.Mutex.new(Control {}), hwnd, dev_data: if data == ipc.released_data_dir() { ipc.dev_data_dir() } else { "" } }
+    let s = Shared { control: std.sync.Mutex.new(Control {}), hwnd, dev_data: if data == ipc.released_data_dir() { ipc.dev_data_dir() } else { "" }, run_name: run_name() }
     let jobs: std.sync.Channel<Job> = std.sync.Channel.new(64)
     let virt_jobs: std.sync.Channel<VirtJob> = std.sync.Channel.new(16)
     let chores: std.sync.Channel<Chore> = std.sync.Channel.new(16)
@@ -314,6 +316,8 @@ priv fn serve(s: Shared, token: str, file: str, data: str, cfg: Config, jobs: st
     let e = Engine.new(cfg.clone(), data, move handle, jobs.sink(), virt_jobs.sink(), virt.share(), chores.sink(), net_jobs.sink(), video_jobs.sink(), true)
     e.network = svc.network()
     e.dev_data = s.dev_data.clone()
+    e.run_name = s.run_name.clone()
+    e.start_at_login = start_at_login(e.run_name)
     let last_meters = win.now()
     let last_ping = last_meters
     let last_tick = last_meters
@@ -361,6 +365,8 @@ priv fn serve(s: Shared, token: str, file: str, data: str, cfg: Config, jobs: st
             e.tick()
             e.save()
         }
+        // Startup apps may have changed it since.
+        if hello.len() > 0 { e.start_at_login = start_at_login(e.run_name) }
         for id in hello {
             clients.send(id, proto.encode_server(.Hello { ipc_version: proto.IPC_VERSION, engine_version: VERSION }), false)
             clients.send(id, proto.encode_server(.State { state: e.state() }), false)

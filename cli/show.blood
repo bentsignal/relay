@@ -189,6 +189,7 @@ pub fn status_lines(e: proto.EngineState) -> Vec<str> {
     for l in network_lines(e) { out.push(l.clone()) }
     out.push("Video: sending ${e.video.sending.len()}, receiving ${e.video.receiving.len()}")
     for l in update_lines(e.update) { out.push(l.clone()) }
+    out.push("Start at login: ${if e.start_at_login { "on" } else { "off" }}")
     out
 }
 

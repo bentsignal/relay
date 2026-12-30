@@ -410,6 +410,8 @@ pub struct EngineState {
     pub app_volumes: Vec<AppVolume> = []
     /// The user's own presets; Relay's are `builtin_presets`.
     pub presets: Vec<Preset> = []
+    /// Relay starts when the user signs in to the computer.
+    pub start_at_login: bool = false
 }
 
 @derive(Copy, Eq, std.Json)
@@ -544,6 +546,8 @@ pub enum Command {
     /// Renames one of the user's presets; what is on it follows.
     RenamePreset { name: str, to: str }
     DeletePreset { name: str }
+    /// Starts Relay, in the background, when the user signs in, or stops doing so.
+    SetStartAtLogin { on: bool }
 }
 
 /// What the window sends.

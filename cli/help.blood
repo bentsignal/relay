@@ -108,6 +108,7 @@ priv const UPDATES: str = "Updates and Relay itself:
   relayctl updates builds             the released Relay and the builds to try
   relayctl updates switch released|main|#N   installs that build in place of this one, and restarts
   relayctl virtual [install | default on|off] Relay's audio devices, and whether Windows uses them
+  relayctl login [on|off]             whether Relay starts when you sign in to the computer
   relayctl start                      starts Relay in the background; relayctl quit stops it
 "
 
@@ -133,7 +134,7 @@ pub fn help(topic: str) -> Vec<str> {
         else if t == "effects" || t == "fx" || t == "eq" || t == "preset" || t == "presets" { [EFFECTS] }
         else if t == "mic" || t == "levels" || t == "level" || t == "volume" || t == "play" || t == "apps" { [TUNING] }
         else if t == "network" || t == "video" { [NETWORK] }
-        else if t == "updates" || t == "update" || t == "builds" { [UPDATES] }
+        else if t == "updates" || t == "update" || t == "builds" || t == "login" { [UPDATES] }
         else if t == "send" || t == "json" { [ANY] }
         else { [INTRO, READ, INPUTS, OUTPUTS, EFFECTS, TUNING, NETWORK, UPDATES, ANY, EXAMPLE] }
     parts.map({ p => p.clone() })

@@ -86,6 +86,9 @@ pub linear struct Engine {
     pub dev_builds: Vec<Listed> = []
     /// See `Shared.dev_data`.
     pub dev_data: str = ""
+    /// Relay starts at sign-in, as last looked up, under the entry `run_name` names.
+    pub start_at_login: bool = false
+    pub run_name: str = "Relay"
     priv next_firewall_check: u64 = 0
     priv started: u64
     priv ticks: u64 = 0
@@ -573,6 +576,11 @@ pub fn Engine.handle(mut e: Engine, cmd: proto.Command) needs { video.Os, win.Op
             e.changed()
         }
         .SetAppVolume { .. } | .SetAppMute { .. } => e.app_volume_command(cmd)
+        .SetStartAtLogin { on } => {
+            e.start_at_login = set_start_at_login(e.run_name, on, e.installed)
+            if e.start_at_login != on { e.notice("Relay couldn't change whether it starts at sign-in.", true) }
+            e.dirty = true
+        }
         .CheckForUpdates | .ApplyUpdate | .SetOfferBuilds { .. } | .ListBuilds | .SwitchBuild { .. } => e.on_update_command(cmd)
         .SetDeviceName { name } => {
             let n = name.trim().clone()
@@ -712,6 +720,11 @@ pub fn Engine.tick(mut e: Engine) needs { video.Os, win.Opened, std.Unsafe, std.
         e.look_for_updates()
     }
     e.tick_video(now)
+    // It can be turned off in the system's settings too, so it is looked up while a window shows it.
+    if e.windows > 0 && e.ticks % 10 == 0 {
+        let on = start_at_login(e.run_name)
+        if on != e.start_at_login { e.start_at_login = on; e.dirty = true }
+    }
     if e.net_on && e.cfg.network_enabled && now >= e.next_firewall_check {
         e.next_firewall_check = now + 60_000_000_000
         let _ = e.chores.send(.CheckFirewall)
@@ -880,6 +893,7 @@ pub fn Engine.state(e: Engine) -> proto.EngineState needs { video.Os } {
         levels: e.tuner.levels.clone()
         app_volumes: e.app_volumes.clone()
         presets: e.cfg.presets.clone()
+        start_at_login: e.start_at_login
     }
 }
 

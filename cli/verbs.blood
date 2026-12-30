@@ -166,6 +166,15 @@ pub fn virtual(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Clock, std.
     fail Failed { why: "relayctl virtual doesn't know \"${what}\". Say install or default on|off.", code: 2 }
 }
 
+/// `relayctl login [on|off]`: whether Relay starts when the user signs in.
+pub fn login(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let what = std.text.ascii_lower_str(a.word(1))
+    if what.is_empty() || what == "status" { out_line("Start at login: ${if s.state.start_at_login { "on" } else { "off" }}"); return }
+    let on = on_off(what, true)?
+    s.change(.SetStartAtLogin { on }, "the setting changed", { n => n.start_at_login == on })?
+    out_line("Start at login: ${if on { "on" } else { "off" }}.")
+}
+
 /// Any `proto.Command`, as JSON: `"CheckForUpdates"` or `{"SetStripGain":{"id":1,"gain_db":-6}}`.
 pub fn send_json(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { Failed } {
     let text = a.rest(1).trim()

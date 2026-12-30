@@ -113,6 +113,7 @@ priv fn serve(a: Args, verb: str, mut s: Session) needs { win.Os, std.sys.Net, s
     if verb == "video" { return video(a, mut s)? }
     if verb == "updates" || verb == "update" { return updates(a, mut s)? }
     if verb == "virtual" { return virtual(a, mut s)? }
+    if verb == "login" { return login(a, mut s)? }
     if verb == "mic" { return mic(a, mut s)? }
     if verb == "levels" || verb == "level" { return levels(a, mut s)? }
     if verb == "volume" { return volume(a, mut s)? }

@@ -237,6 +237,7 @@ pub fn State.apply(mut s: State, c: proto.Command) {
             s.engine.mixer.strips[i].routes = routes
         }
         .SetOfferBuilds { on } => s.engine.update.offer_builds = on
+        .SetStartAtLogin { on } => s.engine.start_at_login = on
         .SetDeviceName { name } => s.engine.network.this_name = name.clone()
         .SetAppVolume { .. } | .SetAppMute { .. } => s.apply_app(c)
         _ => {}

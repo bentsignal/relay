@@ -1,15 +1,61 @@
-/// Starting with Windows. The installer turns it on, and uninstalling turns it off.
+/// Starting at sign-in. On Windows, Relay's value under `Run` says what to start, and Windows' own
+/// `StartupApproved` beside it says whether it does: Startup apps in Windows' settings and Relay's switch
+/// both turn it off there. So installs and updates, which write the `Run` value again, keep the user's
+/// choice, and builds to try, which install in the same place, share it with the released Relay.
 namespace engine
 
 priv const RUN_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
-priv const RUN_NAME: str = "Relay"
+priv const APPROVED_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
 
-/// Starts the engine at sign-in, in the tray, or stops doing so.
-pub fn set_autostart(on: bool) needs { win.Os } {
-    let key = win.wide(RUN_KEY)
-    let name = win.wide(RUN_NAME)
+/// The name of Relay's entry. A copy with a name of its own (`RELAY_IPC_NAME`, for tests) has its own
+/// entry, so it never changes the installed Relay's.
+pub fn run_name() -> str needs { std.sys.Env } {
+    let n = ipc.ipc_name()
+    if n == "engine" { "Relay" } else { "Relay ${n}" }
+}
+
+/// Points the entry at this program, for installs, updates and each start of an installed engine.
+/// Whether it starts stays as the user left it.
+pub fn keep_autostart(name: str) needs { win.Os } {
+    let command = win.wide("${win.quoted(win.program_path())} --background")
+    let _ = win.Api.reg_set(win.HKCU, win.wide(RUN_KEY).view_of(), win.wide(name).view_of(), 1, command.view_of(), (command.len() * 2).to_u32())
+}
+
+/// On uninstall: the entry and its on or off go, so installing again starts at sign-in again.
+pub fn remove_autostart(name: str) needs { win.Os } {
+    let _ = win.Api.reg_delete(win.HKCU, win.wide(RUN_KEY).view_of(), win.wide(name).view_of())
+    let _ = win.Api.reg_delete(win.HKCU, win.wide(APPROVED_KEY).view_of(), win.wide(name).view_of())
+}
+
+/// Relay starts at sign-in: its entry is there and not turned off in Windows' Startup apps.
+pub fn start_at_login(name: str) -> bool needs { win.Os } {
+    if std.os.target() is .MacOs { return mac_start_at_login() }
+    !win.registry_text(RUN_KEY, name).is_empty() && !turned_off(name)
+}
+
+/// Turns starting at sign-in on or off, and says whether it is on now. Turning it on points the entry at
+/// this program when it is the installed one, or when there is no entry yet; a copy elsewhere doesn't take
+/// the installed Relay's entry over.
+pub fn set_start_at_login(name: str, on: bool, installed: bool) -> bool needs { win.Os } {
+    if std.os.target() is .MacOs { return mac_set_start_at_login(on) }
     if on {
-        let command = win.wide("${win.quoted(win.program_path())} --background")
-        let _ = win.Api.reg_set(win.HKCU, key.view_of(), name.view_of(), 1, command.view_of(), (command.len() * 2).to_u32())
-    } else { let _ = win.Api.reg_delete(win.HKCU, key.view_of(), name.view_of()) }
+        if installed || win.registry_text(RUN_KEY, name).is_empty() { keep_autostart(name) }
+        let _ = win.Api.reg_delete(win.HKCU, win.wide(APPROVED_KEY).view_of(), win.wide(name).view_of())
+    } else {
+        // As Startup apps writes it: 3 for off, then when, as a FILETIME.
+        let t: i64 = 0
+        win.Api.system_time(mut t)
+        let data: Vec<u16> = [3, 0, (t & 0xffff).to_u16(), ((t >> 16) & 0xffff).to_u16(), ((t >> 32) & 0xffff).to_u16(), ((t >> 48) & 0xffff).to_u16()]
+        let _ = win.Api.reg_set(win.HKCU, win.wide(APPROVED_KEY).view_of(), win.wide(name).view_of(), 3, data.view_of(), 12)
+    }
+    start_at_login(name)
+}
+
+/// Windows' Startup apps turned the entry off: the first byte of its value is odd (2 and 6 are on, 3 and 7 off).
+priv fn turned_off(name: str) -> bool needs { win.Os } {
+    let data = Vec.filled(16, 0u16)
+    let bytes: u32 = 32
+    // RRF_RT_REG_BINARY.
+    if win.Api.reg_get(win.HKCU, win.wide(APPROVED_KEY).view_of(), win.wide(name).view_of(), 0x08, 0, mut data.view_of_mut(), mut bytes) != 0 { return false }
+    bytes > 0 && (data[0] & 1) != 0
 }

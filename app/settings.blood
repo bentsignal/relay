@@ -1,5 +1,5 @@
 /// Settings, and only settings: Relay as the Windows sound device, the network and this
-/// computer's name, updates, and quitting. How Relay is doing lives under the status dot.
+/// computer's name, updates, starting at login, and quitting. How Relay is doing lives under the status dot.
 namespace app
 
 priv const SETTINGS_W: f32 = 600.0
@@ -25,6 +25,10 @@ pub fn settings_page(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
         }
         updates_section(s, SETTINGS_W, mut v)
         settings_heading(mut v, "relay", "Relay", t)
+        let login = e.start_at_login
+        row(mut v, "login", "Start at login", "", "Relay starts in the background when you ${if std.os.target() is .MacOs { "log in to this Mac" } else { "sign in to Windows" }}, so your sound is set up before you open it.", t) { mut v =>
+            toggle(mut v, "on", "Start at login", login, t, .Cmd { command: .SetStartAtLogin { on: !login } })
+        }
         row(mut v, "quit", "Quit Relay", "", "Stops the mixer and Relay's audio devices. Closing the window keeps Relay running ${if std.os.target() is .MacOs { "in the menu bar" } else { "in the notification area" }}.", t) { mut v =>
             button(mut v, "quit", "Quit", t, .QuitRelay)
         }

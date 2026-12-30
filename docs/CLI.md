@@ -228,11 +228,13 @@ relayctl updates switch released|main|#N   # installs that build in place of thi
 relayctl virtual                        # Relay's audio devices
 relayctl virtual install                # Windows asks for permission on this computer's screen
 relayctl virtual default on|off         # whether Windows uses Relay's devices by default
+relayctl login [on|off]                 # whether Relay starts when you sign in to the computer
 relayctl start                          # starts Relay in the background
 relayctl quit                           # stops it
 ```
 
 Only a copy installed with `Relay-Setup.exe` (`Relay-Setup.pkg` on a Mac) can update itself or change builds.
+`login off` on Windows is the same as turning Relay off in Startup apps, and lasts through updates.
 
 ## Anything else
 
