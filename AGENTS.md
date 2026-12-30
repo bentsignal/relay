@@ -152,7 +152,9 @@ packages. The Rust version, the reference for the port, is in history (`git show
   `win/mac.blood`, and video's in `video/mac.blood` and `video/mac_codec.blood`. So every
   `provide { win.Api, win.Call, ... }` in a `main` or a test also provides `mac.Api`. Mac-only engine and window
   code is in `engine/mac.blood` and `app/mac.blood`, entered from `main`. Windows `@c_fn` callbacks carry
-  `@target(os: "windows")`, since a `@c_fn` is always built.
+  `@target(os: "windows")`, since a `@c_fn` is always built. Blood prunes only what sits right under
+  `if std.os.target() is ...`: a Mac call behind a variable that is merely false on Windows still breaks the
+  Windows build, which `tools/test.sh` doesn't catch; `bash build.sh` on Windows does.
 - **C only where Blood can't go**, kept small: `mac/native/audio.c` is the IOProc on Core Audio's realtime thread
   with a ring and a semaphore, and the device listeners; `mac/native/shell.m` the menu bar item, AppKit's event
   loop, `NSWorkspace` and the microphone permission; `mac/native/video.m` the ScreenCaptureKit and camera

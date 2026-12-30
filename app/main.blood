@@ -123,7 +123,7 @@ priv fn window(p: Post, demo: str) -> u8 needs { win.Os, std.Unsafe, std.sys.Fs,
             if msg is .StartRename { what } { s.begin_rename(what); cmds.focus(rename_field(s, what)) } else { s.messages.push(msg) }
         })
         if !on { break }
-        if !undocked {
+        if std.os.target() is .MacOs && !undocked {
             let _ = r.with_window(ui.app.MAIN, { mut sh => undocked = sh.set_dock_icon_visible(false) })
             if undocked { mac.activate_self() }
         }
