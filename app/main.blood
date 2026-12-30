@@ -104,6 +104,8 @@ priv fn window(p: Post, demo: str) -> u8 needs { win.Os, std.Unsafe, std.sys.Fs,
     if demo.len() > 0 { s.start_demo(demo) } else { p.send(.Meters { on: true }); s.open_views() }
     let log = ""
     let looked = now
+    // A developer switch: `RELAY_DEMO_SHOT=<file.png>` saves the window two seconds in, and closes it.
+    let shot = std.sys.Env.var_non_empty("RELAY_DEMO_SHOT") ?? ""
     while !s.quitting {
         // Often enough for the levels, which arrive about 30 times a second.
         r.set_idle_wait_ms(16)
@@ -146,6 +148,10 @@ priv fn window(p: Post, demo: str) -> u8 needs { win.Os, std.Unsafe, std.sys.Fs,
             }
         }
         if s.dirty { r.invalidate(ui.app.MAIN); s.dirty = false }
+        if shot.len() > 0 && t - now > 2 * SECOND {
+            let _ = r.with_window(ui.app.MAIN, { mut sh => let _ = sh.screenshot(shot) })
+            break
+        }
         // While the cards glide, the next frame comes when the screen takes it, not after a wait.
         if s.gliding() { r.wake_now() }
     }

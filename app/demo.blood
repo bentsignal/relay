@@ -6,7 +6,8 @@
 /// `peer:<id>`, `rename:device`, `rename:strip:<id>`, `rename:virtual:<speaker|mic>:<index>`,
 /// `notice:<text>`, `error:<text>`, `sound:<what>` (see `sounddemo.blood`), `scroll:<points>` and
 /// `bar` (the pointer over the mixer's bar).
-/// `RELAY_DEMO_LOG=<file>` collects the commands the window sends, one JSON line each.
+/// `RELAY_DEMO_LOG=<file>` collects the commands the window sends, one JSON line each, and
+/// `RELAY_DEMO_SHOT=<file.png>` saves the window two seconds in and closes it.
 namespace app
 
 pub fn demo_path() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("RELAY_DEMO_STATE") ?? "" }
