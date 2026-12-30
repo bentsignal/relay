@@ -58,7 +58,8 @@ muted, and `gaps`: how often its sound skipped since it started.
 mixer's late blocks, and each connected computer's line has the gaps in the sound it sends here (packets
 lost or too late). A gap is a device that skipped (Windows or macOS said so), sound that ran out or
 overflowed between a device and the mixer, or a network packet that never came in time. Each count starts
-again when its input or output does; compare two readings to see whether anything glitched in between.
+again when its input or output does (one as a device starts is usual); compare two readings to see
+whether anything glitched in between.
 
 ## Inputs and outputs
 
