@@ -3,8 +3,12 @@
 namespace app
 
 pub const TITLE: str = "Relay"
-priv const WINDOW: ui.app.WindowSpec = ui.app.WindowSpec {
-    kind: .Standard { initial_size: ui.app.Size { w: 1120.0, h: 700.0 }, min: .Some(ui.app.Size { w: 720.0, h: 460.0 }) }
+/// On macOS the title bar is as tall as the header, so the window's buttons sit centred beside the tabs.
+priv fn window_spec() -> ui.app.WindowSpec {
+    let toolbar: ui.app.Toolbar = if std.os.target() is .MacOs { .Unified { sidebar_w: 0.0 } } else { .None }
+    ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size { w: 1120.0, h: 700.0 }, min: .Some(ui.app.Size { w: 720.0, h: 460.0 }), toolbar }
+    }
 }
 
 pub fn main() -> u8 {
@@ -109,7 +113,7 @@ priv fn window(p: Post, demo: str) -> u8 needs { win.Os, std.Unsafe, std.sys.Fs,
     while !s.quitting {
         // Often enough for the levels, which arrive about 30 times a second.
         r.set_idle_wait_ms(16)
-        let on = r.next(mut s, { _, mut sh => sh.window_with(ui.app.MAIN, TITLE, WINDOW) }, { _, s, mut v => draw(s, mut v) }, { mut s, move msg, mut cmds =>
+        let on = r.next(mut s, { _, mut sh => sh.window_with(ui.app.MAIN, TITLE, window_spec()) }, { _, s, mut v => draw(s, mut v) }, { mut s, move msg, mut cmds =>
             // Here, so that the field is there when the window is drawn for the focus.
             if msg is .StartRename { what } { s.begin_rename(what); cmds.focus(rename_field(s, what)) } else { s.messages.push(msg) }
         })
