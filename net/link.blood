@@ -39,6 +39,7 @@ pub fn Core.tick(mut c: Core, now: u64) {
         if now >= c.dials[k].started + DIAL_TIMEOUT {
             let .Ok(d) = try c.dials.remove(k) else { break }
             if d.peer != "" { c.dial_failed(d.peer, "timed out", now) }
+            else { c.note("dial:${d.addrs[0].text()}", "no answer from ${d.addrs[0].text()}", now) }
             continue
         }
         if now >= c.dials[k].last_sent + HS1_RESEND {
@@ -68,8 +69,7 @@ priv fn Core.tick_session(mut c: Core, j: u64, now: u64) {
             if c.end_session(j, CLOSE_BYE, false, now) && c.peer_at(peer) is .Some(p) { c.peers[p].state = .Connecting }
             c.dial_failed(peer, "timed out", now)
         } else if now >= c.sessions[j].last_hs3 + HS3_RESEND {
-            c.sessions[j].last_hs3 = now
-            c.out.push(Packet { to: c.sessions[j].addr, data: c.sessions[j].hs3.clone() })
+            c.send_hs3(j, now)
         }
         return
     }
@@ -80,9 +80,11 @@ priv fn Core.tick_session(mut c: Core, j: u64, now: u64) {
     if now >= c.sessions[j].last_recv + IDLE_LIMIT {
         let accepted = c.sessions[j].accepted
         let initiator = c.sessions[j].initiator
+        let why = c.idle_text(j, now)
         if !c.end_session(j, CLOSE_BYE, false, now) { return }
         let .Some(p) = c.peer_at(peer) else { return }
         if accepted {
+            c.note("lost:$peer", "${c.who(p)} stopped responding: $why", now)
             c.peers[p].state = .Lost("Stopped responding")
             c.peers[p].lost_at = .Some(now)
         } else if initiator {
@@ -94,10 +96,7 @@ priv fn Core.tick_session(mut c: Core, j: u64, now: u64) {
         c.changed = true
         return
     }
-    if now >= c.sessions[j].last_ping + PING_EVERY {
-        c.sessions[j].last_ping = now
-        c.send_small(j, MSG_PING, now)
-    }
+    if now >= c.sessions[j].last_ping + PING_EVERY { c.ping(j, now) }
     for d in move c.sessions[j].flush(now) { c.out.push(Packet { to: c.sessions[j].addr, data: d }) }
     if !c.sessions[j].accepted {
         if c.sessions[j].initiator && now >= c.sessions[j].created + REQUEST_TIMEOUT {

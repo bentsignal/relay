@@ -63,6 +63,14 @@ pub struct Session {
     pub mark_at: u64 = 0
     pub audio: Vec<AudioIn> = []
     pub video: Vec<VideoIn> = []
+    /// When a pong last came back from `addr`; `0` before the first.
+    pub last_pong: u64 = 0
+    /// Recent pings, by their time, and where each went: which address a pong proves.
+    pub pings: Vec<(u64, std.sys.SocketAddr)> = []
+    /// Where the peer's datagrams come from, when that isn't `addr`.
+    pub heard_at: Option<std.sys.SocketAddr> = .None
+    /// The initiator's: every address it dialed, which handshake 3 goes to as well.
+    pub dialed: Vec<std.sys.SocketAddr> = []
 }
 
 pub fn Session.new(local: u32, remote: u32, keys: NoiseKeys, key: [u8; 32], addr: std.sys.SocketAddr, initiator: bool, now: u64) -> Session {

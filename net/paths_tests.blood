@@ -1,0 +1,108 @@
+namespace net
+
+// A peer with two addresses, as a Mac on Wi-Fi and a cable: B is remembered at `wifi` first and at
+// `wired`. What A sends to `wifi` is held back (a radio asleep) and arrives late in a burst, or never.
+
+priv fn here_a() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(51000) }
+priv fn wifi_b() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(52001) }
+priv fn wired_b() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(52002) }
+
+priv fn two_core(seed: u8, name: str) -> Core {
+    let d = Drbg.new([seed; 32])
+    let me = Identity.from_secret(d.key())
+    Core.new(move me, d.key(), name, "1.0")
+}
+
+priv struct Paths {
+    now: u64 = 0
+    /// What reaches `wifi_b` waits until this often, then all arrives at once; `0` drops it.
+    burst_every: u64 = 0
+    held: Vec<Vec<u8>> = []
+    /// Where B's datagrams seem to come from: the interface its system sends on.
+    b_from: std.sys.SocketAddr
+}
+
+priv fn paths_run(mut w: Paths, mut a: Core, mut b: Core, ms: u64, mut a_states: Vec<proto.LinkState>) {
+    for _ in 0..ms {
+        w.now += MS
+        a.tick(w.now)
+        b.tick(w.now)
+        if w.burst_every > 0 && w.now % w.burst_every == 0 {
+            for d in move std.mem.take(mut w.held) { b.receive(here_a(), d, w.now) }
+        }
+        for _ in 0..4 {
+            let from_a = std.mem.take(mut a.out)
+            let from_b = std.mem.take(mut b.out)
+            if from_a.is_empty() && from_b.is_empty() { break }
+            for p in from_a {
+                if p.to == wired_b() { b.receive(here_a(), p.data, w.now) }
+                else if p.to == wifi_b() && w.burst_every > 0 { w.held.push(p.data.clone()) }
+            }
+            for p in from_b { if p.to == here_a() { a.receive(w.b_from, p.data, w.now) } }
+        }
+        let s = a.link_state(b.me.id) ?? .Offline
+        if a_states.is_empty() || a_states[a_states.len() - 1] != s { a_states.push(s) }
+    }
+}
+
+/// Two devices paired before, A remembering B at both addresses, Wi-Fi first.
+priv fn paths_pair() -> (Core, Core) {
+    let a = two_core(1, "Ay")
+    let b = two_core(2, "Bee")
+    a.remember(b.me.id, "Bee", std.enc.hex_32(b.me.public), [wifi_b().text(), wired_b().text()])
+    b.remember(a.me.id, "Ay", std.enc.hex_32(a.me.public), [here_a().text()])
+    (a, b)
+}
+
+priv fn stays_live(states: Vec<proto.LinkState>) -> bool {
+    let live = false
+    for s in states {
+        if s == .Live { live = true } else if live { return false }
+    }
+    live
+}
+
+priv fn settled_on_wired(a: Core, b: Core) {
+    let p = a.peer_at(b.me.id) ?? 0
+    assert a.peers[p].addrs[0] == wired_b()
+    let .Some(j) = a.live_session(b.me.id) else { assert false; return }
+    assert a.sessions[j].addr == wired_b()
+    assert a.sessions[j].last_pong > 0
+    assert a.sessions.len() == 1 && b.sessions.len() == 1
+    let saved = false
+    for e in a.events { if e is .PeerAddrs { addrs, .. } && addrs.len() > 0 && addrs[0] == wired_b().text() { saved = true } }
+    assert saved
+    let logged = false
+    for n in a.notes { if n.contains("now sending to ${wired_b().text()}") || n.contains("connected to Bee") { logged = true } }
+    assert logged
+}
+
+test "a peer that sends from an address that receives late settles on the one that works" {
+    let (a, b) = paths_pair()
+    let w = Paths { burst_every: 6 * SEC, b_from: wifi_b() }
+    let states: Vec<proto.LinkState> = []
+    paths_run(mut w, mut a, mut b, 40_000, mut states)
+    assert stays_live(states)
+    assert b.link_state(a.me.id) == .Some(.Live)
+    settled_on_wired(a, b)
+}
+
+test "a peer that sends from an address that never receives settles on the one that works" {
+    let (a, b) = paths_pair()
+    let w = Paths { b_from: wifi_b() }
+    let states: Vec<proto.LinkState> = []
+    paths_run(mut w, mut a, mut b, 40_000, mut states)
+    assert stays_live(states)
+    assert b.link_state(a.me.id) == .Some(.Live)
+    settled_on_wired(a, b)
+}
+
+test "a peer remembered first at an address that receives late stays connected" {
+    let (a, b) = paths_pair()
+    let w = Paths { burst_every: 6 * SEC, b_from: wired_b() }
+    let states: Vec<proto.LinkState> = []
+    paths_run(mut w, mut a, mut b, 40_000, mut states)
+    assert stays_live(states)
+    assert b.link_state(a.me.id) == .Some(.Live)
+    settled_on_wired(a, b)
+}

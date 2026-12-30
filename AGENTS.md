@@ -116,7 +116,8 @@ folder with each other, so one must cope with what another saved.
 - Run your own copy beside an installed Relay and other agents' copies with `RELAY_DATA_DIR` (a folder of your
   own), `RELAY_IPC_NAME` (a name of your own), `RELAY_NET_PORT` (a free UDP port) and `RELAY_NO_VIRTUAL=1` (no
   virtual devices). `relayctl` takes the same, and `relayctl start` and `relayctl quit` start and stop that copy.
-  `RELAY_PEER_HINT` gives addresses to dial when discovery can't see a device. Stop only what you started.
+  `RELAY_PEER_HINT` gives addresses to dial when discovery can't see a device, and `RELAY_NO_DISCOVERY=1` turns
+  discovery off, so copies reach each other only where they are remembered. Stop only what you started.
 - A file `dev.json` with `{}` in `out/relay` makes what you build there a build to try, with its data in
   `%APPDATA%\Relay Dev`. Take it away afterwards.
 - Screenshots: `powershell -File tools/screenshot.ps1 -ProcId <pid> -Out shot.png` takes one of a window even

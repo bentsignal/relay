@@ -79,6 +79,7 @@ Things that aren't obvious from the code.
 - Windows often puts the LAN in the **Public** firewall profile. The firewall rule covers every profile; pairing still needs an explicit Allow.
 - Without the rule, inbound traffic is blocked. Paired devices remember their last addresses and both ends keep dialing, which gets through firewalls that admit replies to outbound traffic. First discovery still needs the rule (the engine shows "Windows Firewall is blocking Relay" with a Fix button).
 - One UDP socket listens and dials, so the source address of an incoming connection is also where that device listens.
+- A device with two addresses (a Mac on Wi-Fi and a cable) may send from one and receive well only at the other: a Mac's Wi-Fi, idle while the cable carries its traffic, got what was sent to it seconds late in bursts, and links dropped every 10 s. So a session sends to the address its pings come back from, and only follows where datagrams come from until the first pong; while pings go unanswered it pings every address the device may be at (`net/paths.blood`). The one that answers goes first in the saved addresses. The engine log has a line for each link event (`network:`).
 - **Sharing sound** (`ShareSound`) routes this computer's own sound (Relay's speakers, programs, recorded outputs) to the bus for that computer and plays what it sends where this computer's sound is heard. A bus to a computer with nothing routed to it sends silence: that is why "Send sound" in 0.2.1 was silent. A route that would send a computer's sound back to it, directly or through a recorded output it plays on, is refused.
 - Audio packet numbers start at 0 again when the sending engine restarts, on a new session; the receiver keeps its strip, so it takes a packet far behind as a fresh start (`netaudio.lost_before`). Before, the subtraction overflowed and stopped the receiving engine.
 - Blood's `bind` on Windows asks for exclusive use of the port, which a shared port (the beacon's 47801, mDNS's 5353 that Windows' own responder holds) refuses. The engine binds the discovery sockets itself with `SO_REUSEADDR` (`engine/sockets.blood`).
@@ -107,7 +108,7 @@ Things that aren't obvious from the code.
 ## Environment switches (development)
 
 - `RELAY_DATA_DIR`, `RELAY_IPC_NAME`, `RELAY_NET_PORT`, `RELAY_NO_VIRTUAL`: a copy of Relay of your own, beside the installed one and other agents'. Two of them pair and send sound and video to each other on one computer.
-- `RELAY_PEER_HINT`: addresses to dial when discovery can't see a device.
+- `RELAY_PEER_HINT`: addresses to dial when discovery can't see a device. `RELAY_NO_DISCOVERY=1`: no beacon and no mDNS, so devices are reached only at the addresses they are remembered or hinted at.
 - `RELAY_USBIP_DIR`: where the usbip-win2 client is, when not beside the programs. `RELAY_MIC_TERMINAL`: the USB terminal type of Relay's microphone, in hex.
 - `RELAY_THEME=light|dark`: the window's look, whatever Windows says.
 - `RELAY_DEMO_STATE`, `RELAY_DEMO_VIEW`, `RELAY_DEMO_LOG`: the window without an engine, drawing a saved state (`app/demo`).

@@ -203,13 +203,15 @@ priv fn open_network(data: str, cfg: Config, version: str) -> net.Service needs 
         .Some(p) => try { std.num.parse_u64(p)?.to_u16() } catch { _ => net.DEFAULT_PORT }
         .None => net.DEFAULT_PORT
     }
-    let c = net.Config { data_dir: data.clone(), name: cfg.device_name.clone(), version: version.clone(), port, paired: cfg.peers.clone() }
+    // For tests: no beacon and no mDNS, so devices are reached only where they are remembered or hinted.
+    let discovery = std.sys.Env.var_non_empty("RELAY_NO_DISCOVERY") is .None
+    let c = net.Config { data_dir: data.clone(), name: cfg.device_name.clone(), version: version.clone(), port, paired: cfg.peers.clone(), discovery }
     let n = match move (try net.Service.open(c)) {
         .Ok(n) => n
         .Err(_) => {
             std.Log.log(.Error, "network", "couldn't keep this device's identity in ${data}")
             let tmp = std.path.join(std.sys.Env.var_non_empty("TEMP") ?? ".", "relay-net")
-            net.Service.open(net.Config { data_dir: tmp, name: cfg.device_name.clone(), version: version.clone(), port, paired: cfg.peers.clone() })?
+            net.Service.open(net.Config { data_dir: tmp, name: cfg.device_name.clone(), version: version.clone(), port, paired: cfg.peers.clone(), discovery })?
         }
     }
     if !cfg.network_enabled { n.set_enabled(false) }
@@ -373,6 +375,7 @@ priv fn serve(s: Shared, token: str, file: str, data: str, cfg: Config, jobs: st
                     e.dirty = true
                 }
                 .Core(c) => e.on_net_event(c)
+                .Note(text) => std.Log.log(.Info, "network", text)
             }
         }
         e.windows = clients.count()

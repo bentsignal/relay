@@ -325,6 +325,7 @@ pub fn Service.take_events(s: Service) -> Vec<NetEvent> {
     s.state.with { mut st =>
         let out: Vec<NetEvent> = []
         for e in move std.mem.take(mut st.core.events) { out.push(.Core(e)) }
+        for n in move std.mem.take(mut st.core.notes) { out.push(.Note(n)) }
         if st.core.changed {
             st.core.changed = false
             out.push(.Changed)
@@ -474,4 +475,6 @@ pub enum NetEvent {
     /// The network snapshot changed; read `network()`.
     Changed
     Core(Event)
+    /// A line for the engine's log about a link.
+    Note(str)
 }

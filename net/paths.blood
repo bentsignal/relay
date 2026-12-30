@@ -1,0 +1,160 @@
+/// Which of a peer's addresses a session sends to, and the notes the engine logs about links.
+///
+/// A device with two ways onto the network (Wi-Fi and a cable, a VPN) may send from one address
+/// and receive well only at another: a Mac's Wi-Fi, asleep while the cable carries its traffic,
+/// gets what is sent to it late, in bursts, or not at all. So where a peer's datagrams come from
+/// is only a hint, and a session sends to the address its pings come back from. While pings there
+/// go unanswered, every place the peer may be is pinged as well, and the first to answer takes over.
+namespace net
+
+/// An address is proven for this long after a pong came back from it.
+pub const PROVEN_FOR: u64 = 1500 * MS
+priv const MOST_PINGS: u64 = 24
+/// A note of one kind about one device goes to the log at most this often.
+priv const NOTE_EVERY: u64 = 20 * SEC
+priv const MOST_NOTES: u64 = 256
+
+/// Whether a pong came back from the session's address lately.
+pub fn Session.proven(s: Session, now: u64) -> bool { s.last_pong != 0 && now < s.last_pong + PROVEN_FOR }
+
+/// Sends a ping with time `t` to `to`, keeping where it went.
+priv fn Core.ping_to(mut c: Core, j: u64, to: std.sys.SocketAddr, t: u64) {
+    let d = c.sessions[j].small(MSG_PING, t)
+    c.out.push(Packet { to, data: d })
+    if c.sessions[j].pings.len() >= MOST_PINGS { let _ = try c.sessions[j].pings.remove(0) }
+    c.sessions[j].pings.push((t, to))
+}
+
+/// Pings the peer at the session's address and, when that hasn't answered lately, everywhere else
+/// it may be: where its datagrams come from, where it was dialed, and where it was last seen.
+pub fn Core.ping(mut c: Core, j: u64, now: u64) {
+    c.sessions[j].last_ping = now
+    let addr = c.sessions[j].addr
+    c.ping_to(j, addr, now)
+    let since = std.num.max(c.sessions[j].last_pong, c.sessions[j].created)
+    if now < since + PROVEN_FOR { return }
+    let others: Vec<std.sys.SocketAddr> = []
+    if c.sessions[j].heard_at is .Some(a) { others.push(a) }
+    for a in c.sessions[j].dialed { others.push(a) }
+    if c.peer_at(c.sessions[j].peer) is .Some(p) { for a in c.peers[p].addrs { others.push(a) } }
+    let tried: Vec<std.sys.SocketAddr> = [addr]
+    let t = now
+    for a in others {
+        if tried.contains(a) { continue }
+        tried.push(a)
+        // Each its own time, to tell the pongs apart.
+        t += 1
+        c.ping_to(j, a, t)
+    }
+}
+
+/// A pong for the ping with time `t`: proves the address it went to, which takes over when the
+/// session's own address hasn't answered lately. A pong that took longer than `PROVEN_FOR` proves
+/// nothing: what is sent there arrives too late to use.
+pub fn Core.on_pong(mut c: Core, j: u64, t: u64, now: u64) {
+    if now >= t + PROVEN_FOR { return }
+    let found: Option<std.sys.SocketAddr> = .None
+    for x in c.sessions[j].pings { if x.0 == t { found = .Some(x.1) } }
+    let .Some(to) = found else { return }
+    let old = c.sessions[j].addr
+    if to != old {
+        // A late pong from an address given up on, while the one in use answers.
+        if c.sessions[j].proven(now) { return }
+        c.sessions[j].addr = to
+        // Its round trip is the new path's from here on.
+        c.sessions[j].srtt = 0
+        c.sessions[j].rttvar = 0
+        if c.peer_at(c.sessions[j].peer) is .Some(p) {
+            c.note("addr:${c.peers[p].id}", "${c.who(p)}: now sending to ${to.text()}; ${old.text()} didn't answer", now)
+        }
+    }
+    c.sessions[j].last_pong = now
+    if t <= now { c.sessions[j].on_rtt(now - t) }
+    if c.peer_at(c.sessions[j].peer) is .Some(p) { c.prefer_addr(p, to) }
+}
+
+/// The peer's datagrams came from `from`, not the session's address. Before any pong, the session
+/// follows (the peer moved, or its first reply came from elsewhere); after, `from` is only another
+/// place to try when the address in use stops answering.
+pub fn Core.heard_from(mut c: Core, j: u64, from: std.sys.SocketAddr, now: u64) {
+    let .Some(p) = c.peer_at(c.sessions[j].peer) else { return }
+    if c.sessions[j].last_pong == 0 {
+        c.sessions[j].addr = from
+        c.note_addr(p, from)
+        return
+    }
+    if c.sessions[j].heard_at == .Some(from) { return }
+    c.sessions[j].heard_at = .Some(from)
+    c.note("from:${c.peers[p].id}", "${c.who(p)} sends from ${from.text()}; it answers at ${c.sessions[j].addr.text()}", now)
+}
+
+/// Puts `addr`, which answered, first among where the peer is kept, and has the order saved.
+pub fn Core.prefer_addr(mut c: Core, p: u64, addr: std.sys.SocketAddr) {
+    if addr.port() == 0 || (c.peers[p].addrs.len() > 0 && c.peers[p].addrs[0] == addr) { return }
+    c.peers[p].addrs.retain { a => a != addr }
+    let _ = try c.peers[p].addrs.insert(0, addr)
+    c.peers[p].addrs.truncate(MOST_ADDRS)
+    c.changed = true
+    if !c.peers[p].paired { return }
+    let addrs: Vec<str> = []
+    for a in c.peers[p].addrs { addrs.push(a.text()) }
+    c.events.push(.PeerAddrs { id: c.peers[p].id.clone(), addrs })
+}
+
+/// Handshake 3 to where the session sends and to every address dialed: the reply to handshake 1
+/// may have come from an address that doesn't receive.
+pub fn Core.send_hs3(mut c: Core, j: u64, now: u64) {
+    c.sessions[j].last_hs3 = now
+    let addr = c.sessions[j].addr
+    c.out.push(Packet { to: addr, data: c.sessions[j].hs3.clone() })
+    for a in c.sessions[j].dialed { if a != addr { c.out.push(Packet { to: a, data: c.sessions[j].hs3.clone() }) } }
+}
+
+/// A device as the log names it.
+pub fn Core.who(c: Core, p: u64) -> str {
+    let id = c.peers[p].id
+    let short: str = if id.len() > 8 { id[0..8] } else { id }
+    "${c.peers[p].name} (${short})"
+}
+
+/// Something about a link for the engine's log. Notes with the same `key` go out at most once per
+/// `NOTE_EVERY`; the next says how many were held back.
+pub fn Core.note(mut c: Core, key: str, text: str, now: u64) {
+    for i in 0..c.noted.len() {
+        if c.noted[i].0 != key { continue }
+        if now < c.noted[i].1 + NOTE_EVERY {
+            c.noted[i].2 += 1
+            return
+        }
+        let held = c.noted[i].2
+        c.noted[i].1 = now
+        c.noted[i].2 = 0
+        c.push_note(if held > 0 { "$text (and $held more like it)" } else { text.clone() })
+        return
+    }
+    if c.noted.len() >= 64 { let _ = try c.noted.remove(0) }
+    c.noted.push((key.clone(), now, 0))
+    c.push_note(text.clone())
+}
+
+priv fn Core.push_note(mut c: Core, text: str) {
+    if c.notes.len() >= MOST_NOTES { let _ = try c.notes.remove(0) }
+    c.notes.push(text.clone())
+}
+
+priv fn close_text(reason: u8) -> str {
+    if reason == CLOSE_BYE { "goodbye" }
+    else if reason == CLOSE_FORGOTTEN { "forgot this device" }
+    else if reason == CLOSE_DECLINED { "declined" }
+    else if reason == CLOSE_DUPLICATE { "a second link replaced it" }
+    else if reason == CLOSE_REFUSED { "refused" }
+    else { "reason $reason" }
+}
+
+/// What the log says about a session that went quiet.
+pub fn Core.idle_text(c: Core, j: u64, now: u64) -> str {
+    let s = c.sessions[j]
+    let pong = if s.last_pong == 0 { "no pong yet" } else { "last pong ${(now - s.last_pong) / MS} ms ago" }
+    let from = if s.heard_at is .Some(a) { ", heard from ${a.text()}" } else { "" }
+    "nothing for ${(now - s.last_recv) / MS} ms; sending to ${s.addr.text()}, $pong$from"
+}

@@ -131,6 +131,10 @@ pub struct Core {
     pub sends: Vec<StreamOut> = []
     pub last_slow: u64 = 0
     pub last_video: u64 = 0
+    /// Lines for the engine's log about links (`note`).
+    pub notes: Vec<str> = []
+    /// Each note's key, when it last went out, and how many were held back since.
+    priv noted: Vec<(str, u64, u32)> = []
 }
 
 pub fn Core.new(move me: Identity, seed: [u8; 32], name: str, version: str) -> Core {
@@ -258,7 +262,10 @@ priv fn Core.on_hs1(mut c: Core, from: std.sys.SocketAddr, d: [u8], now: u64) {
     let local = c.new_index()
     let hs = NoiseHandshake.new(false, c.me.secret(), c.rng.key(), std.bytes.of_str(PROLOGUE))
     let scratch = std.bytes.Bytes.new()
-    if (try hs.read_message(d[5..], mut scratch)).is_err() { return }
+    if (try hs.read_message(d[5..], mut scratch)).is_err() {
+        c.note("hs1:${from.text()}", "a handshake from ${from.text()} didn't check out", now)
+        return
+    }
     let out = std.bytes.Bytes.new()
     out.push_byte(PKT_HS2)
     out.push_u32_le(local)
@@ -277,7 +284,10 @@ priv fn Core.on_hs2(mut c: Core, from: std.sys.SocketAddr, d: [u8], now: u64) {
     for i in 0..c.dials.len() { if c.dials[i].local == local { k = i } }
     if k == c.dials.len() { return }
     let payload = std.bytes.Bytes.new()
-    if (try c.dials[k].hs.read_message(d[9..], mut payload)).is_err() { return }
+    if (try c.dials[k].hs.read_message(d[9..], mut payload)).is_err() {
+        c.note("hs2:${from.text()}", "an answer to a handshake from ${from.text()} didn't check out", now)
+        return
+    }
     let .Ok(dial) = try c.dials.remove(k) else { return }
     let rs = dial.hs.remote_static()
     let id = id_of_key(rs)
@@ -312,10 +322,10 @@ priv fn Core.on_hs2(mut c: Core, from: std.sys.SocketAddr, d: [u8], now: u64) {
     hs.wipe()
     let s = Session.new(dial.local, remote, keys, rs, from, true, now)
     s.hs3 = out.into_vec()
-    s.last_hs3 = now
-    c.out.push(Packet { to: from, data: s.hs3.clone() })
+    s.dialed = dial.addrs.clone()
     c.peers[p].dialing = false
     c.sessions.push(s)
+    c.send_hs3(c.sessions.len() - 1, now)
     if c.adopt(c.sessions.len() - 1, now) {
         c.peers[p].state = .Requesting
         c.changed = true
@@ -352,14 +362,14 @@ priv fn Core.on_hs3(mut c: Core, from: std.sys.SocketAddr, d: [u8], now: u64) {
     c.sessions.push(s)
     let j = c.sessions.len() - 1
     if refusal != "" {
+        c.note("refused:$id", "refused ${c.who(p)} at ${from.text()}: $refusal", now)
         let _ = c.end_session(j, CLOSE_REFUSED, true, now)
         c.peers[p].state = .Refused(refusal)
         c.changed = true
         return
     }
     // The first data datagram tells the initiator its handshake 3 arrived.
-    c.send_small(j, MSG_PING, now)
-    c.sessions[j].last_ping = now
+    c.ping(j, now)
     if !c.adopt(j, now) { return }
     if c.peers[p].paired {
         c.accept_session(j, now)
@@ -420,6 +430,7 @@ pub fn Core.accept_session(mut c: Core, j: u64, now: u64) {
         c.peers[p].key = key.clone()
         c.events.push(.Paired { id: c.peers[p].id.clone(), name: c.peers[p].name.clone(), key })
     }
+    c.note("live:${c.peers[p].id}", "connected to ${c.who(p)} at ${c.sessions[j].addr.text()}", now)
     c.peers[p].state = .Live
     c.peers[p].lost_at = .None
     c.peers[p].stats = proto.LinkStats {}
@@ -447,11 +458,7 @@ priv fn Core.on_data(mut c: Core, from: std.sys.SocketAddr, d: [u8], now: u64) {
         c.sessions[j].confirmed = true
         c.sessions[j].hs3 = []
     }
-    // The peer moved (it authenticated, so follow it).
-    if c.sessions[j].addr != from {
-        c.sessions[j].addr = from
-        if c.peer_at(c.sessions[j].peer) is .Some(p) { c.note_addr(p, from) }
-    }
+    if c.sessions[j].addr != from { c.heard_from(j, from, now) }
     if plain.len() == 0 { return }
     let kind = plain[0]
     if kind == MSG_AUDIO {
@@ -470,8 +477,7 @@ priv fn Core.on_data(mut c: Core, from: std.sys.SocketAddr, d: [u8], now: u64) {
     } else if kind == MSG_PING && plain.len() >= 9 {
         c.send_small(j, MSG_PONG, le64(plain, 1))
     } else if kind == MSG_PONG && plain.len() >= 9 {
-        let t = le64(plain, 1)
-        if t <= now { c.sessions[j].on_rtt(now - t) }
+        c.on_pong(j, le64(plain, 1), now)
     } else if kind == MSG_CLOSE && plain.len() >= 2 {
         c.on_close(j, plain[1], now)
     }
@@ -521,6 +527,7 @@ priv fn Core.on_close(mut c: Core, j: u64, reason: u8, now: u64) {
     let peer = c.sessions[j].peer.clone()
     if !c.end_session(j, reason, false, now) { return }
     let .Some(p) = c.peer_at(peer) else { return }
+    c.note("close:$peer", "${c.who(p)} closed the link (${close_text(reason)})", now)
     if reason == CLOSE_DUPLICATE {
         c.peers[p].state = .Connecting
     } else if !accepted {
@@ -559,6 +566,9 @@ pub fn Core.dial_failed(mut c: Core, id: str, why: str, now: u64) {
     let .Some(p) = c.peer_at(id) else { return }
     c.peers[p].dialing = false
     if c.peers[p].session != 0 || !(c.peers[p].state is .Connecting | .Requesting) { return }
+    let tried = ""
+    for a in c.peers[p].addrs { tried = if tried == "" { a.text() } else { "$tried, ${a.text()}" } }
+    c.note("dial:$id", "couldn't connect to ${c.who(p)} ($tried): $why", now)
     let seen = c.peers[p].recent(now)
     c.peers[p].state = if !seen && c.peers[p].paired {
         // Not on the network right now; it was only tried at its last address.
