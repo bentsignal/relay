@@ -189,7 +189,8 @@ packages. The Rust version, the reference for the port, is in history (`git show
   to `scripts/mac/pack.sh` on a Mac, so `tools/dev.sh` publishes the Mac's build to try and `tools/release.sh`,
   at a release's tag, adds the Mac's files to the release Windows made. Without `git config relay.macSign` (a
   Developer ID Application identity in the keychain; `relay.macInstallerSign` and `relay.notaryProfile` beside
-  it) everything is signed ad hoc and runs only on the Mac that built it.
+  it) everything is signed ad hoc and runs only on the Mac that built it, and each build is a new app to macOS's
+  permissions. The engine is signed with the app's identifier, which macOS's Local Network switch goes by.
 - **Building**: `bash scripts/mac/build-app.sh` makes `out/mac/Relay.app` (window, engine, driver, signed ad hoc,
   or with the identity `RELAY_SIGN` names); `bash scripts/mac/build-driver.sh` only the driver, and
   `bash scripts/mac/install-driver.sh` installs it, which needs an administrator's password.

@@ -39,6 +39,16 @@ Things that aren't obvious from the code.
   while receiving works, so other devices are seen but can't see this Mac. The engine notices on its
   beacons and the window says where to turn it on. Unsigned programs started from a terminal are
   refused too, so two engines on one Mac talk over `RELAY_PEER_HINT=127.0.0.1:PORT`.
+- On macOS 27 the switch is a rule per signing identifier (`/Library/Preferences/com.apple.networkextension.plist`,
+  `DenyMulticast`), and the one named Relay is for
+  `io.github.bentsignal.relay`, so the engine is signed with that identifier too. Before, vpk's deep signing
+  renamed it `relay-engine-<hash>` on every build, which no rule matched: the engine reached a paired PC but
+  its beacons were refused, and the window said Local Network was off while the switch was on.
+- Only the beacon to Relay's group is the test (a broadcast or a VPN's /24 can be unreachable for other
+  reasons), and only while the Mac has a LAN address.
+- Signed with a Developer ID identity (`git config relay.macSign`), the designated requirement is the
+  identifier and the team, the same from build to build, so permissions stay granted across updates. Ad hoc,
+  it is the code's hash, and each build is a new app to macOS.
 
 ## macOS recording what it plays
 
@@ -53,7 +63,7 @@ Things that aren't obvious from the code.
 
 ## macOS updates
 
-- Velopack 1.2 packs a `.app` for the `osx` channel: `Relay-V-osx-full.nupkg`, `releases.osx.json` and `Relay-osx-Setup.pkg` (renamed `Relay-Setup.pkg`). It adds `UpdateMac` and `sq.version` (a link into `Resources`) to `Contents/MacOS` and so signs the bundle again; `--signAppIdentity -` keeps an ad hoc seal, with Relay's entitlements under the hardened runtime.
+- Velopack 1.2 packs a `.app` for the `osx` channel: `Relay-V-osx-full.nupkg`, `releases.osx.json` and `Relay-osx-Setup.pkg` (renamed `Relay-Setup.pkg`). It adds `UpdateMac` and `sq.version` (a link into `Resources`) to `Contents/MacOS` and so signs the bundle again; `--signAppIdentity -` keeps an ad hoc seal, with Relay's entitlements under the hardened runtime. `--signDisableDeep` has it sign only `UpdateMac` and the bundle, keeping the identifiers `build-app.sh` gave.
 - The nupkg stores links as `NAME.__symlink` files, and unzipping it loses the execute bits; `UpdateMac` restores both. `scripts/mac/pack.sh` checks the seal on its own unzipped copy.
 - `UpdateMac --silent apply --waitPid PID --package FILE` swaps the bundle in place for any version, older too (tried 0.2.0 → 0.2.1 → 0.2.0); the bundle stays sealed. NSURLError codes -1009, -1001, -1003, -1004 and -1005 read as offline.
 

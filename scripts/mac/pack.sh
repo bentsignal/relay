@@ -36,9 +36,10 @@ if [[ -n "$dev" ]]; then
 fi
 cp LICENSE THIRD-PARTY-NOTICES.md "$app/Contents/Resources/"
 
-# vpk puts its updater (UpdateMac) and sq.version into the bundle, so it signs the bundle again: with
-# the identity, or ad hoc ("-"), always with Relay's entitlements under the hardened runtime.
-sign=(--signAppIdentity "${identity:--}" --signEntitlements scripts/mac/relay.entitlements)
+# vpk puts its updater (UpdateMac) and sq.version into the bundle, so it signs UpdateMac and the bundle
+# again: with the identity, or ad hoc ("-"), always with Relay's entitlements under the hardened runtime.
+# Not deep, which would sign the engine again under a name made up per build (see build-app.sh).
+sign=(--signAppIdentity "${identity:--}" --signEntitlements scripts/mac/relay.entitlements --signDisableDeep)
 [[ -z "$installer" ]] || sign+=(--signInstallIdentity "$installer")
 [[ -z "$notary" || -z "$identity" ]] || sign+=(--notaryProfile "$notary")
 vpk pack -u Relay -v "$version" -p "$app" -e Relay --packTitle Relay --packAuthors "Bent Signal" \
@@ -56,6 +57,8 @@ mv "$check/lib/app" "$check/Relay.app"
 # Velopack stores links as files that say where they point.
 find "$check/Relay.app" -name '*.__symlink' | while read -r f; do ln -s "$(cat "$f")" "${f%.__symlink}"; rm "$f"; done
 codesign --verify --strict --deep "$check/Relay.app" || { echo "The packed Relay.app isn't sealed." >&2; exit 1; }
+engine_id="$(codesign -dv "$check/Relay.app/Contents/MacOS/relay-engine" 2>&1 | sed -n 's/^Identifier=//p')"
+[[ "$engine_id" == io.github.bentsignal.relay ]] || { echo "The engine is signed as $engine_id." >&2; exit 1; }
 for f in Relay relay-engine relayctl UpdateMac sq.version; do
   [[ -e "$check/Relay.app/Contents/MacOS/$f" ]] || { echo "The package has no Contents/MacOS/$f." >&2; exit 1; }
 done

@@ -121,13 +121,16 @@ PLIST
 plutil -lint "$app/Contents/Library/LaunchAgents/io.github.bentsignal.relay.login.plist" >/dev/null
 
 # Inside out: the driver was signed by build-driver.sh, then the programs, then the bundle. With
-# the hardened runtime a signed app needs entitlements for the microphone and camera.
+# the hardened runtime a signed app needs entitlements for the microphone and camera. The engine
+# carries the app's identifier: macOS judges its Local Network, microphone and camera by it, so the
+# one Relay switch in Privacy & Security covers it, and a Developer ID identity keeps them granted
+# from build to build. pack.sh keeps these signatures (vpk --signDisableDeep).
 if [[ -n "${RELAY_SIGN:-}" ]]; then
     sign=(codesign --force --options runtime --timestamp --entitlements scripts/mac/relay.entitlements --sign "$RELAY_SIGN")
 else
     sign=(codesign --force --sign - --timestamp=none)
 fi
-"${sign[@]}" --identifier io.github.bentsignal.relay.engine "$app/Contents/MacOS/relay-engine"
+"${sign[@]}" --identifier io.github.bentsignal.relay "$app/Contents/MacOS/relay-engine"
 "${sign[@]}" --identifier io.github.bentsignal.relay.relayctl "$app/Contents/MacOS/relayctl"
 "${sign[@]}" "$app"
 codesign --verify --strict --deep "$app"
