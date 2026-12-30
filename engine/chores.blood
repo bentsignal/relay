@@ -31,6 +31,7 @@ pub enum ChoreDone {
 }
 
 pub fn chore_worker(chores: std.sync.Channel<Chore>, done: std.sync.Channel<ChoreDone>) needs { video.Os, win.Spawn, std.Unsafe, std.sys.Fs, std.Log } {
+    chores_thread()
     loop {
         let chore: Chore = try { chores.recv()? } catch { std.sync.ChannelClosed {} => return }
         let _ = match chore {

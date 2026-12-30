@@ -40,7 +40,9 @@ pub shareable extern service Api {
     fn current_thread() -> u64 = "GetCurrentThread";
     fn thread_priority(thread: u64, priority: i32) -> i32 = "SetThreadPriority";
     fn sound_thread(@ptr class: [u16], mut task: u32) -> u64 = "AvSetMmThreadCharacteristicsW";
+    fn sound_thread_priority(task: u64, priority: i32) -> i32 = "AvSetMmThreadPriority";
     fn priority_class(process: u64, class: u32) -> i32 = "SetPriorityClass";
+    fn priority_class_of(process: u64) -> u32 = "GetPriorityClass";
     fn process_information(process: u64, kind: u32, info: u64, bytes: u32) -> i32 = "SetProcessInformation";
     fn exit_process(code: u32) = "ExitProcess";
     fn trim_working_set(process: u64, min: u64, max: u64) -> i32 = "SetProcessWorkingSetSize";

@@ -76,8 +76,10 @@ pub fn Capture.take_key(c: Capture) -> bool { c.key.swap(false, .Relaxed) }
 pub fn capture(source: str, settings: Settings, c: Capture, out: std.sync.Channel<EncodedVideo>) needs { Os, std.Unsafe } fails { win.Error } {
     if std.os.target() is .MacOs { return mac_capture(source, settings, c, out)? }
     startup()
-    // Before everything else, so a busy game does not make the stream stutter.
-    let _ = win.Api.thread_priority(win.Api.current_thread(), 2)
+    // Ahead of a busy game's threads, so the stream doesn't stutter: highest in an ordinary process,
+    // lowest in Relay's engine, whose class is high and whose sound comes first.
+    let high = win.Api.priority_class_of(win.Api.current_process()) == 0x80
+    let _ = win.Api.thread_priority(win.Api.current_thread(), if high { -2 } else { 2 })
     let key = parse_source(source)
     while !c.stopping() && !out.is_closed() {
         let r = try {

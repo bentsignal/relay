@@ -65,6 +65,8 @@ pub fn net_audio_task(svc: net.Service, jobs: std.sync.Channel<NetAudioJob>, sto
     let m = Media { senders: Vec.new_linear(), receivers: Vec.new_linear(), video_out: Vec.new_linear(), video_in: Vec.new_linear() }
     let pcm = Vec.filled(codec.MAX_FRAME * 2, 0.0f32)
     let packet = Vec.filled(codec.MAX_PACKET, 0u8)
+    // Every millisecond, as the mixer every five; video frames sent from here cost a fraction of that.
+    let _ = mixer.Pacer.promote(48)
     let next = mixer.Pacer.now_ns()
     let ticks: u64 = 0
     while !stop.load(.Relaxed) {

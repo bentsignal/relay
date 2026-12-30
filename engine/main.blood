@@ -62,6 +62,7 @@ pub fn main() -> u8 {
         // Windows' timer ticks every 15.6 ms unless asked; the network task paces sound every millisecond.
         provide { Timing } { let _ = Timing.begin_period(1) }
         keep_full_speed()
+        run_high()
         // A build to try keeps its files apart from the released Relay's, and starts with a copy of them.
         let folder = win.folder_of(win.program_path())
         provide { std.sys.Env.Overlay(ipc.dev_env(folder)) } {
@@ -149,7 +150,11 @@ priv fn run(open_window: bool) -> u8 needs { video.Os, win.Opened, win.Spawn, Pr
             let mix = fork { mixer_task(graphs, mixer_stop) }
             let devices = fork { virt_or_idle(no_virtual, virt, virt_jobs, client, mic_terminal) }
             let chore = fork { chore_worker(chores, done) }
-            let netio = fork { svc.run() }
+            // The network's thread carries sound too: realtime, as the mixer.
+            let netio = fork {
+                let _ = mixer.Pacer.promote(48)
+                svc.run()
+            }
             let netsound = fork { net_audio_task(svc, net_jobs, net_stop) }
             let work = fork { serve(s, token, file, data, cfg, jobs, virt_jobs, virt, chores, done, graphs, svc, net_jobs, video_jobs) }
             if open_window { open_app(s) }

@@ -3,10 +3,7 @@
 namespace engine
 
 pub layer WinPacer: mixer.Pacer needs { win.Os } {
-    fn promote(frames: u32) -> bool {
-        let task: u32 = 0
-        win.Api.sound_thread(win.wide("Pro Audio").view_of(), mut task) != 0
-    }
+    fn promote(frames: u32) -> bool { win.sound_thread() != 0 }
     fn now_ns() -> u64 { win.now().to_u64() * 100 }
     fn sleep_until(deadline_ns: u64) {
         let now = win.now().to_u64() * 100
@@ -26,10 +23,7 @@ pub layer WinPacer: mixer.Pacer needs { win.Os } {
 
 /// The virtual devices' URB timeline on Windows: sleeps like `WinPacer`'s, on `std.sys.Clock`'s clock.
 pub layer WinUsbRealtime: usbip.Realtime needs { win.Os, std.sys.Clock, std.os.Libc } {
-    fn promote() -> u64 {
-        let task: u32 = 0
-        win.Api.sound_thread(win.wide("Pro Audio").view_of(), mut task)
-    }
+    fn promote() -> u64 { win.sound_thread() }
     fn demote(token: u64) { if token != 0 { let _ = win.Api.end_sound_thread(token) } }
     fn sleep_until(deadline_ns: u64) {
         let now = std.sys.Clock.now()
@@ -47,6 +41,41 @@ pub layer WinUsbRealtime: usbip.Realtime needs { win.Os, std.sys.Clock, std.os.L
     }
     // IPPROTO_TCP, TCP_NODELAY
     fn no_delay(fd: std.os.Fd) { let _ = try std.os.set_option(fd, 6, 1, 1) }
+}
+
+// SetPriorityClass and SetThreadPriority.
+priv const HIGH_PRIORITY_CLASS: u32 = 0x80
+priv const THREAD_PRIORITY_LOWEST: i32 = -2
+priv const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x1_0000
+/// The working set Windows keeps for the engine when memory runs short (it uses about 60 MB).
+priv const KEEP_IN_MEMORY: u64 = 128 * 1024 * 1024
+
+/// Relay's sound must not skip however busy the computer is, as when a game is played and recorded.
+/// The engine's threads that move sound are in MMCSS's "Pro Audio" class (`win.sound_thread`), above
+/// any program's ordinary threads; the process's high class covers what isn't, such as the window
+/// link that hands them their work and holds locks they share, and the threads Windows starts in it.
+/// Work that doesn't move sound gives that back: `video_thread`, `chores_thread`. Never the realtime
+/// class, which can starve Windows itself. Windows also keeps the engine's memory when it runs short,
+/// so a sound thread never waits for a page to come back from disk.
+pub fn run_high() needs { win.Os } {
+    if std.os.target() is .MacOs { return }
+    let me = win.Api.current_process()
+    let _ = win.Api.priority_class(me, HIGH_PRIORITY_CLASS)
+    let _ = win.Api.trim_working_set(me, KEEP_IN_MEMORY, 4 * KEEP_IN_MEMORY)
+}
+
+/// A thread that shows or sends video: the lowest of the engine's class, which is still above a game's
+/// ordinary threads (Windows) or the QoS for what the user started (a Mac). Below every sound thread.
+pub fn video_thread() needs { win.Os } {
+    if std.os.target() is .MacOs { return mac.set_thread_qos(.UserInitiated) }
+    let _ = win.Api.thread_priority(win.Api.current_thread(), THREAD_PRIORITY_LOWEST)
+}
+
+/// A thread for chores (updates, checks) that can wait for a game: Windows' background mode, low in
+/// processor, disk and memory alike, or a Mac's utility QoS.
+pub fn chores_thread() needs { win.Os } {
+    if std.os.target() is .MacOs { return mac.set_thread_qos(.Utility) }
+    let _ = win.Api.thread_priority(win.Api.current_thread(), THREAD_MODE_BACKGROUND_BEGIN)
 }
 
 /// Windows 11 throttles a process with no visible window: it ignores its 1 ms timer request, so

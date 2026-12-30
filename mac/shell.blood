@@ -38,6 +38,29 @@ pub fn sleep_ms(ms: u32) needs { Os } { let _ = Api.usleep(ms * 1000) }
 /// Asks for the scheduling a realtime-ish thread gets: QOS_CLASS_USER_INTERACTIVE.
 pub fn promote_thread() -> bool needs { Os } { Api.set_qos(0x21, 0) == 0 }
 
+/// Quality of service classes for threads that aren't realtime.
+@derive(Copy, Eq)
+pub enum ThreadQos { UserInitiated, Utility }
+
+pub fn set_thread_qos(q: ThreadQos) needs { Os } {
+    // QOS_CLASS_USER_INITIATED, QOS_CLASS_UTILITY
+    let _ = Api.set_qos(if q == .UserInitiated { 0x19 } else { 0x11 }, 0)
+}
+
+/// Mach's time-constraint scheduling, which Core Audio's own IO threads have: the thread wakes every
+/// `period_ns`, needs up to half of it, and must be done within it. Above every QoS class, so a busy
+/// computer can't delay it. Falls back to `promote_thread` when refused.
+pub fn promote_realtime(period_ns: u64) -> bool needs { Os } {
+    let _ = promote_thread()
+    let tb: Vec<u32> = [0, 0]
+    if Api.timebase(mut tb.view_of_mut()) != 0 || tb[0] == 0 || tb[1] == 0 { return false }
+    // Nanoseconds to Mach's time units: ticks = ns * denom / numer.
+    let period = period_ns * tb[1].to_u64() / tb[0].to_u64()
+    // THREAD_TIME_CONSTRAINT_POLICY: period, computation, constraint, preemptible.
+    let policy: Vec<u32> = [period.to_u32(), (period / 2).to_u32(), period.to_u32(), 1]
+    Api.thread_policy_set(Api.mach_thread(Api.pthread_self()), 2, policy.view_of(), 4) == 0
+}
+
 /// This program's own path.
 pub fn program_path() -> str needs { Os } {
     let buf = Vec.filled(4096, 0u8)

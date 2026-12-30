@@ -113,7 +113,7 @@ priv fn mac_close_window() needs { video.Os } {
 
 /// The mixer thread's clock on a Mac: mach time, and `mach_wait_until`, which wakes within microseconds.
 pub layer MacPacer: mixer.Pacer needs { mac.Os } {
-    fn promote(_frames: u32) -> bool { mac.promote_thread() }
+    fn promote(frames: u32) -> bool { mac.promote_realtime(frames.to_u64() * 1_000_000_000 / 48000) }
     fn now_ns() -> u64 { mac.now_ns() }
     fn sleep_until(deadline_ns: u64) { if deadline_ns > mac.now_ns() { mac.sleep_until_ns(deadline_ns) } }
 }
@@ -219,19 +219,25 @@ priv fn mac_run_devices(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: 
         let wide = Vec.filled(2400 * MAC_WIDTH, 0.0f32)
         let named: Vec<str> = []
         let told = false
+        // Each millisecond counts here as in the mixer.
+        let _ = mixer.Pacer.promote(48)
         let next = mixer.Pacer.now_ns()
         loop {
             take_jobs(jobs, mut ends)
-            let (stop, denoise, wanted) = std.sync.Shared.with_mutex(ctl) { mut v => (v.quit || v.recheck, v.denoise, v.wanted.clone()) }
+            // The names are copied only when they changed: nothing is allocated here each millisecond.
+            let (stop, denoise, present, fresh) = std.sync.Shared.with_mutex(ctl) { mut v =>
+                let present: u64 = 0
+                for s in 0..v.wanted.len() { if !v.wanted[s].is_empty() { present = present | 1u64 << s } }
+                let fresh: Option<Vec<str>> = if !told || v.wanted != named { .Some(v.wanted.clone()) } else { .None }
+                (v.quit || v.recheck, v.denoise, present, fresh)
+            }
             if stop || from_apps.changed() || to_mic.changed() { break }
             // The driver shows what it is told once the engine runs; tell it again when that changes.
-            if !told || wanted != named {
+            if fresh is .Some(wanted) {
                 told = mac.set_relay_names(MAC_ENGINE_UID, wanted.clone())
                 if !told { std.Log.log(.Warn, "virtual", "couldn't name Relay's devices") }
                 named = wanted.clone()
             }
-            let present: u64 = 0
-            for s in 0..wanted.len() { if !wanted[s].is_empty() { present = present | 1u64 << s } }
             mac_move_sound(from_apps, to_mic, mut ends, mut wide, denoise, present)
             next += 1_000_000
             let now = mixer.Pacer.now_ns()

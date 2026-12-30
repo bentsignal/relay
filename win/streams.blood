@@ -225,8 +225,17 @@ pub fn Stream.play_with(s: Stream, fill: (mut [f32], u64) -> u64) needs { Os, st
 /// Joins the apartment and asks for "Pro Audio" priority; returns what `end` undoes.
 priv fn Stream.begin(s: Stream) -> u64 needs { Os } {
     com()
+    sound_thread()
+}
+
+/// Puts the calling thread in MMCSS's "Pro Audio" class, high within it, as the engine's other sound
+/// threads; the handle `Api.end_sound_thread` gives back, or 0 when refused.
+pub fn sound_thread() -> u64 needs { Os } {
     let task: u32 = 0
-    Api.sound_thread(wide("Pro Audio").view_of(), mut task)
+    let h = Api.sound_thread(wide("Pro Audio").view_of(), mut task)
+    // AVRT_PRIORITY_HIGH
+    if h != 0 { let _ = Api.sound_thread_priority(h, 1) }
+    h
 }
 
 priv fn Stream.end(s: Stream, mm: u64, hr: i32) needs { Os, std.Unsafe } {

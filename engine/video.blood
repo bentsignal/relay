@@ -26,6 +26,7 @@ pub linear enum VideoJob {
 
 /// Runs captures and viewers as they come, until `jobs` closes.
 pub fn video_worker(jobs: std.sync.Channel<VideoJob>, owner: video.CameraOwner) needs { video.Os, std.Unsafe, std.Log } {
+    video_thread()
     loop {
         let job: VideoJob = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
         match move job {

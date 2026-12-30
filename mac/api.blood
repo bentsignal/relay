@@ -112,6 +112,9 @@ pub shareable extern service Api {
     fn timebase(@ptr mut info: [u32]) -> i32 = "mach_timebase_info";
     fn wait_until(deadline: u64) -> i32 = "mach_wait_until";
     fn set_qos(class: u32, priority: i32) -> i32 = "pthread_set_qos_class_self_np";
+    fn pthread_self() -> u64 = "pthread_self";
+    fn mach_thread(thread: u64) -> u32 = "pthread_mach_thread_np";
+    fn thread_policy_set(thread: u32, flavor: u32, @ptr policy: [u32], count: u32) -> i32 = "thread_policy_set";
     fn time(@ptr mut t: [i64]) -> i64 = "time";
     fn local_time(@ptr t: [i64], @ptr mut tm: [i32]) -> u64 = "localtime_r";
     fn calloc(n: u64, size: u64) -> u64 = "calloc";
