@@ -20,6 +20,9 @@ priv const LANE_HEAD: f32 = 64.0
 priv const ROUTE_H: f32 = 26.0
 priv const ROUTE_GAP: f32 = 4.0
 priv const ITEM_GAP: f32 = 5.0
+/// What a card is fed from or feeds, pressed to change it, and the line under it.
+priv const PICK_H: f32 = 22.0
+priv const STATUS_H: f32 = 18.0
 /// One line of wheel travel in the toolkit's points. A notch is 24 points here, and three lines
 /// (Windows' default) in the Rust window, whose steps were per line.
 pub const WHEEL_LINE: f32 = 8.0
@@ -68,7 +71,7 @@ priv fn lane_w(l: Lane) -> f32 {
 
 /// What a card for an input needs besides its fader, by height.
 priv fn strip_fixed(f: Fit) -> f32 {
-    let base = 2.0 * CARD_PAD + 24.0 + 18.0 + 16.0 + 18.0 + CHIP_H + 5.0 * ITEM_GAP
+    let base = 2.0 * CARD_PAD + 24.0 + PICK_H + STATUS_H + 18.0 + CHIP_H + 5.0 * ITEM_GAP
     if f == .Tight { base + ITEM_GAP } else { base + 9.0 + 16.0 + 3.0 * ITEM_GAP }
 }
 
@@ -76,7 +79,7 @@ priv fn strip_fixed(f: Fit) -> f32 {
 priv fn head_h(f: Fit) -> f32 { if f == .Tight { 30.0 } else { LANE_HEAD } }
 
 /// What a card for an output needs besides its fader.
-priv fn bus_fixed() -> f32 { 2.0 * CARD_PAD + 24.0 + 18.0 + 16.0 + 18.0 + CHIP_H + 5.0 * ITEM_GAP }
+priv fn bus_fixed() -> f32 { 2.0 * CARD_PAD + 24.0 + PICK_H + STATUS_H + 18.0 + CHIP_H + 5.0 * ITEM_GAP }
 
 /// How tall an input's list of outputs is: one line each, or tags alone three to a line.
 priv fn routes_h(buses: u64, compact: bool) -> f32 {
@@ -315,11 +318,13 @@ priv fn name_row(s: State, what: Naming, name: str, tag_text: str, color: ui.Col
     }
 }
 
-/// What a card is fed from or feeds; pressing it opens the menu of choices.
+/// What a card is fed from or feeds, as a field with a chevron; pressing it opens the menu of
+/// choices.
 priv fn picker(mut v: ui.View<Msg>, label: str, kind: MenuKind, t: Theme) {
-    v.row("pick", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, gap: 4.0, style: v.style(ui.Style { radius: 4.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(t.card_hover) }) }) { mut v =>
-        say_fit(mut v, "text", label, INNER_W - 14.0, T_SMALL, ui.FACE_REGULAR, t.muted)
-        say(mut v, "more", "▾", T_SMALL, ui.FACE_REGULAR, t.muted)
+    v.row("pick", ui.Box { w: .Fixed(INNER_W), h: .Fixed(PICK_H), align: .Center, gap: 4.0, pad: ui.Insets.xy(8.0, 0.0), style: v.style(opener_style(t)) }) { mut v =>
+        say_fit(mut v, "text", label, INNER_W - 16.0 - 14.0, T_SMALL, ui.FACE_REGULAR, t.text)
+        v.space()
+        icon(mut v, "more", .Down, 10.0, t.muted)
     }
     v.on_input({ move e =>
         match e.kind {
@@ -330,7 +335,7 @@ priv fn picker(mut v: ui.View<Msg>, label: str, kind: MenuKind, t: Theme) {
 }
 
 priv fn status_line(mut v: ui.View<Msg>, status: proto.PortStatus, t: Theme) {
-    v.row("status", ui.Box { h: .Fixed(16.0), align: .Center, gap: 5.0 }) { mut v =>
+    v.row("status", ui.Box { h: .Fixed(STATUS_H), align: .Center, gap: 5.0 }) { mut v =>
         if port_status(t, status) is .Some(c) {
             dot(mut v, "dot", c.0, 7.0)
             say_fit(mut v, "text", c.1, INNER_W - 12.0, T_SMALL, ui.FACE_REGULAR, c.0)
@@ -370,7 +375,7 @@ priv fn strip_card(s: State, x: proto.Strip, card_h: f32, fit: Fit, mut v: ui.Vi
         name_row(s, .Strip { id: x.id }, x.name, "", t.text, mut v)
         picker(mut v, source_text(s, x.source), .StripSource { id: x.id }, t)
         if port_status(t, x.status).is_none() && strip_group(x.source) == .Computer {
-            v.row("status", ui.Box { h: .Fixed(16.0), align: .Center }) { mut v => apps_link(s, x, INNER_W, mut v) }
+            v.row("status", ui.Box { h: .Fixed(STATUS_H), align: .Center }) { mut v => apps_link(s, x, INNER_W, mut v) }
         } else { status_line(mut v, x.status, t) }
         meter_and_fader(s, target, x.gain_db, fader, mut v)
         gain_value(mut v, x.gain_db, t)
@@ -419,7 +424,8 @@ priv fn keys(s: State, target: Target, mute: bool, fx: proto.Effects, editing: b
         v.row("fx", ui.Box { w: .Fixed(half), h: .Fixed(CHIP_H), align: .Center, justify: .Center, gap: 6.0, style: st }) { mut v =>
             v.on_click(.Fx { target })
             v.rect("light", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(if on { t.good } else { ui.Color.clear() }), border_w: if on { 0.0 } else { 1.0 }, border: .Some(t.faint) }) })
-            say(mut v, "text", "FX", T_SMALL, ui.FACE_MEDIUM, if on || editing { t.text } else { t.muted })
+            say(mut v, "text", "FX", T_SMALL, ui.FACE_MEDIUM, t.text)
+            icon(mut v, "open", .Right, 9.0, t.muted)
         }
         hover_tip(mut v, fx_hint(fx, editing))
     }

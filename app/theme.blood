@@ -170,6 +170,11 @@ pub fn button_w(mut v: ui.View<Msg>, label: str, primary: bool) -> f32 {
     v.measure_text(label, ui.Font.aligned(T_LABEL, if primary { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center)) + if primary { 32.0 } else { 28.0 }
 }
 
+/// What opens a menu or a panel: a filled field, lighter under the pointer.
+pub fn opener_style(t: Theme) -> ui.Style {
+    ui.Style { radius: 6.0, bg: .Some(t.raised), hover_bg: .Some(ui.Color.mix_srgb(t.raised, t.text, 0.08)), pressed_bg: .Some(ui.Color.mix_srgb(t.raised, t.text, 0.14)) }
+}
+
 /// A thin line across.
 pub fn rule(mut v: ui.View<Msg>, key: str, t: Theme) { v.rect(key, ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.border) }) }) }
 
@@ -194,7 +199,7 @@ pub fn tag(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color, on: bool) 
 // ---- Icons ---------------------------------------------------------------------------------------
 
 /// The small pictures beside names: what kind of thing it is.
-@derive(Copy, Eq) pub enum Icon { Speaker, Mic, Computer, App }
+@derive(Copy, Eq) pub enum Icon { Speaker, Mic, Computer, App, Down, Right }
 
 pub fn group_icon(g: Group) -> Icon {
     match g { .Mics | .AppsHear => .Mic, .Computer => .App, .YouHear => .Speaker, .FromNet | .ToNet => .Computer }
@@ -233,6 +238,16 @@ pub fn icon(mut v: ui.View<Msg>, key: str, kind: Icon, size: f32, color: ui.Colo
                 c.line(at(k, 0.1, 0.66), at(k, 0.1, 0.18), pen)
                 c.line(at(k, 0.5, 0.66), at(k, 0.5, 0.84), pen)
                 c.line(at(k, 0.3, 0.86), at(k, 0.7, 0.86), pen)
+            }
+            // A chevron, on what opens a list.
+            .Down => {
+                c.line(at(k, 0.22, 0.38), at(k, 0.5, 0.66), pen)
+                c.line(at(k, 0.5, 0.66), at(k, 0.78, 0.38), pen)
+            }
+            // On what opens a panel.
+            .Right => {
+                c.line(at(k, 0.38, 0.22), at(k, 0.66, 0.5), pen)
+                c.line(at(k, 0.66, 0.5), at(k, 0.38, 0.78), pen)
             }
             .App => {
                 // A window with a note in it.
