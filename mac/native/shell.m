@@ -36,6 +36,15 @@ static _Atomic int32_t chosen;
     atomic_store(&chosen, 2);
     return NSTerminateCancel;
 }
+
+// Opening Relay from the Finder, Spotlight or Launchpad while the engine runs reaches the engine,
+// which LaunchServices counts as the app: it opens the window, as the menu's Open does.
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible {
+    (void)sender;
+    (void)visible;
+    atomic_store(&chosen, 1);
+    return NO;
+}
 @end
 
 static NSStatusItem *item;
@@ -101,12 +110,24 @@ int32_t relay_shell_pump(int32_t ms) {
     return atomic_exchange(&chosen, 0);
 }
 
-// Opens an app bundle, or brings it forward when it runs: as the Finder would.
+// Starts the app bundle's program in front, as a copy of its own: LaunchServices counts the engine,
+// which runs from the same bundle, as the app, and would only bring that forward. The copy gets
+// this program's RELAY_ settings, so a test copy's window finds its own engine.
 int32_t relay_open_app(const char *path) {
     NSURL *url = [NSURL fileURLWithPath:@(path)];
     NSWorkspaceOpenConfiguration *c = [NSWorkspaceOpenConfiguration configuration];
     c.activates = YES;
-    [[NSWorkspace sharedWorkspace] openApplicationAtURL:url configuration:c completionHandler:nil];
+    c.createsNewApplicationInstance = YES;
+    NSMutableDictionary *env = [NSMutableDictionary dictionary];
+    [[[NSProcessInfo processInfo] environment] enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSString *v, BOOL *stop) {
+        (void)stop;
+        if ([k hasPrefix:@"RELAY_"]) env[k] = v;
+    }];
+    c.environment = env;
+    [[NSWorkspace sharedWorkspace] openApplicationAtURL:url configuration:c completionHandler:^(NSRunningApplication *app, NSError *error) {
+        (void)app;
+        if (error) fprintf(stderr, "relay: couldn't open %s: %s\n", path, error.localizedDescription.UTF8String);
+    }];
     return 1;
 }
 
@@ -171,15 +192,29 @@ int32_t relay_open_private(const char *path) { return open(path, O_RDWR | O_CREA
 // Whether `pid` is running.
 int32_t relay_pid_alive(int32_t pid) { return pid > 0 && kill(pid, 0) == 0 ? 1 : 0; }
 
-// Brings this program's windows to the front.
+// Brings this program's window to the front: shown again when hidden or in the Dock, and focused.
 void relay_activate_self(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{ [NSApp activateIgnoringOtherApps:YES]; });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSApp unhide:nil];
+        NSWindow *main = nil;
+        for (NSWindow *w in NSApp.windows) {
+            // A window in the Dock can't become main until it is back.
+            if (!(w.styleMask & NSWindowStyleMaskTitled) || !(w.isVisible || w.isMiniaturized)) continue;
+            if (w.isMiniaturized) [w deminiaturize:nil];
+            if (!main) main = w;
+        }
+        [main makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+    });
 }
 
-// Brings another program forward. 0 when it isn't running.
+// Brings another program forward, shown again when hidden. 0 when it isn't running.
 int32_t relay_activate_pid(int32_t pid) {
     NSRunningApplication *a = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
     if (!a) return 0;
+    if (a.hidden) [a unhide];
+    // Since macOS 14 an app comes forward only when the one in front lets it.
+    if (NSApp) [NSApp yieldActivationToApplication:a];
     return [a activateWithOptions:NSApplicationActivateAllWindows] ? 1 : 0;
 }
 

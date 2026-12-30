@@ -38,7 +38,7 @@ priv fn mac_start(first: str) -> MacStart needs { video.Os, std.sys.Fs, std.sys.
     let _ = try { std.sys.Fs.make_dir_all(data)?; true } catch { std.sys.IoError { .. } => false }
     // One engine per user: the lock lasts as long as the process.
     if !mac.hold_lock(std.path.join(data, "${ipc.ipc_name()}.lock")) {
-        if first != "--background" { mac_open_app() }
+        if first != "--background" && !mac_bring_window(ipc.window_lock_file()) { mac_open_app() }
         return .Exit(0)
     }
     .Run
@@ -62,7 +62,22 @@ pub fn mac_app_path() -> str needs { video.Os } {
     std.path.join(win.folder_of(me), "Relay")
 }
 
+/// Starts the window.
 pub fn mac_open_app() needs { video.Os } { mac.open_path(mac_app_path(), "") }
+
+/// Brings the window that runs forward, and false when none runs.
+pub fn mac_bring_window(lock: str) -> bool needs { video.Os } {
+    if !mac.lock_held(lock) { return false }
+    let pid = mac.lock_holder(lock)
+    if pid != 0 { let _ = mac.activate(pid) }
+    true
+}
+
+/// The menu bar item's Open: starts the window, or brings it forward with what it shows, even from
+/// the Dock or hidden (the window does that when the engine says `.Show`).
+pub fn mac_open_window(s: Shared) needs { video.Os } {
+    if mac_bring_window(s.window_lock) { s.control.with { mut c => c.show = true } } else { mac_open_app() }
+}
 
 /// The main thread's loop: AppKit's events and the menu bar item, until Quit or the engine stops.
 priv fn mac_messages(s: Shared) needs { video.Os } {
@@ -70,7 +85,7 @@ priv fn mac_messages(s: Shared) needs { video.Os } {
     if shown { mac.menubar_show("Relay", "Open Relay", "Quit Relay") }
     loop {
         let chosen = if shown { mac.pump(250) } else { mac.sleep_ms(250); mac.Chosen.Nothing }
-        if chosen == .Open { mac_open_app() }
+        if chosen == .Open { mac_open_window(s) }
         if chosen == .Quit { break }
         if s.control.with({ mut c => c.stop }) { break }
     }

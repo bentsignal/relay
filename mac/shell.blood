@@ -55,7 +55,8 @@ pub fn bundle_of(path: str) -> str {
     path[0..at + 4].clone()
 }
 
-/// Opens an app bundle, or starts a program with `arg`, without waiting.
+/// Starts an app bundle's program as a copy of its own and brings it forward, or starts a program
+/// with `arg`, without waiting.
 pub fn open_path(path: str, arg: str) needs { Os } {
     if path.ends_with(".app") { let _ = Api.open_app(cstr(path).view_of()); return }
     let _ = Api.spawn(cstr(path).view_of(), cstr(arg).view_of(), cstr("").view_of())
@@ -106,6 +107,16 @@ pub fn hold_lock(path: str) -> bool needs { Os } {
     let _ = Api.truncate_fd(fd, 0)
     let _ = Api.write_fd(fd, me.view_of(), me.len())
     true
+}
+
+/// Whether some process holds the lock on `path` (`hold_lock`).
+pub fn lock_held(path: str) -> bool needs { Os } {
+    let fd = Api.open_file(cstr(path).view_of(), 0x0100_0000, 0)
+    if fd < 0 { return false }
+    // LOCK_EX | LOCK_NB: taken means nobody had it, and closing gives it back.
+    let free = Api.flock(fd, 2 | 4) == 0
+    let _ = Api.close_fd(fd)
+    !free
 }
 
 /// The pid written in a lock file, or 0.

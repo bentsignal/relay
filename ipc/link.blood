@@ -76,6 +76,9 @@ pub fn ipc_name() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("RELA
 
 pub fn address_file() -> str needs { std.sys.Env } { std.path.join(data_dir(), "${ipc_name()}.json") }
 
+/// On a Mac, the window holds this lock while it runs, with its process ID inside.
+pub fn window_lock_file() -> str needs { std.sys.Env } { std.path.join(data_dir(), "${ipc_name()}-window.lock") }
+
 /// A fresh secret for the address file.
 pub fn new_token() -> str needs { std.sys.Random } fails { std.os.Errno } {
     let out = std.bytes.Bytes.new()

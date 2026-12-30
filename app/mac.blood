@@ -4,9 +4,8 @@ namespace app
 
 /// Takes the window's lock. False when another window has it; that one is brought forward.
 pub fn mac_first_window() -> bool needs { win.Os, std.sys.Env, std.sys.Fs } {
-    let data = ipc.data_dir()
-    let _ = try { std.sys.Fs.make_dir_all(data)?; true } catch { std.sys.IoError { .. } => false }
-    let lock = std.path.join(data, "${ipc.ipc_name()}-window.lock")
+    let _ = try { std.sys.Fs.make_dir_all(ipc.data_dir())?; true } catch { std.sys.IoError { .. } => false }
+    let lock = ipc.window_lock_file()
     if mac.hold_lock(lock) { return true }
     let other = mac.lock_holder(lock)
     if other != 0 { let _ = mac.activate(other) }

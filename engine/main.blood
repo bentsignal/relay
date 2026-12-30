@@ -81,6 +81,8 @@ pub struct Control {
     pub quit: bool = false
     /// The engine's own work asked for Relay to stop.
     pub stop: bool = false
+    /// The window that runs is to come forward (the menu bar item's Open, on a Mac).
+    pub show: bool = false
 }
 
 pub struct Shared {
@@ -91,6 +93,8 @@ pub struct Shared {
     pub dev_data: str = ""
     /// The name of the entry that starts Relay at sign-in (`run_name`).
     pub run_name: str = "Relay"
+    /// On a Mac, the lock the window holds while it runs (`ipc.window_lock_file`).
+    pub window_lock: str = ""
 }
 
 priv fn run(open_window: bool) -> u8 needs { video.Os, win.Opened, win.Spawn, Proc, std.Unsafe, std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Poll, std.tasks.Tasks, codec.Native, std.Log, mixer.Pacer, usbip.Realtime, net.SocketOptions } {
@@ -125,7 +129,7 @@ priv fn run(open_window: bool) -> u8 needs { video.Os, win.Opened, win.Spawn, Pr
     let net_stop = std.sync.Atomic.new(false)
     let video_jobs: std.sync.Channel<VideoJob> = std.sync.Channel.new(16)
     let owner = video.CameraOwner.new()
-    let s = Shared { control: std.sync.Mutex.new(Control {}), hwnd, dev_data: if data == ipc.released_data_dir() { ipc.dev_data_dir() } else { "" }, run_name: run_name() }
+    let s = Shared { control: std.sync.Mutex.new(Control {}), hwnd, dev_data: if data == ipc.released_data_dir() { ipc.dev_data_dir() } else { "" }, run_name: run_name(), window_lock: ipc.window_lock_file() }
     let jobs: std.sync.Channel<Job> = std.sync.Channel.new(64)
     let virt_jobs: std.sync.Channel<VirtJob> = std.sync.Channel.new(16)
     let chores: std.sync.Channel<Chore> = std.sync.Channel.new(16)
@@ -147,7 +151,7 @@ priv fn run(open_window: bool) -> u8 needs { video.Os, win.Opened, win.Spawn, Pr
             let netio = fork { svc.run() }
             let netsound = fork { net_audio_task(svc, net_jobs, net_stop) }
             let work = fork { serve(s, token, file, data, cfg, jobs, virt_jobs, virt, chores, done, graphs, svc, net_jobs, video_jobs) }
-            if open_window { open_app() }
+            if open_window { open_app(s) }
             messages(s, hwnd)
             let stopping = win.now()
             s.control.with { mut c => c.quit = true }
@@ -258,8 +262,8 @@ pub fn app_path() -> str needs { video.Os } {
 }
 
 /// Opens the window, or brings it forward when it is open already (the window sees to that).
-pub fn open_app() needs { video.Os } {
-    if std.os.target() is .MacOs { return mac_open_app() }
+pub fn open_app(s: Shared) needs { video.Os } {
+    if std.os.target() is .MacOs { return mac_open_window(s) }
     // The user is at this program; let the window it opens come to the front.
     let _ = win.Api.allow_foreground(0xffff_ffff)
     win.open_path(app_path(), "")
@@ -280,14 +284,14 @@ priv fn messages(s: Shared, hwnd: u64) needs { video.Os, std.Unsafe } {
         let l = win.rd64(msg, 24)
         match kind {
             ASK_QUIT => break
-            ASK_OPEN => open_app()
+            ASK_OPEN => open_app(s)
             FROM_SHELL => if w == taskbar { tray.show("Relay", true) }
             FROM_TRAY => {
                 let what = l & 0xffff
-                if what == CLICK || what == DOUBLE_CLICK { open_app() }
+                if what == CLICK || what == DOUBLE_CLICK { open_app(s) }
                 if what == RIGHT_CLICK {
                     match tray.menu() {
-                        .Open => open_app()
+                        .Open => open_app(s)
                         .Quit => break
                         .Nothing => {}
                     }
@@ -365,7 +369,6 @@ priv fn serve(s: Shared, token: str, file: str, data: str, cfg: Config, jobs: st
                 .Changed => {
                     let firewall = e.network.firewall_blocked
                     e.network = svc.network()
-    e.dev_data = s.dev_data.clone()
                     e.network.firewall_blocked = firewall
                     e.dirty = true
                 }
@@ -386,6 +389,7 @@ priv fn serve(s: Shared, token: str, file: str, data: str, cfg: Config, jobs: st
             clients.send(id, proto.encode_server(.State { state: e.state() }), false)
         }
         hello.clear()
+        if s.control.with({ mut c => std.mem.replace(mut c.show, false) }) { clients.send(0, proto.encode_server(.Show), false) }
         // A burst of changes (a fader dragged) goes out as one state, at most 20 times a second.
         if e.dirty && now - last_state >= 500_000 {
             last_state = now
