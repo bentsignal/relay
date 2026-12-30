@@ -59,42 +59,58 @@ priv fn warning(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color, actio
     }
 }
 
+/// A computer: its name first, then how the link is doing beside a dot, with what can be done
+/// with it to the right. Under a line, the sound and video between the two; pressing the name
+/// shows the link's details.
 priv fn peer_row(s: State, p: proto.Peer, mut v: ui.View<Msg>) {
     let t = s.theme
     let expanded = s.expanded == p.id
-    let (list, more_too) = peer_actions(s, p)
+    let list = peer_actions(s, p)
     let plat = platform_name(p.platform)
-    let status = if plat.is_empty() { link_text(p) } else { "${link_text(p)} · ${plat}" }
+    let status = link_text(p)
     let name_f = font(T_TITLE, ui.FACE_SEMIBOLD)
-    let status_f = font(T_LABEL, ui.FACE_REGULAR)
-    let text_w = std.f32.max(v.measure_text(p.name, name_f), v.measure_text(status, status_f))
+    let status_f = font(T_SMALL, ui.FACE_REGULAR)
+    let plat_w = if plat.is_empty() { 0.0 } else { v.measure_text("· ${plat}", status_f) + 5.0 }
+    let text_w = std.f32.max(v.measure_text(p.name, name_f) + 16.0, 12.0 + v.measure_text(status, status_f) + plat_w)
     // The buttons go beside the name when both fit, under it when not.
-    let actions_w = buttons_w(mut v, list, more_too)
+    let actions_w = buttons_w(mut v, list)
     let beside = actions_w > 0.0 && UNDER_W - actions_w - 16.0 >= std.f32.min(text_w, 150.0)
     let room = if beside { UNDER_W - actions_w - 16.0 } else { UNDER_W }
-    let st = v.style(ui.Style { radius: 10.0, bg: .Some(t.card), border_w: 1.0, border: .Some(if p.state is .Incoming { t.accent } else { t.border }) })
-    v.col("peer", ui.Box { gap: 10.0, pad: ui.Insets.xy(16.0, 14.0), style: st }) { mut v =>
-        v.row("head", ui.Box { gap: PEER_BADGE_GAP, align: .Center, style: v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(t.card_hover) }) }) { mut v =>
-            v.on_click(.Expand { peer: p.id.clone() })
-            badge(mut v, link_color(t, p.state), t)
-            v.col("names", ui.Box { w: .Fixed(std.f32.min(text_w + 4.0, room)), gap: 2.0 }) { mut v =>
-                say_fit(mut v, "name", p.name, room, T_TITLE, ui.FACE_SEMIBOLD, t.text)
-                say_fit(mut v, "status", status, room, T_LABEL, ui.FACE_REGULAR, t.muted)
+    let st = v.style(ui.Style { radius: 12.0, bg: .Some(t.card), border_w: 1.0, border: .Some(if p.state is .Incoming { t.accent } else { t.border }) })
+    v.col("peer", ui.Box { gap: 12.0, pad: ui.Insets.all(14.0), style: st }) { mut v =>
+        v.row("head", ui.Box { gap: PEER_BADGE_GAP, align: .Center }) { mut v =>
+            v.row("who", ui.Box { w: .Hug, gap: PEER_BADGE_GAP, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 8.0, bottom: 0.0 }, style: v.style(ui.Style { radius: 8.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(t.card_hover) }) }) { mut v =>
+                v.on_click(.Expand { peer: p.id.clone() })
+                badge(mut v, t)
+                v.col("names", ui.Box { w: .Fixed(std.f32.min(text_w + 4.0, room)), gap: 3.0 }) { mut v =>
+                    v.row("title", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                        say_fit(mut v, "name", p.name, room - 16.0, T_TITLE, ui.FACE_SEMIBOLD, t.text)
+                        icon(mut v, "more", if expanded { .Down } else { .Right }, 10.0, t.faint)
+                    }
+                    v.row("status", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                        dot(mut v, "dot", link_color(t, p.state), 7.0)
+                        say_fit(mut v, "text", status, room - 12.0 - plat_w, T_SMALL, ui.FACE_REGULAR, t.muted)
+                        if plat_w > 0.0 { say(mut v, "platform", "· ${plat}", T_SMALL, ui.FACE_REGULAR, t.faint) }
+                    }
+                }
             }
+            hover_tip(mut v, if expanded { "Hide the details" } else { "Show how the link is doing" })
             if beside {
                 v.space()
-                button_line(mut v, "actions", list, more_too, p.id, t)
+                button_line(mut v, "actions", list, p.id, t)
             }
         }
-        if !beside && actions_w > 0.0 { under(mut v, "actions") { mut v => button_lines(mut v, list, more_too, p.id, t) } }
+        if !beside && actions_w > 0.0 { under(mut v, "actions") { mut v => button_lines(mut v, list, p.id, t) } }
         if has_media(s, p) { under(mut v, "media") { mut v => media(s, p, mut v) } }
         if expanded {
             under(mut v, "details") { mut v =>
                 v.col("lines", ui.Box { gap: 2.0 }) { mut v =>
+                    rule(mut v, "rule", t)
+                    v.rect("gap", ui.Box { h: .Fixed(6.0) })
                     let lines = stats_lines(p)
                     for i in 0..lines.len() { v.row_ix(i, ui.Box {}) { mut v => say_fit(mut v, "line", lines[i], UNDER_W, T_SMALL, ui.FACE_REGULAR, t.muted) } }
                     if p.paired {
-                        v.rect("gap", ui.Box { h: .Fixed(6.0) })
+                        v.rect("gap2", ui.Box { h: .Fixed(8.0) })
                         let forget = v.style(ui.Style { font: ui.Font.aligned(T_LABEL, ui.FACE_REGULAR, .Center), pad: label_pad(BUTTON_H, T_LABEL, 0.0), color: .Some(t.bad), radius: 7.0, bg: .Some(t.raised), hover_bg: .Some(ui.Color.mix_srgb(t.raised, t.bad, 0.15)) })
                         let label = "Forget this computer"
                         v.row("forget", ui.Box { w: .Hug }) { mut v => v.button_box("forget", label, .Fixed(button_w(mut v, label, false)), .Fixed(BUTTON_H), forget, .Cmd { command: .ForgetPeer { peer: p.id.clone() } }) }
@@ -105,17 +121,11 @@ priv fn peer_row(s: State, p: proto.Peer, mut v: ui.View<Msg>) {
     }
 }
 
-/// A computer in a soft circle, with a dot for how the link is doing at its corner.
-priv fn badge(mut v: ui.View<Msg>, color: ui.Color, t: Theme) {
-    v.stack("badge", ui.Box { w: .Fixed(PEER_BADGE), h: .Fixed(PEER_BADGE) }) { mut v =>
+/// A computer in a soft circle.
+priv fn badge(mut v: ui.View<Msg>, t: Theme) {
+    v.row("badge", ui.Box { w: .Fixed(PEER_BADGE), h: .Fixed(PEER_BADGE), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(t.raised) }) }) { mut v =>
         v.decorative()
-        v.row("face", ui.Box { w: .Fixed(PEER_BADGE), h: .Fixed(PEER_BADGE), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(t.raised) }) }) { mut v =>
-            icon(mut v, "icon", .Computer, 18.0, t.muted)
-        }
-        // A ring of the card's colour around the dot sets it off the circle.
-        v.col("dot", ui.Box { w: .Fixed(PEER_BADGE), h: .Fixed(PEER_BADGE), pad: ui.Insets { left: PEER_BADGE - 13.0, top: PEER_BADGE - 13.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-            v.rect("ring", ui.Box { w: .Fixed(13.0), h: .Fixed(13.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(color), border_w: 2.5, border: .Some(t.card) }) })
-        }
+        icon(mut v, "icon", .Computer, 18.0, t.muted)
     }
 }
 
@@ -124,14 +134,14 @@ priv fn under(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
     v.col(key, ui.Box { pad: ui.Insets { left: UNDER_X, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => body(mut v) }
 }
 
-/// A button a peer row offers.
-priv struct Action { key: str, label: str, primary: bool = false, msg: Msg, tip: str = "" }
+/// A button a peer row offers; `menu` opens the list of what video can be sent instead.
+priv struct Action { key: str, label: str, primary: bool = false, msg: Msg, tip: str = "", menu: bool = false }
 
-/// What can be done with a peer in its state, and whether more video sources are in a menu.
-priv fn peer_actions(s: State, p: proto.Peer) -> (Vec<Action>, bool) {
+/// What can be done with a peer in its state. Allowing and connecting stand out; the rest are
+/// quieter, and every kind of video is in one menu.
+priv fn peer_actions(s: State, p: proto.Peer) -> Vec<Action> {
     let id = p.id.clone()
     let list: Vec<Action> = []
-    let more_too = false
     match p.state {
         .Incoming => {
             list.push(Action { key: "allow", label: "Allow", primary: true, msg: .Cmd { command: .AcceptPeer { peer: id.clone() } } })
@@ -141,7 +151,7 @@ priv fn peer_actions(s: State, p: proto.Peer) -> (Vec<Action>, bool) {
             if proto.shares_sound(s.engine.mixer, id) {
                 list.push(Action { key: "unshare", label: "Stop sound", msg: .Cmd { command: .ShareSound { peer: id.clone(), on: false } }, tip: "Stop sending sound to ${p.name} and mute its sound here" })
             } else {
-                list.push(Action { key: "share", label: "Share sound", primary: true, msg: .Cmd { command: .ShareSound { peer: id.clone(), on: true } }, tip: "Send this computer's sound to ${p.name} and play its sound here" })
+                list.push(Action { key: "share", label: "Share sound", msg: .Cmd { command: .ShareSound { peer: id.clone(), on: true } }, tip: "Send this computer's sound to ${p.name} and play its sound here" })
             }
             // Sound it sends that no input plays yet.
             for st in p.incoming {
@@ -156,24 +166,8 @@ priv fn peer_actions(s: State, p: proto.Peer) -> (Vec<Action>, bool) {
             for x in video.sending { if x.peer == id { sent = .Some(x.id) } }
             if sent is .Some(vid) {
                 list.push(Action { key: "stopv", label: "Stop video", msg: .Cmd { command: .StopVideo { id: vid } } })
-            } else {
-                let shown: u64 = 0
-                let screen = false
-                let camera = false
-                for x in video.sources {
-                    if x.kind == .Screen && !screen {
-                        screen = true
-                        shown += 1
-                        list.push(Action { key: "screen", label: "Share screen", msg: .Cmd { command: .StartVideo { source: x.key.clone(), peer: id.clone(), with_audio: true } } })
-                    }
-                    if x.kind == .Camera && !camera {
-                        camera = true
-                        shown += 1
-                        list.push(Action { key: "camera", label: "Share camera", msg: .Cmd { command: .StartVideo { source: x.key.clone(), peer: id.clone(), with_audio: false } } })
-                    }
-                }
-                // Windows, and other screens and cameras, are in a menu.
-                more_too = video.sources.len() > shown
+            } else if !video.sources.is_empty() {
+                list.push(Action { key: "video", label: "Share video", msg: .CloseMenu, menu: true, tip: "Send a screen, a window or a camera to ${p.name}" })
             }
         }
         .Available | .Offline | .Lost { .. } | .Refused { .. } => if !p.paired || !(p.state is .Offline) {
@@ -181,59 +175,57 @@ priv fn peer_actions(s: State, p: proto.Peer) -> (Vec<Action>, bool) {
         }
         _ => {}
     }
-    (list, more_too)
+    list
 }
 
+/// How wide `a` is drawn.
+priv fn action_w(mut v: ui.View<Msg>, a: Action) -> f32 { button_w(mut v, a.label, a.primary) + if a.menu { 16.0 } else { 0.0 } }
+
 /// How wide the buttons are side by side; 0 when there are none.
-priv fn buttons_w(mut v: ui.View<Msg>, list: [Action], more_too: bool) -> f32 {
+priv fn buttons_w(mut v: ui.View<Msg>, list: [Action]) -> f32 {
     let w: f32 = 0.0
-    for a in list { w += button_w(mut v, a.label, a.primary) + 6.0 }
-    if more_too { w += button_w(mut v, "More ▾", false) + 6.0 }
+    for a in list { w += action_w(mut v, a) + 6.0 }
     std.f32.max(w - 6.0, 0.0)
 }
 
 /// The buttons in one line.
-priv fn button_line(mut v: ui.View<Msg>, key: str, list: [Action], more_too: bool, peer: str, t: Theme) {
+priv fn button_line(mut v: ui.View<Msg>, key: str, list: [Action], peer: str, t: Theme) {
     v.row(key, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
-        for a in list { action_button(mut v, a, t) }
-        if more_too { more(mut v, peer, t) }
+        for a in list { action_button(mut v, a, peer, t) }
     }
 }
 
 /// The buttons in as many lines as they need under the name.
-priv fn button_lines(mut v: ui.View<Msg>, list: [Action], more_too: bool, peer: str, t: Theme) {
+priv fn button_lines(mut v: ui.View<Msg>, list: [Action], peer: str, t: Theme) {
     let lines: Vec<Vec<u64>> = [[]]
     let used: f32 = 0.0
     for i in 0..list.len() {
-        let w = button_w(mut v, list[i].label, list[i].primary)
+        let w = action_w(mut v, list[i])
         if used > 0.0 && used + 6.0 + w > UNDER_W { lines.push([]); used = 0.0 }
         used += (if used > 0.0 { 6.0 } else { 0.0 }) + w
         let last = lines.len() - 1
         lines[last].push(i)
     }
-    let more_w = button_w(mut v, "More ▾", false)
-    let more_line = if used > 0.0 && used + 6.0 + more_w > UNDER_W { lines.len() } else { lines.len() - 1 }
-    if more_too && more_line == lines.len() { lines.push([]) }
     v.col("lines", ui.Box { gap: 6.0 }) { mut v =>
         for l in 0..lines.len() {
             v.row_ix(l, ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                for i in lines[l] { action_button(mut v, list[i], t) }
-                if more_too && l == more_line { more(mut v, peer, t) }
+                for i in lines[l] { action_button(mut v, list[i], peer, t) }
             }
         }
     }
 }
 
-priv fn action_button(mut v: ui.View<Msg>, a: Action, t: Theme) {
-    if a.primary { primary_button(mut v, a.key, a.label, t, a.msg.clone()) } else { button(mut v, a.key, a.label, t, a.msg.clone()) }
+priv fn action_button(mut v: ui.View<Msg>, a: Action, peer: str, t: Theme) {
+    if a.menu { video_menu(mut v, a, peer, t) }
+    else if a.primary { primary_button(mut v, a.key, a.label, t, a.msg.clone()) } else { button(mut v, a.key, a.label, t, a.msg.clone()) }
     if !a.tip.is_empty() { hover_tip(mut v, a.tip) }
 }
 
-priv fn more(mut v: ui.View<Msg>, peer: str, t: Theme) {
-    let f = ui.Font.aligned(T_LABEL, ui.FACE_REGULAR, .Center)
-    let st = v.style(ui.Style { radius: 7.0, bg: .Some(t.raised), hover_bg: .Some(t.card_hover) })
-    v.row("more", ui.Box { w: .Fixed(v.measure_text("More ▾", f) + 28.0), h: .Fixed(BUTTON_H), align: .Center, justify: .Center, style: st }) { mut v =>
-        say(mut v, "text", "More ▾", T_LABEL, ui.FACE_REGULAR, t.text)
+/// "Share video" with a chevron: the screens, windows and cameras there are to send.
+priv fn video_menu(mut v: ui.View<Msg>, a: Action, peer: str, t: Theme) {
+    v.row(a.key, ui.Box { w: .Fixed(action_w(mut v, a)), h: .Fixed(BUTTON_H), align: .Center, justify: .Center, gap: 6.0, style: v.style(ui.Style { radius: 7.0, ..opener_style(t) }) }) { mut v =>
+        say(mut v, "text", a.label, T_LABEL, ui.FACE_REGULAR, t.text)
+        icon(mut v, "more", .Down, 10.0, t.muted)
     }
     v.on_input({ move e =>
         match e.kind {
@@ -269,22 +261,25 @@ priv fn has_media(s: State, p: proto.Peer) -> bool {
     false
 }
 
-/// Video going either way, and streams that can be opened again.
+/// Video going either way, and streams that can be opened again: a quiet list under a line,
+/// each with what it is and what can be done with it at the right.
 priv fn media(s: State, p: proto.Peer, mut v: ui.View<Msg>) {
     let t = s.theme
     let video = s.engine.video
-    v.col("media", ui.Box { gap: 2.0 }) { mut v =>
+    v.col("media", ui.Box {}) { mut v =>
+        rule(mut v, "rule", t)
+        v.rect("gap", ui.Box { h: .Fixed(6.0) })
         let sound = sound_text(s.engine.mixer, p)
-        if !sound.is_empty() { v.row("sound", ui.Box {}) { mut v => say_fit(mut v, "line", sound, UNDER_W, T_SMALL, ui.FACE_REGULAR, t.muted) } }
+        if !sound.is_empty() { media_line(mut v, "sound", .Speaker, sound, t.muted, t) { mut v => } }
         for i in 0..video.sending.len() {
             let x = video.sending[i]
             if x.peer != p.id { continue }
             let what = "Video"
             for src in video.sources { if src.key == x.source { what = src.name.clone() } }
-            v.row_ix(i, ui.Box {}) { mut v =>
-                say_fit(mut v, "line", sending_short(x, what), UNDER_W, T_SMALL, ui.FACE_REGULAR, if x.status is .Error { .. } { t.bad } else { t.muted })
-                hover_tip(mut v, sending_text(x, what))
+            v.col_at("out", i, ui.Box {}) { mut v =>
+                media_line(mut v, "line", .Computer, sending_short(x, what), if x.status is .Error { .. } { t.bad } else { t.muted }, t) { mut v => }
             }
+            hover_tip(mut v, sending_text(x, what))
         }
         for i in 0..p.incoming.len() {
             let inc = p.incoming[i]
@@ -292,21 +287,32 @@ priv fn media(s: State, p: proto.Peer, mut v: ui.View<Msg>) {
             let label = if inc.name.is_empty() { "Video" } else { inc.name.clone() }
             let shown: Option<proto.VideoReceive> = .None
             for r in video.receiving { if r.peer == p.id && r.stream == inc.id { shown = .Some(r.clone()) } }
-            v.row_at("in", i, ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.col_at("in", i, ui.Box {}) { mut v =>
                 if shown is .Some(r) {
-                    say_fit(mut v, "line", "Showing ${label}", UNDER_W - (if video.camera_supported { 90.0 } else { 0.0 }), T_SMALL, ui.FACE_REGULAR, t.muted)
-                    hover_tip(mut v, receiving_text(r, label))
-                    if video.camera_supported {
-                        v.space()
-                        chip(mut v, "camera", "Camera", r.as_camera, 80.0, t, .Cmd { command: .SetVideoCamera { peer: p.id.clone(), stream: inc.id, on: !r.as_camera } })
-                        hover_tip(mut v, if r.as_camera { "Apps such as OBS and Discord see this as the webcam Relay Camera. Click to stop." } else { "Offer it to apps such as OBS and Discord as the webcam Relay Camera" })
+                    media_line(mut v, "line", .Computer, "Showing ${label}", t.muted, t) { mut v =>
+                        if video.camera_supported {
+                            say(mut v, "webcam", "Webcam", T_SMALL, ui.FACE_REGULAR, if r.as_camera { t.text } else { t.muted })
+                            toggle(mut v, "camera", "Offer it as a webcam", r.as_camera, t, .Cmd { command: .SetVideoCamera { peer: p.id.clone(), stream: inc.id, on: !r.as_camera } })
+                            hover_tip(mut v, if r.as_camera { "Apps such as OBS and Discord see this as the webcam Relay Camera. Click to stop." } else { "Offer it to apps such as OBS and Discord as the webcam Relay Camera" })
+                        }
                     }
+                    hover_tip(mut v, receiving_text(r, label))
                 } else {
-                    say_fit(mut v, "line", "${label} available", UNDER_W - 90.0, T_SMALL, ui.FACE_REGULAR, t.muted)
-                    v.space()
-                    button(mut v, "watch", "Watch", t, .Cmd { command: .WatchVideo { peer: p.id.clone(), stream: inc.id } })
+                    media_line(mut v, "line", .Computer, "${label} available", t.muted, t) { mut v =>
+                        chip(mut v, "watch", "Watch", false, 0.0, t, .Cmd { command: .WatchVideo { peer: p.id.clone(), stream: inc.id } })
+                    }
                 }
             }
         }
+    }
+}
+
+/// One line of what goes between the computers: its icon and words, then `end` at the right.
+priv fn media_line(mut v: ui.View<Msg>, key: str, kind: Icon, text: str, color: ui.Color, t: Theme, end: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+        icon(mut v, "icon", kind, 13.0, t.faint)
+        say_fit(mut v, "text", text, UNDER_W - 150.0, T_SMALL, ui.FACE_REGULAR, color)
+        v.space()
+        end(mut v)
     }
 }
