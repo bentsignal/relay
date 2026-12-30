@@ -24,7 +24,9 @@ This repository is public. Keep names, machine paths and keys out of it.
 ## What must stay true
 
 - Sound never glitches. Nothing slow runs on the mixer thread: what it needs comes through the pipes and clock
-  bridges in `mixer`.
+  bridges in `mixer`. Every thread that moves sound is realtime (`mixer.Pacer.promote`, `win.sound_thread`:
+  MMCSS "Pro Audio", a Mac's time-constraint policy), the engine's class is high, and chores and video give
+  that back (`engine/pacer.blood`). `relayctl status` counts gaps in the sound; they stay at zero.
 - Closing the window never cuts the sound: the engine owns all audio, network and video, and the window is a
   remote control for it.
 - Settings from older versions keep loading: new fields have defaults, old ones keep their meaning, and a field
