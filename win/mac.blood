@@ -154,6 +154,8 @@ pub fn mac_failure(s: Stream) -> u32 { s.on_mac.failure() }
 
 pub fn mac_frames(s: Stream) -> u64 { s.on_mac.frames() }
 
+pub fn mac_gaps(s: Stream) -> u64 needs { Os } { s.on_mac.gaps() }
+
 pub fn mac_close(move s: Stream) needs { Os } {
     let Stream { on_mac, .. } = s
     mac.Stream.close(move on_mac)

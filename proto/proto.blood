@@ -391,6 +391,8 @@ pub struct EngineHealth {
     pub block_ms: f32 = 0.0
     pub overruns: u32 = 0
     pub uptime_s: u64 = 0
+    /// Gaps in the sound of every input and output, each counted since it started (`Level.gaps`).
+    pub gaps: u64 = 0
 }
 
 @derive(Eq, std.Json)
@@ -428,6 +430,8 @@ pub struct Level {
     pub gate_db: f32 = 0.0
     pub comp_db: f32 = 0.0
     pub limit_db: f32 = 0.0
+    /// Gaps in its sound since it started: the device or the network skipped, or Relay was late.
+    pub gaps: u32 = 0
 }
 
 /// One strip's or bus's level.

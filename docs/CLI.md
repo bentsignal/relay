@@ -51,8 +51,14 @@ relayctl version
 ```
 
 `meters` prints, for each input and output, the highest `peak_dbfs` and `rms_dbfs` per channel over those
-seconds (-120 is silence), how many dB the dynamics took off at most (`reduction_db`), and whether it is
-muted.
+seconds (-120 is silence), how many dB the dynamics took off at most (`reduction_db`), whether it is
+muted, and `gaps`: how often its sound skipped since it started.
+
+**Did the sound glitch?** `status` counts the gaps of every input and output on its first line, beside the
+mixer's late blocks, and each connected computer's line has the gaps in the sound it sends here (packets
+lost or too late). A gap is a device that skipped (Windows or macOS said so), sound that ran out or
+overflowed between a device and the mixer, or a network packet that never came in time. Each count starts
+again when its input or output does; compare two readings to see whether anything glitched in between.
 
 ## Inputs and outputs
 

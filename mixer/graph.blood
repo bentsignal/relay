@@ -154,10 +154,11 @@ priv fn cmd_close<D: ?Discard + Processor>(move c: MixerCmd<D>) {
     }
 }
 
-priv const METER_FIELDS: u64 = 9
+priv const METER_FIELDS: u64 = 10
 
 /// Meter values shared between the audio thread and readers: per slot, peak and RMS of each
-/// channel, the gain reduction, the peak coming in and each dynamics stage's reduction, as `f32` bits.
+/// channel, the gain reduction, the peak coming in and each dynamics stage's reduction, as `f32` bits;
+/// and the gaps in its sound so far (`PipeShared.gaps`), as a count.
 pub struct MeterBank {
     priv strips: Vec<std.sync.Atomic<u32>>
     priv buses: Vec<std.sync.Atomic<u32>>
@@ -203,7 +204,7 @@ priv fn inside(fx: EffectsRt, input: f32) -> Inside {
     Inside { input, gate, comp, limit }
 }
 
-priv fn publish(arr: [std.sync.Atomic<u32>], slot: u64, r: dsp.MeterReading, reduction: f32, x: Inside) {
+priv fn publish(arr: [std.sync.Atomic<u32>], slot: u64, r: dsp.MeterReading, reduction: f32, x: Inside, gaps: u32) {
     let base = slot * METER_FIELDS
     atomic_max_f32(arr[base], r.peak_l)
     atomic_max_f32(arr[base + 1], r.peak_r)
@@ -217,6 +218,7 @@ priv fn publish(arr: [std.sync.Atomic<u32>], slot: u64, r: dsp.MeterReading, red
     arr[base + 6].store(std.f32.to_bits(x.gate), .Relaxed)
     arr[base + 7].store(std.f32.to_bits(x.comp), .Relaxed)
     arr[base + 8].store(std.f32.to_bits(x.limit), .Relaxed)
+    arr[base + 9].store(gaps, .Relaxed)
 }
 
 /// Reads a slot's level; the peaks reset so each read sees the peak since the last one.
@@ -232,6 +234,7 @@ priv fn read_level(arr: [std.sync.Atomic<u32>], slot: u64) -> proto.Level {
         gate_db: std.f32.from_bits(arr[base + 6].load(.Relaxed))
         comp_db: std.f32.from_bits(arr[base + 7].load(.Relaxed))
         limit_db: std.f32.from_bits(arr[base + 8].load(.Relaxed))
+        gaps: arr[base + 9].load(.Relaxed)
     }
 }
 
@@ -242,6 +245,16 @@ priv fn clear_level(arr: [std.sync.Atomic<u32>], slot: u64) {
 pub fn MeterBank.strip(m: MeterBank, slot: u64) -> proto.Level { read_level(m.strips.view_of(), slot) }
 
 pub fn MeterBank.bus(m: MeterBank, slot: u64) -> proto.Level { read_level(m.buses.view_of(), slot) }
+
+/// The gaps of every strip and bus, each counted since it started, without resetting any peak.
+pub fn MeterBank.gaps(m: MeterBank) -> u64 {
+    let strips: [std.sync.Atomic<u32>] = m.strips.view_of()
+    let buses: [std.sync.Atomic<u32>] = m.buses.view_of()
+    let n: u64 = 0
+    for i in 0..MAX_STRIPS { n += strips[i * METER_FIELDS + 9].load(.Relaxed).to_u64() }
+    for i in 0..MAX_BUSES { n += buses[i * METER_FIELDS + 9].load(.Relaxed).to_u64() }
+    n
+}
 
 /// The audio-thread side. Run `process` once per `BLOCK` frames.
 pub linear struct Graph<D> {
@@ -504,7 +517,8 @@ priv fn run_strip<D: ?Discard + std.Storable + Processor>(mut s: StripRt<D>, met
     let reduction = s.fx.reduction_db()
     let x = inside(s.fx, input)
     let slot = s.slot
-    std.sync.Shared.with(meters) { m => publish(m.strips.view_of(), slot, reading, reduction, x) }
+    let gaps = s.source.gaps()
+    std.sync.Shared.with(meters) { m => publish(m.strips.view_of(), slot, reading, reduction, x, gaps) }
     let silent = s.mute && s.g_mute.current() == 0.0
     s.g_mute.apply(if s.mute { 0.0 } else { 1.0 }, mut s.l, mut s.r)
     if silent { 0 } else { s.routes }
@@ -527,7 +541,8 @@ priv fn run_bus(mut b: BusRt, meters: std.sync.Shared<MeterBank>) {
     let reduction = b.fx.reduction_db()
     let x = inside(b.fx, input)
     let slot = b.slot
-    std.sync.Shared.with(meters) { m => publish(m.buses.view_of(), slot, reading, reduction, x) }
+    let gaps = b.sink.gaps()
+    std.sync.Shared.with(meters) { m => publish(m.buses.view_of(), slot, reading, reduction, x, gaps) }
     b.sink.write(b.l, b.r)
 }
 

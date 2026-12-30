@@ -9,8 +9,28 @@ pub linear enum Source {
     Bridge(InputBridge)
     /// A constant level on both channels, for tests and calibration.
     Constant(f32)
-    /// A sound played once: interleaved stereo at the mixer's rate, and how far it has got.
-    Clip { data: Vec<f32>, at: u64 }
+    /// A sound played once.
+    Clip(ClipPlay)
+}
+
+/// Interleaved stereo at the mixer's rate, and how far it has got.
+pub struct ClipPlay { priv data: Vec<f32>, priv at: u64 = 0 }
+
+/// Copies the next frames into both channels, silence past the end; false once it has ended.
+priv fn ClipPlay.read(mut c: ClipPlay, mut left: [f32], mut right: [f32]) -> bool {
+    let data: [f32] = c.data.view_of()
+    let frames = data.len() / 2
+    let at = c.at
+    let n = std.num.min(left.len(), right.len())
+    let got = std.num.min(n, frames - std.num.min(at, frames))
+    for i in 0..got {
+        left[i] = data[(at + i) * 2]
+        right[i] = data[(at + i) * 2 + 1]
+    }
+    for i in got..left.len() { left[i] = 0.0 }
+    for i in got..right.len() { right[i] = 0.0 }
+    c.at = at + got
+    got > 0
 }
 
 /// Fills both channels completely. Returns false if nothing real was delivered.
@@ -33,19 +53,20 @@ pub fn Source.read(mut s: Source, mut left: [f32], mut right: [f32]) -> bool {
             for x in mut right { x = v }
             true
         }
-        .Clip { data, at } => {
-            let frames = data.len() / 2
-            let n = std.num.min(left.len(), right.len())
-            let got = std.num.min(n, frames - std.num.min(at, frames))
-            for i in 0..got {
-                left[i] = data[(at + i) * 2]
-                right[i] = data[(at + i) * 2 + 1]
-            }
-            for i in got..left.len() { left[i] = 0.0 }
-            for i in got..right.len() { right[i] = 0.0 }
-            s = .Clip { data, at: at + got }
-            got > 0
+        .Clip(c) => {
+            // Read in place: the clip may be a minute long, and is never copied.
+            let ok = c.read(mut left, mut right)
+            s = .Clip(move c)
+            ok
         }
+    }
+}
+
+/// Gaps in what the source delivered (`PipeShared.gaps`); 0 for sources without a pipe.
+pub fn Source.gaps(s: Source) -> u32 {
+    match s {
+        .Bridge(b) => b.gaps()
+        _ => 0
     }
 }
 
@@ -55,7 +76,7 @@ pub fn Source.close(move s: Source) {
         .Silence => {}
         .Bridge(b) => b.close()
         .Constant(_) => {}
-        .Clip { .. } => {}
+        .Clip(_) => {}
     }
 }
 
@@ -81,6 +102,15 @@ pub fn Sink.write(mut s: Sink, left: [f32], right: [f32]) {
             let _ = w.write_planar(left, right)
             s = .Direct(move w)
         }
+    }
+}
+
+/// Gaps in what the sink passed on (`PipeShared.gaps`); 0 for `Discard`.
+pub fn Sink.gaps(s: Sink) -> u32 {
+    match s {
+        .Bridge(b) => b.gaps()
+        .Direct(w) => w.with { p => p.gaps() }
+        .Discard => 0
     }
 }
 
@@ -191,7 +221,7 @@ pub fn Sink.direct(move w: PipeWriter) -> Sink { .Direct(move w) }
 pub fn Source.silence() -> Source { .Silence }
 
 /// A source that plays `data`, interleaved stereo at the mixer's rate, once.
-pub fn Source.clip(move data: Vec<f32>) -> Source { .Clip { data, at: 0 } }
+pub fn Source.clip(move data: Vec<f32>) -> Source { .Clip(ClipPlay { data }) }
 
 /// A sink that drops everything.
 pub fn Sink.discard() -> Sink { .Discard }

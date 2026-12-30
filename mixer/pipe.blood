@@ -12,6 +12,9 @@ pub struct PipeShared {
     priv capacity: u32
     priv underruns: std.sync.Atomic<u32>
     priv overruns: std.sync.Atomic<u32>
+    /// Sound lost on the far side before it reached the pipe, as the end there counts it: a device
+    /// that skipped, a network packet that never came.
+    priv lost: std.sync.Atomic<u32>
     /// Smallest fill observed right after a read since the last `take_min_fill`.
     priv min_fill: std.sync.Atomic<u32>
     /// Frames that must be buffered before reading starts (or restarts after an underrun).
@@ -31,6 +34,14 @@ pub struct PipeShared {
 pub fn PipeShared.underruns(p: PipeShared) -> u32 { p.underruns.load(.Relaxed) }
 
 pub fn PipeShared.overruns(p: PipeShared) -> u32 { p.overruns.load(.Relaxed) }
+
+/// Counts `n` gaps the far end saw before the sound reached the pipe.
+pub fn PipeShared.note_lost(p: PipeShared, n: u32) { if n > 0 { let _ = p.lost.fetch_add(n, .Relaxed) } }
+
+/// Every gap in the sound through this pipe: underruns, overruns and what was lost before it.
+pub fn PipeShared.gaps(p: PipeShared) -> u32 {
+    p.underruns.load(.Relaxed).wrapping_add(p.overruns.load(.Relaxed)).wrapping_add(p.lost.load(.Relaxed))
+}
 
 pub fn PipeShared.capacity(p: PipeShared) -> u32 { p.capacity }
 
@@ -74,6 +85,7 @@ pub fn pipe(rate: u32, capacity_frames: u64) -> (PipeWriter, PipeReader) {
         capacity: capacity_frames.to_u32()
         underruns: std.sync.Atomic.new(0u32)
         overruns: std.sync.Atomic.new(0u32)
+        lost: std.sync.Atomic.new(0u32)
         min_fill: std.sync.Atomic.new(std.u32.MAX)
         prime_frames: std.sync.Atomic.new(std.num.max(rate / 200, 64))
         max_read: std.sync.Atomic.new(0u32)

@@ -340,9 +340,10 @@ pub fn Stream.invalidated(s: Stream) -> bool {
 /// Frames moved so far.
 pub fn Stream.frames(s: Stream) -> u64 { if std.os.target() is .MacOs { mac_frames(s) } else { s.moved.load(.Relaxed) } }
 
-/// Times Windows says a capture skipped some sound. A render stream's shortfalls are counted where
-/// it reads from: `Ring.underruns`, or the engine's own `fill`.
-pub fn Stream.gaps(s: Stream) -> u64 { s.gaps.load(.Relaxed) }
+/// Grows when the device skipped: Windows says a capture lost some sound (a Mac counts the frames it
+/// lost or missed). A render stream's shortfalls are counted where it reads from: `Ring.underruns`,
+/// or the engine's own `fill`.
+pub fn Stream.gaps(s: Stream) -> u64 needs { Os } { if std.os.target() is .MacOs { mac_gaps(s) } else { s.gaps.load(.Relaxed) } }
 
 /// Frees the stream once `pump` has returned.
 pub fn Stream.close(move s: Stream) needs { Os, std.Unsafe } {

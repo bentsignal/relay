@@ -18,12 +18,14 @@ exits with 0 when it worked, 1 when it failed, 2 when the command was wrong, 3 w
 "
 
 priv const READ: str = "Reading:
-  relayctl status                     a summary of everything
+  relayctl status                     a summary of everything, with gaps in the sound since each
+                                      input and output started (none means nothing glitched)
   relayctl state                      the engine's whole state, as JSON
   relayctl inputs [--json]            the inputs; outputs [--json] the outputs
   relayctl devices [--json]           sound devices and programs that inputs and outputs can use
   relayctl meters [--seconds N]       levels for N seconds (1), as JSON: peak and RMS in dBFS per
-                                      channel (-120 is silence), and how much the dynamics reduce
+                                      channel (-120 is silence), how much the dynamics reduce,
+                                      and the gaps in each one's sound so far
 "
 
 priv const INPUTS: str = "Inputs:

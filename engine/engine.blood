@@ -865,7 +865,7 @@ pub fn Engine.state(e: Engine) -> proto.EngineState needs { video.Os } {
     network.enabled = e.cfg.network_enabled
     let virt = if e.installing { proto.VirtualAudioState.Installing } else { virt_state(e.virt) }
     let m = e.graph.meters()
-    let late = std.sync.Shared.with(m) { b => b.late_cycles.load(.Relaxed) }
+    let (late, gaps) = std.sync.Shared.with(m) { b => (b.late_cycles.load(.Relaxed), b.gaps()) }
     std.sync.Shared.release(move m)
     let mx = e.cfg.mixer.clone()
     for s in mut mx.strips {
@@ -888,6 +888,7 @@ pub fn Engine.state(e: Engine) -> proto.EngineState needs { video.Os } {
             block_ms: mixer.BLOCK.to_f32() / 48.0
             overruns: late
             uptime_s: (now_ns() - e.started) / 1_000_000_000
+            gaps
         }
         mic_setup: e.tuner.mic.clone()
         levels: e.tuner.levels.clone()

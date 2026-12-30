@@ -28,8 +28,10 @@ pub fn stream_worker(jobs: std.sync.Channel<Job>) needs { win.Os, std.Unsafe, co
         match move job {
             .Record { port, writer } => {
                 let clean = MaybeClean {}
+                let skips = SkipCount {}
                 std.sync.Shared.with(port) { p =>
                     p.stream.record_with { x =>
+                        skips.pass_on(p.stream.gaps()) { n => writer.with { s => s.note_lost(n) } }
                         clean.pass(x, p.denoise.load(.Relaxed)) { y => { let _ = writer.write_interleaved(y) } }
                     }
                 }
@@ -38,8 +40,10 @@ pub fn stream_worker(jobs: std.sync.Channel<Job>) needs { win.Os, std.Unsafe, co
                 finish(move port)
             }
             .Play { port, reader } => {
+                let skips = SkipCount {}
                 std.sync.Shared.with(port) { p =>
                     p.stream.play_with { out, least =>
+                        skips.pass_on(p.stream.gaps()) { n => reader.with { s => s.note_lost(n) } }
                         // Only what the device needs now: the rest waits in the pipe, where the bridge
                         // sees it and keeps the delay steady.
                         let n = std.num.min(least, out.len() / 2)
@@ -51,6 +55,17 @@ pub fn stream_worker(jobs: std.sync.Channel<Job>) needs { win.Os, std.Unsafe, co
                 finish(move port)
             }
         }
+    }
+}
+
+/// Counts each time a device's own count of skips grows as one gap in the pipe, whether the device
+/// counts events (Windows) or frames (a Mac).
+priv struct SkipCount { seen: u64 = 0 }
+
+priv fn SkipCount.pass_on(mut c: SkipCount, now: u64, note: u32 -> ()) {
+    if now != c.seen {
+        c.seen = now
+        note(1)
     }
 }
 

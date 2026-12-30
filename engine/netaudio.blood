@@ -57,6 +57,8 @@ priv linear struct Receiver {
     priv writer: mixer.PipeWriter
     priv dec: codec.OpusDecoder
     priv next_seq: Option<u32> = .None
+    /// Packets made up for (lost) or dropped (too late), each a gap in the sound.
+    priv gaps: u32 = 0
 }
 
 pub fn net_audio_task(svc: net.Service, jobs: std.sync.Channel<NetAudioJob>, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock, mixer.Pacer, codec.Native, video.Os, std.Log } {
@@ -64,6 +66,7 @@ pub fn net_audio_task(svc: net.Service, jobs: std.sync.Channel<NetAudioJob>, sto
     let pcm = Vec.filled(codec.MAX_FRAME * 2, 0.0f32)
     let packet = Vec.filled(codec.MAX_PACKET, 0u8)
     let next = mixer.Pacer.now_ns()
+    let ticks: u64 = 0
     while !stop.load(.Relaxed) {
         loop {
             let got: Result<NetAudioJob, std.sync.TryRecvError> = jobs.try_recv()
@@ -79,6 +82,8 @@ pub fn net_audio_task(svc: net.Service, jobs: std.sync.Channel<NetAudioJob>, sto
         }
         for i in 0..m.senders.len_linear() { send(svc, mut m.senders[i], mut pcm, mut packet) }
         move_video(svc, m)
+        ticks += 1
+        if ticks % 250 == 0 { report_playback(svc, m.receivers.view_linear()) }
         next += 1_000_000
         let now = mixer.Pacer.now_ns()
         if next < now { next = now } else { mixer.Pacer.sleep_until(next) }
@@ -234,17 +239,46 @@ priv fn send(svc: net.Service, mut s: Sender, mut pcm: Vec<f32>, mut packet: Vec
 priv fn receive(mut r: Receiver, f: net.AudioFrame, mut pcm: Vec<f32>) needs { codec.Native } {
     match r.next_seq {
         .Some(expected) => match lost_before(expected, f.seq) {
-            .Some(lost) => for _ in 0..lost {
-                let n = try { r.dec.decode_lost(mut pcm[0..NET_FRAME * 2])? } catch { _ => 0 }
-                if n > 0 { let _ = r.writer.write_interleaved(pcm[0..n * 2]) }
+            .Some(lost) => {
+                if lost > 0 { note_gap(mut r) }
+                for _ in 0..lost {
+                    let n = try { r.dec.decode_lost(mut pcm[0..NET_FRAME * 2])? } catch { _ => 0 }
+                    if n > 0 { let _ = r.writer.write_interleaved(pcm[0..n * 2]) }
+                }
             }
-            .None => return
+            .None => {
+                note_gap(mut r)
+                return
+            }
         }
         .None => {}
     }
     r.next_seq = .Some(f.seq + 1)
     let n = try { r.dec.decode(f.payload.view_of(), mut pcm.view_of_mut())? } catch { _ => 0 }
     if n > 0 { let _ = r.writer.write_interleaved(pcm[0..n * 2]) }
+}
+
+priv fn note_gap(mut r: Receiver) {
+    r.gaps += 1
+    r.writer.with { p => p.note_lost(1) }
+}
+
+/// Tells the link figures how much of each peer's sound waits to be played, and its gaps.
+priv fn report_playback(svc: net.Service, receivers: [Receiver]) {
+    let done: Vec<str> = []
+    for r in receivers {
+        if done.contains(r.peer) { continue }
+        done.push(r.peer.clone())
+        let frames: u64 = 0
+        let gaps: u32 = 0
+        for x in receivers {
+            if x.peer == r.peer {
+                frames = std.num.max(frames, x.writer.fill_frames())
+                gaps += x.gaps
+            }
+        }
+        svc.set_playback(r.peer, frames.to_f32() / 48.0, gaps)
+    }
 }
 
 /// How many lost packets to make up for before packet `seq` when `expected` was next, or `.None`

@@ -147,6 +147,9 @@ pub fn InputBridge.new(move reader: PipeReader, tuning: BridgeTuning) -> InputBr
 /// Another handle on the pipe's shared state. Release it with `std.sync.Shared.release`.
 pub fn InputBridge.state(b: InputBridge) -> std.sync.Shared<PipeShared> { b.reader.state() }
 
+/// Gaps in the sound through the bridge's pipe (`PipeShared.gaps`).
+pub fn InputBridge.gaps(b: InputBridge) -> u32 { b.reader.with { p => p.gaps() } }
+
 /// Closes the pipe's reading end.
 pub fn InputBridge.close(move b: InputBridge) {
     let InputBridge { reader, .. } = b
@@ -222,6 +225,9 @@ pub fn OutputBridge.new(move writer: PipeWriter, tuning: BridgeTuning) -> Output
 
 /// Another handle on the pipe's shared state. Release it with `std.sync.Shared.release`.
 pub fn OutputBridge.state(b: OutputBridge) -> std.sync.Shared<PipeShared> { b.writer.state() }
+
+/// Gaps in the sound through the bridge's pipe (`PipeShared.gaps`).
+pub fn OutputBridge.gaps(b: OutputBridge) -> u32 { b.writer.with { p => p.gaps() } }
 
 /// Closes the pipe's writing end, which marks it inactive.
 pub fn OutputBridge.close(move b: OutputBridge) {

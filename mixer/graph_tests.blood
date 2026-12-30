@@ -186,10 +186,14 @@ test "a running graph does not allocate" {
     assert h.send_or_drop(.AddBus(BusRt.new(0, move sink, 0.0, false, EffectsRt.new(effects))))
     assert h.send_or_drop(.AddStrip(StripRt.new(0, .Bridge(InputBridge.new(move r, BridgeTuning.device())), 0.0, false, 1, EffectsRt.new(effects), .None)))
     assert h.send_or_drop(.AddStrip(strip(1, 0.3, 1)))
+    // A minute's clip, as `relayctl play` and the mic setup play: read in place, never copied.
+    assert h.send_or_drop(.AddStrip(StripRt.new(2, Source.clip(Vec.filled(48000 * 60 * 2, 0.1f32)), 0.0, false, 1, EffectsRt.new(effects), .None)))
     // Let the commands land and the queues warm up first.
     g.process()
     let tone: Vec<f32> = Vec.filled(882, 0.1)
     let drain: Vec<f32> = Vec.filled(BLOCK * 2, 0.0)
+    let allocs = std.perf.heap_allocs()
+    let copies = std.perf.buffer_copies()
     for i in 0..50u64 {
         let _ = w.write_interleaved(tone)
         run_cycles(mut g, 4)
@@ -198,6 +202,8 @@ test "a running graph does not allocate" {
         let _ = out.read_interleaved(mut drain)
         let _ = out.read_interleaved(mut drain)
     }
+    assert std.perf.heap_allocs() == allocs
+    assert std.perf.buffer_copies() == copies
     assert h.bus_level(0).peak_l > 0.0
     w.close()
     out.close()

@@ -123,6 +123,11 @@ pub fn network_lines(e: proto.EngineState) -> Vec<str> {
     if n.firewall_blocked { out.push("  Windows Firewall is blocking Relay (relayctl network fix-firewall)") }
     for p in n.peers {
         out.push("  ${p.id}  \"${p.name}\"  ${link_state_text(p.state)}${if p.paired { ", paired" } else { "" }}")
+        let live = match p.state { .Live => true, .Degraded { .. } => true, _ => false }
+        if live {
+            let st = p.stats
+            out.push("      rtt ${fixed1(st.rtt_ms)} ms, jitter ${fixed1(st.jitter_ms)} ms, loss ${fixed1(st.loss_pct)}%, buffer ${fixed1(st.buffer_ms)} ms, ${st.glitches} gaps in its sound")
+        }
         for s in p.incoming { out.push("      sends ${if s.kind == .Audio { "audio" } else { "video" }} stream ${s.id} \"${s.name}\"") }
     }
     if n.peers.is_empty() { out.push("  no other devices seen") }
@@ -180,7 +185,7 @@ pub fn update_lines(u: proto.Update) -> Vec<str> {
 pub fn status_lines(e: proto.EngineState) -> Vec<str> {
     let out: Vec<str> = []
     let h = e.engine
-    out.push("Relay ${e.version}, running for ${h.uptime_s} s, mixer at ${fixed1(h.cpu_pct)}% of a core, ${h.overruns} late blocks")
+    out.push("Relay ${e.version}, running for ${h.uptime_s} s, mixer at ${fixed1(h.cpu_pct)}% of a core, ${h.overruns} late blocks, ${h.gaps} gaps in the sound")
     out.push("Relay's audio devices: ${virtual_text(e.virtual_audio)}")
     out.push("Inputs (what Relay listens to):")
     for l in strip_lines(e) { out.push(l.clone()) }
@@ -208,7 +213,7 @@ pub fn device_lines(e: proto.EngineState) -> Vec<str> {
 // ---- Levels -----------------------------------------------------------------------------------------
 
 /// What `relayctl meters` gathers for one input or output.
-pub struct Gathered { pub id: u32, pub peak: [f32; 2] = [0.0, 0.0], pub power: [f64; 2] = [0.0, 0.0], pub reduction: f32 = 0.0, pub n: u64 = 0 }
+pub struct Gathered { pub id: u32, pub peak: [f32; 2] = [0.0, 0.0], pub power: [f64; 2] = [0.0, 0.0], pub reduction: f32 = 0.0, pub n: u64 = 0, pub gaps: u32 = 0 }
 
 /// Takes one set of levels into what is gathered: the highest peak, the mean power, the most reduction.
 pub fn gather(mut all: Vec<Gathered>, ms: [proto.Metered]) {
@@ -220,6 +225,7 @@ pub fn gather(mut all: Vec<Gathered>, ms: [proto.Metered]) {
         all[i].peak = [std.f32.max(all[i].peak[0], l.peak_l), std.f32.max(all[i].peak[1], l.peak_r)]
         all[i].power = [all[i].power[0] + (l.rms_l * l.rms_l).to_f64(), all[i].power[1] + (l.rms_r * l.rms_r).to_f64()]
         all[i].reduction = std.f32.max(all[i].reduction, l.reduction_db)
+        all[i].gaps = std.num.max(all[i].gaps, l.gaps)
         all[i].n += 1
     }
 }
@@ -230,7 +236,7 @@ pub fn dbfs(lin: f32) -> f32 {
     std.f32.max(std.f32.round(dsp.gain_to_db(lin) * 10.0) / 10.0, -120.0)
 }
 
-@derive(std.Json) pub struct LevelOut { pub id: u32, pub name: str, pub peak_dbfs: Vec<f32>, pub rms_dbfs: Vec<f32>, pub reduction_db: f32, pub muted: bool }
+@derive(std.Json) pub struct LevelOut { pub id: u32, pub name: str, pub peak_dbfs: Vec<f32>, pub rms_dbfs: Vec<f32>, pub reduction_db: f32, pub muted: bool, pub gaps: u32 = 0 }
 @derive(std.Json) pub struct MetersOut { pub seconds: f32, pub inputs: Vec<LevelOut> = [], pub outputs: Vec<LevelOut> = [] }
 
 priv fn level_out(g: [Gathered], id: u32, name: str, muted: bool) -> LevelOut {
@@ -238,7 +244,7 @@ priv fn level_out(g: [Gathered], id: u32, name: str, muted: bool) -> LevelOut {
         if x.id == id {
             let n = std.num.max(x.n, 1).to_f64()
             let rms = [std.f64.sqrt(x.power[0] / n).to_f32(), std.f64.sqrt(x.power[1] / n).to_f32()]
-            return LevelOut { id, name: name.clone(), peak_dbfs: [dbfs(x.peak[0]), dbfs(x.peak[1])], rms_dbfs: [dbfs(rms[0]), dbfs(rms[1])], reduction_db: std.f32.round(x.reduction * 10.0) / 10.0, muted }
+            return LevelOut { id, name: name.clone(), peak_dbfs: [dbfs(x.peak[0]), dbfs(x.peak[1])], rms_dbfs: [dbfs(rms[0]), dbfs(rms[1])], reduction_db: std.f32.round(x.reduction * 10.0) / 10.0, muted, gaps: x.gaps }
         }
     }
     LevelOut { id, name: name.clone(), peak_dbfs: [-120.0, -120.0], rms_dbfs: [-120.0, -120.0], reduction_db: 0.0, muted }
