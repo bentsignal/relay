@@ -171,3 +171,10 @@ test "two services on loopback pair and carry messages, audio and a large video 
         assert same
     }
 }
+
+test "only a LAN address counts for Local Network" {
+    assert !on_lan([])
+    assert !on_lan([std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), std.sys.Ipv4Addr.from_octets([169, 254, 3, 4]), std.sys.Ipv4Addr.from_octets([100, 68, 67, 50])])
+    assert on_lan([std.sys.Ipv4Addr.from_octets([100, 68, 67, 50]), std.sys.Ipv4Addr.from_octets([10, 0, 0, 152])])
+    assert on_lan([std.sys.Ipv4Addr.from_octets([192, 168, 1, 20])])
+}

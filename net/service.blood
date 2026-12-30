@@ -190,6 +190,17 @@ priv fn send_all(fd: std.os.Fd, move out: Vec<Packet>) -> bool needs { std.sys.N
     refused
 }
 
+/// Whether one of these addresses is on a LAN: not loopback, link-local or a carrier's (or
+/// Tailscale's) 100.64/10.
+pub fn on_lan(locals: Vec<std.sys.Ipv4Addr>) -> bool {
+    for ip in locals {
+        let o = ip.octets()
+        if o[0] == 127 || (o[0] == 169 && o[1] == 254) || (o[0] == 100 && o[1] >= 64 && o[1] < 128) || o[0] == 0 { continue }
+        return true
+    }
+    false
+}
+
 /// Everything waiting on one socket, up to `most` datagrams.
 priv fn drain(fd: std.os.Fd, mut buf: std.bytes.Bytes, most: u64) -> Vec<(std.sys.SocketAddr, Vec<u8>)> needs { std.sys.Net } {
     let got: Vec<(std.sys.SocketAddr, Vec<u8>)> = []
@@ -266,11 +277,18 @@ priv fn Service.step(s: Service, mut buf: std.bytes.Bytes) -> (bool, bool) needs
     }
     let _ = send_all(s.sock, move out)
     let _ = send_all(s.sock, move video)
-    // Beacons go out of the session socket, so they work when the beacon port is taken. They go to
-    // Relay's multicast group first, which says whether this program may use the network.
+    // Beacons go out of the session socket, so they work when the beacon port is taken. Only the one
+    // to Relay's multicast group says whether this program may use the network: a broadcast or a
+    // VPN's address can be unreachable for other reasons, and with no LAN nothing is reachable.
     if !beacon_out.is_empty() {
-        let refused = send_all(s.sock, move beacon_out)
+        let group = std.sys.SocketAddr.v4(beacon_group(), BEACON_PORT)
+        let to_group: Vec<Packet> = []
+        let rest: Vec<Packet> = []
+        for p in move beacon_out { if p.to == group { to_group.push(p) } else { rest.push(p) } }
+        let refused = send_all(s.sock, move to_group)
+        let _ = send_all(s.sock, move rest)
         s.state.with { mut st =>
+            let refused = refused && on_lan(st.disc.locals)
             if st.core.local_network_off != refused {
                 st.core.local_network_off = refused
                 st.core.changed = true
