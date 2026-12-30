@@ -13,7 +13,10 @@ priv fn window_spec() -> ui.app.WindowSpec {
 
 pub fn main() -> u8 {
     provide { std.Unsafe } { provide { win.Api, win.Call, mac.Api, std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
-        if std.os.target() is .MacOs { return if mac_first_window() { run() } else { 0 } }
+        if std.os.target() is .MacOs {
+            // A build to try finds its engine where that keeps its files (`ipc.dev_env`).
+            return provide { std.sys.Env.Overlay(ipc.dev_env(win.folder_of(win.program_path()))) } { if mac_first_window() { run() } else { 0 } }
+        }
         // One window. The mutex lasts until the process ends.
         let _ = win.Api.create_mutex(0, 1, win.wide("Local\\RelayWindow-${ipc.ipc_name()}").view_of())
         if win.Api.last_error() == 183 {

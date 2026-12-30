@@ -22,9 +22,17 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let first = if args.len() > 0 { args[0].clone() } else { "" }
         if std.os.target() is .MacOs {
-            let start = mac_start(first)
-            if start is .Exit(code) { return code }
-            return provide { FileLog(log_file(ipc.data_dir())), MacPacer, usbip.Realtime.Std, MacSockets } { run(first != "--background") }
+            // A build to try keeps its files apart from the released Relay's, as on Windows below.
+            let folder = win.folder_of(win.program_path())
+            return provide { std.sys.Env.Overlay(ipc.dev_env(folder)) } {
+                match mac_start(first) {
+                    .Exit(code) => code
+                    .Run => {
+                        if ipc.dev_build(folder).is_some() && ipc.data_dir() == ipc.dev_data_dir() { ipc.copy_released_settings(ipc.released_data_dir(), ipc.dev_data_dir()) }
+                        provide { FileLog(log_file(ipc.data_dir())), MacPacer, usbip.Realtime.Std, MacSockets } { run(first != "--background") }
+                    }
+                }
+            }
         }
         // The installer runs the program around installs and expects it to finish at once.
         if first.starts_with("--veloapp-") {
