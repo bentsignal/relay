@@ -18,7 +18,13 @@ Things that aren't obvious from the code.
 - `RelayAudio.driver` goes in `/Library/Audio/Plug-Ins/HAL`, and Core Audio's server loads it when it
   starts (`launchctl kickstart -k system/com.apple.audio.coreaudiod`), which needs an administrator.
   The window's Install button does both behind one password prompt (`osascript ... with administrator
-  privileges`).
+  privileges`), which says what it is for. `build-driver.sh` stamps the driver's `Info.plist` with a hash
+  of its sources (`RelayDriverStamp`), as two builds of one driver differ byte for byte; when the
+  installed driver has this build's stamp and runs, Install and Try again only look again, without a
+  password.
+- Relay Engine has inputs, so opening it waits on the microphone permission. An ad hoc signed update is a
+  new app to macOS, which asks again; meanwhile the devices are *Starting*, not failed, so nothing invites a
+  reinstall.
 - Every device runs at 48 kHz float on a shared timeline; the zero timestamp period is 16384 frames. The engine keeps 768 frames queued toward Relay's microphones, and moves the same number to each, as many as the emptiest bus has, so none is padded with silence.
 - macOS shows a virtual device by the name the engine gives it, with no "Speakers (...)" around it, and remembers defaults by UID, which follows the slot: renaming keeps it the default, and a new device in a removed one's slot inherits that.
 

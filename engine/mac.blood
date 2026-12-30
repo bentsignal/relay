@@ -185,6 +185,13 @@ priv fn mac_run_devices(ctl: std.sync.Shared<std.sync.Mutex<VirtShared>>, jobs: 
     let (from_apps, to_mic) = match move opened {
         .Ok(pair) => pair
         .Err(why) => {
+            // Core Audio counts Relay Engine as a microphone, so after every update (an ad hoc signature
+            // is new to macOS) it waits for the user's answer: starting, not failed.
+            if why == mac.MIC_ASKING {
+                set_state(ctl, .Starting)
+                idle(ctl, jobs, mut ends, 1000)
+                return
+            }
             set_state(ctl, .Error { why: "Couldn't start Relay's devices: ${why}" })
             idle(ctl, jobs, mut ends, 5000)
             return
@@ -297,19 +304,51 @@ pub fn mac_bundled_driver() -> str needs { mac.Os } {
 /// `s` in single quotes for the shell.
 pub fn shell_quoted(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
 
+/// What the password prompt says it is for.
+pub const MAC_INSTALL_WHY: str = "Relay is installing its audio driver, which makes the Relay speakers and microphones. Sound on this Mac stops for a moment."
+
 /// The AppleScript that copies the driver into place and restarts the audio server, behind one
 /// administrator prompt.
 pub fn mac_install_script(driver: str) -> str {
     let dst = "${MAC_HAL_DIR}/${MAC_DRIVER}"
     let shell = "mkdir -p ${shell_quoted(MAC_HAL_DIR)} && rm -rf ${shell_quoted(dst)} && cp -R ${shell_quoted(driver)} ${shell_quoted(MAC_HAL_DIR)}/ && xattr -cr ${shell_quoted(dst)}; launchctl kickstart -k system/com.apple.audio.coreaudiod || killall coreaudiod"
     let escaped = shell.replace("\\", "\\\\").replace("\"", "\\\"")
-    "do shell script \"${escaped}\" with administrator privileges"
+    "do shell script \"${escaped}\" with prompt \"${MAC_INSTALL_WHY}\" with administrator privileges"
 }
 
-/// Installs the driver, asking for an administrator's password.
-priv fn mac_setup() -> ChoreDone needs { mac.Os, std.Log } {
+/// The key in the driver's Info.plist that `scripts/mac/build-driver.sh` sets to a hash of the driver's
+/// sources: two builds of the same driver have the same one, though their binaries differ.
+pub const MAC_DRIVER_STAMP: str = "RelayDriverStamp"
+
+/// The `<string>` after `<key>key</key>` in a property list, or empty.
+pub fn plist_string(text: str, key: str) -> str {
+    let k = "<key>${key}</key>"
+    let at = try { text.find(k)? } catch { NotFound { .. } => return "" }
+    let rest = text[at + k.len()..].clone()
+    let open = try { rest.find("<string>")? } catch { NotFound { .. } => return "" }
+    let close = try { rest.find("</string>")? } catch { NotFound { .. } => return "" }
+    // Only the value right after the key.
+    if close < open || !rest[0..open].trim().is_empty() { return "" }
+    rest[open + 8..close].trim().clone()
+}
+
+priv fn mac_driver_stamp(driver: str) -> str needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("${driver}/Contents/Info.plist")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    plist_string(text, MAC_DRIVER_STAMP)
+}
+
+/// Whether the driver in place is the one this build carries, and Core Audio runs it.
+priv fn mac_driver_current(bundled: str) -> bool needs { mac.Os, std.sys.Fs } {
+    let have = mac_driver_stamp(bundled)
+    !have.is_empty() && mac_driver_stamp("${MAC_HAL_DIR}/${MAC_DRIVER}") == have && mac.device_by_uid(MAC_ENGINE_UID) != 0
+}
+
+/// Installs the driver, asking for an administrator's password; only looks again when the same
+/// driver is in place and running.
+priv fn mac_setup() -> ChoreDone needs { mac.Os, std.sys.Fs, std.Log } {
     let driver = mac_bundled_driver()
     if driver.is_empty() { return .Setup { ok: false, why: "${MAC_DRIVER} is missing from Relay. Reinstall Relay." } }
+    if mac_driver_current(driver) { return .Setup { ok: true, why: "" } }
     let code = mac.run_wait("/usr/bin/osascript", "-e", mac_install_script(driver))
     if code == 0 && mac_driver_installed() { return .Setup { ok: true, why: "" } }
     std.Log.log(.Warn, "setup", "installing the driver ended with ${code}")

@@ -3,7 +3,16 @@ namespace engine
 test "the driver's install script quotes its paths for the shell and for AppleScript" {
     let s = mac_install_script("/Applications/Relay's \"App\".app/Contents/Resources/RelayAudio.driver")
     assert s.starts_with("do shell script \"")
-    assert s.ends_with("\" with administrator privileges")
+    assert s.ends_with("\" with prompt \"${MAC_INSTALL_WHY}\" with administrator privileges")
     assert s.contains("'/Applications/Relay'\\\\''s \\\"App\\\".app/Contents/Resources/RelayAudio.driver'")
     assert s.contains("launchctl kickstart -k system/com.apple.audio.coreaudiod || killall coreaudiod")
+}
+
+test "the driver's stamp is read from its Info.plist" {
+    let plist = "<dict>\n    <key>CFBundleVersion</key>\n    <string>0.0.15</string>\n    <key>RelayDriverStamp</key>\n    <string> 3f2a </string>\n</dict>"
+    assert plist_string(plist, MAC_DRIVER_STAMP) == "3f2a"
+    assert plist_string(plist, "CFBundleVersion") == "0.0.15"
+    assert plist_string(plist, "Missing") == ""
+    // An older driver has no stamp: the next key's value isn't taken for it.
+    assert plist_string("<key>RelayDriverStamp</key><key>X</key><string>no</string>", MAC_DRIVER_STAMP) == ""
 }

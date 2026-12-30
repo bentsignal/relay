@@ -15,6 +15,9 @@ cd "$(dirname "$0")/../.."
 out="${1:-out/mac}"
 version="${RELAY_VERSION:-$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' engine/main.blood)}"
 bundle="$out/RelayAudio.driver"
+# What the driver is made of, which the engine compares with the installed driver's to ask for a
+# password only when the driver changed: its sources (not its tests), this script and Blood's version.
+stamp="$( { blood --version; cat scripts/mac/build-driver.sh; find hal -maxdepth 1 -name '*.blood' ! -name '*_tests.blood' | LC_ALL=C sort | xargs cat; } | shasum -a 256 | cut -c1-16)"
 
 blood pkg fetch >/dev/null
 mkdir -p "$out"
@@ -45,6 +48,8 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
     <string>$version</string>
     <key>CFBundleVersion</key>
     <string>$version</string>
+    <key>RelayDriverStamp</key>
+    <string>$stamp</string>
     <key>CFBundleSignature</key>
     <string>????</string>
     <key>LSMinimumSystemVersion</key>
