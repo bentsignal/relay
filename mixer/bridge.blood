@@ -22,7 +22,7 @@ pub struct BridgeTuning {
     pub max_margin_s: f64
     /// How much the margin grows after each underrun.
     pub margin_step_s: f64
-    /// How long without underruns before the margin shrinks a step.
+    /// How long without underruns before the margin shrinks a step (`SHRINK_SHARE`).
     pub calm_period_s: f64
 }
 
@@ -48,6 +48,8 @@ priv const WINDOW_S: f64 = 0.25
 priv const CORRECTION_TIME: f64 = 1.5
 /// Max steering away from the nominal ratio.
 priv const MAX_ADJUST: f64 = 0.004
+/// How much of the margin above its least a calm period takes back.
+priv const SHRINK_SHARE: f64 = 0.25
 /// Excess beyond which we stop slewing and jump.
 priv const JUMP_EXCESS_S: f64 = 0.060
 
@@ -101,7 +103,10 @@ priv fn drift_update(c: DriftController, p: PipeShared, mixer_frames: u64) -> (D
     } else if now - ctl.calm_since > ctl.tuning.calm_period_s {
         ctl.calm_since = now
         let min = ctl.tuning.min_margin_s * ctl.rate
-        ctl.margin_frames = std.f64.max(ctl.margin_frames - 0.0005 * ctl.rate, min)
+        // A quarter of what stalls added, at least half a millisecond: after a burst of them (a busy
+        // computer, a network hiccup) the delay is back near where it was within a minute or two.
+        let step = std.f64.max(0.0005 * ctl.rate, (ctl.margin_frames - min) * SHRINK_SHARE)
+        ctl.margin_frames = std.f64.max(ctl.margin_frames - step, min)
         p.set_prime_frames(drift_prime_frames(ctl, p))
     }
 

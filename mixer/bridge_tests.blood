@@ -108,3 +108,36 @@ test "tunings are ordered" {
     assert n.min_margin_s <= n.margin_s && n.margin_s <= n.max_margin_s
     assert n.margin_s > d.margin_s
 }
+
+/// A network stream at 48 kHz in 5 ms packets that stops `stalls` times for 300 ms, 2 s apart, as a
+/// busy computer would hold it up, and then delivers what was held all at once. Returns the delay it
+/// settles at `seconds` after the last stall, in ms.
+priv fn after_stalls(stalls: u64, seconds: u64) -> f32 {
+    let (w, r) = pipe(48000, 48000)
+    let bridge = InputBridge.new(move r, BridgeTuning.network())
+    let out_l: Vec<f32> = Vec.filled(240, 0.0)
+    let out_r: Vec<f32> = Vec.filled(240, 0.0)
+    let packet: Vec<f32> = Vec.filled(480, 0.1)
+    let held: u64 = 0
+    let calm_from = 1000 + stalls * 400
+    for block in 0..calm_from + seconds * 200 {
+        let stalled = block >= 1000 && block < calm_from && (block - 1000) % 400 < 60
+        if stalled { held += 1 } else {
+            for _ in 0..held + 1 { let _ = w.write_interleaved(packet) }
+            held = 0
+        }
+        let _ = bridge.read(mut out_l, mut out_r)
+    }
+    let stats = bridge.stats()
+    bridge.close()
+    w.close()
+    stats.buffer_ms
+}
+
+test "a network stream comes back to a short delay after stalls" {
+    // Each stall made the margin grow, to 38 ms. It used to stay over 30 ms for minutes; two minutes
+    // on it is back within a few ms of a stream that never stalled.
+    let calm = after_stalls(0, 120)
+    let stalled = after_stalls(6, 120)
+    assert stalled < calm + 5.0
+}
