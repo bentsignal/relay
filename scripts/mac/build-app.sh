@@ -67,6 +67,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <string>public.app-category.music</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>LSUIElement</key>
+    <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>Relay mixes your microphones and other inputs, and sends them where you route them.</string>
     <key>NSAudioCaptureUsageDescription</key>

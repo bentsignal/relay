@@ -23,8 +23,24 @@ static _Atomic int32_t chosen;
 - (void)quit:(id)sender { (void)sender; atomic_store(&chosen, 2); }
 @end
 
+// A Quit from elsewhere (an AppleScript, Activity Monitor) stops Relay as its menu's Quit does, in
+// good order; logging out or shutting down ends it at once.
+@interface RelayAppDelegate : NSObject <NSApplicationDelegate>
+@end
+
+@implementation RelayAppDelegate
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+    (void)sender;
+    NSAppleEventDescriptor *e = [[NSAppleEventManager sharedAppleEventManager] currentAppleEvent];
+    if ([e paramDescriptorForKeyword:kAEQuitReason]) return NSTerminateNow;
+    atomic_store(&chosen, 2);
+    return NSTerminateCancel;
+}
+@end
+
 static NSStatusItem *item;
 static RelayMenuTarget *target;
+static RelayAppDelegate *delegate;
 
 // Starts AppKit as a program with no Dock icon. 0 when not on the main thread, which AppKit needs.
 int32_t relay_shell_start(void) {
@@ -34,7 +50,15 @@ int32_t relay_shell_start(void) {
     }
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    delegate = [RelayAppDelegate new];
+    NSApp.delegate = delegate;
     [NSApp finishLaunching];
+    // With no window of its own, AppKit would offer the engine up for quiet termination and App Nap.
+    NSProcessInfo *info = [NSProcessInfo processInfo];
+    info.automaticTerminationSupportEnabled = NO;
+    [info disableAutomaticTermination:@"Relay routes sound"];
+    static id activity;
+    activity = [info beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical reason:@"Relay routes sound"];
     return 1;
 }
 
@@ -90,8 +114,12 @@ int32_t relay_open_app(const char *path) {
 int32_t relay_spawn(const char *path, const char *a, const char *b) {
     pid_t pid = 0;
     char *argv[4] = {(char *)path, a[0] ? (char *)a : NULL, a[0] && b[0] ? (char *)b : NULL, NULL};
-    if (posix_spawn(&pid, path, NULL, NULL, argv, *_NSGetEnviron()) != 0) return 0;
-    return pid;
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
+    int r = posix_spawn(&pid, path, NULL, &attr, argv, *_NSGetEnviron());
+    posix_spawnattr_destroy(&attr);
+    return r == 0 ? pid : 0;
 }
 
 // Starts `path` with the arguments in `args`, one per line, and doesn't wait. Its pid, or 0.

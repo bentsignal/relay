@@ -171,7 +171,9 @@ packages. The Rust version, the reference for the port, is in history (`git show
   private aggregate device of its own (`mac/native/tap.m`), which the IOProc records like any device.
 - **One engine per user** is a `flock` on `<ipc name>.lock` in the data folder; a second window brings the first
   forward through another lock that holds the window's process ID.
-- The menu bar item replaces the tray; the window's process is the Dock app.
+- The menu bar item replaces the tray. Relay is never in the Dock: the bundle is `LSUIElement` and the window
+  turns itself into an accessory app. The engine runs apart from the window (its own session), stops in good
+  order on a Quit AppleEvent, and keeps AppKit from terminating it for having no windows.
 - **Updates** work as on Windows, from Velopack's `osx` channel: `releases.osx.json` in the latest release,
   `dev.osx.json` for builds to try, the packages in `~/Library/Caches/Relay/packages`, and Velopack's `UpdateMac`
   in `Contents/MacOS` swapping the bundle (`mac/http.blood` fetches through `NSURLSession`). `pack.sh` hands over

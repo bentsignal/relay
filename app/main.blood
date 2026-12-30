@@ -110,6 +110,8 @@ priv fn window(p: Post, demo: str) -> u8 needs { win.Os, std.Unsafe, std.sys.Fs,
     let looked = now
     // A developer switch: `RELAY_DEMO_SHOT=<file.png>` saves the window two seconds in, and closes it.
     let shot = std.sys.Env.var_non_empty("RELAY_DEMO_SHOT") ?? ""
+    // On a Mac, Relay is in the menu bar and not in the Dock.
+    let undocked = std.os.target() is .Windows
     while !s.quitting {
         // Often enough for the levels, which arrive about 30 times a second.
         r.set_idle_wait_ms(16)
@@ -118,6 +120,10 @@ priv fn window(p: Post, demo: str) -> u8 needs { win.Os, std.Unsafe, std.sys.Fs,
             if msg is .StartRename { what } { s.begin_rename(what); cmds.focus(rename_field(s, what)) } else { s.messages.push(msg) }
         })
         if !on { break }
+        if !undocked {
+            let _ = r.with_window(ui.app.MAIN, { mut sh => undocked = sh.set_dock_icon_visible(false) })
+            if undocked { mac.activate_self() }
+        }
         if std.os.target() is .Windows && s.hwnd == 0 {
             s.hwnd = win.own_window_titled("BloodUiWindowClass", TITLE)
             if s.hwnd != 0 {
