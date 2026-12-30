@@ -33,7 +33,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
 priv fn header(s: State, mut v: ui.View<Msg>) {
     let t = s.theme
     v.col("header", ui.Box { h: .Fixed(HEADER_H) }) { mut v =>
-        v.row("bar", ui.Box { h: .Fixed(HEADER_H - 1.0), align: .Center, gap: 4.0, pad: ui.Insets { left: header_left(), top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed(HEADER_H - 1.0), align: .Center, gap: 4.0, pad: ui.Insets { left: header_left(s), top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
             tab(mut v, "mixer", "Mixer", s.page == .Mixer, "", t, .Go { page: .Mixer })
             tab(mut v, "network", "Other computers", s.page == .Network, network_badge(s), t, .Go { page: .Network })
             tab(mut v, "settings", "Settings", s.page == .Settings || s.page == .Builds, "", t, .Go { page: .Settings })
@@ -44,8 +44,9 @@ priv fn header(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-/// Room before the first tab: on macOS, the window's close, minimise and zoom buttons are there.
-pub fn header_left() -> f32 { if std.os.target() is .MacOs { 84.0 } else { 12.0 } }
+/// Room before the first tab: on macOS, the window's close, minimise and zoom buttons are there,
+/// ending 79 points in, except in full screen.
+pub fn header_left(s: State) -> f32 { if std.os.target() is .MacOs && !s.full_screen { 92.0 } else { 12.0 } }
 
 /// A page's name in the header, raised while it is shown, with a count beside it when `badge` isn't empty.
 priv fn tab(mut v: ui.View<Msg>, key: str, label: str, on: bool, badge: str, t: Theme, move msg: Msg) {

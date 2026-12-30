@@ -158,6 +158,8 @@ pub struct State {
     /// The pointer is over the bar.
     pub bar_hot: bool = false
     pub theme: Theme = Theme.dark()
+    /// macOS: the window fills the screen, so its buttons are not beside the tabs.
+    pub full_screen: bool = false
     /// Showing a state from a file, with no engine.
     pub demo: bool = false
     pub quitting: bool = false

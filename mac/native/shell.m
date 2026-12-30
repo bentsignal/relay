@@ -154,6 +154,14 @@ int32_t relay_dark_mode(void) {
     return [style caseInsensitiveCompare:@"Dark"] == NSOrderedSame ? 1 : 0;
 }
 
+// 1 when one of this program's windows fills the screen. On the main thread only.
+int32_t relay_window_full_screen(void) {
+    for (NSWindow *w in NSApp.windows) {
+        if (w.isVisible && (w.styleMask & NSWindowStyleMaskFullScreen)) return 1;
+    }
+    return 0;
+}
+
 // The name this Mac goes by on the network, as Sharing settings show it, into `out`.
 int32_t relay_computer_name(char *out, int32_t size) {
     NSString *name = [[NSHost currentHost] localizedName];

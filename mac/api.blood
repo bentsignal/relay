@@ -85,6 +85,7 @@ pub shareable extern service Api {
     fn icon_rgba(@ptr path: [u8], px: i32, @ptr mut out: [u8]) -> i32 = "relay_icon_rgba";
     fn open_url(@ptr url: [u8]) -> i32 = "relay_open_url";
     fn dark_mode() -> i32 = "relay_dark_mode";
+    fn window_full_screen() -> i32 = "relay_window_full_screen";
     fn computer_name(@ptr mut out: [u8], size: i32) -> i32 = "relay_computer_name";
     fn set_env(@ptr name: [u8], @ptr value: [u8]) = "relay_set_env";
     fn mic_access() -> i32 = "relay_mic_access";

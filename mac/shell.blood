@@ -126,6 +126,9 @@ pub fn set_env(name: str, value: str) needs { Os } { Api.set_env(cstr(name).view
 /// Whether the Mac is set to the dark appearance.
 pub fn dark_mode() -> bool needs { Os } { Api.dark_mode() != 0 }
 
+/// Whether one of this program's windows fills the screen. On the main thread only.
+pub fn window_full_screen() -> bool needs { Os } { Api.window_full_screen() != 0 }
+
 /// Starts AppKit on this, the main, thread. False when it isn't the main thread.
 pub fn shell_start() -> bool needs { Os } { Api.shell_start() != 0 }
 

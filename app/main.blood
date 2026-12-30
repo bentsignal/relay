@@ -141,6 +141,10 @@ priv fn window(p: Post, demo: str) -> u8 needs { win.Os, std.Unsafe, std.sys.Fs,
             s.dirty = true
         }
         if s.tick(t) { s.dirty = true }
+        if std.os.target() is .MacOs {
+            let full = mac.window_full_screen()
+            if full != s.full_screen { s.full_screen = full; s.dirty = true }
+        }
         // Follows Windows when it changes between light and dark.
         if t - looked > 2 * SECOND {
             looked = t
