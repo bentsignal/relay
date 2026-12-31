@@ -226,6 +226,12 @@ pub fn menu_items(s: State, kind: MenuKind) -> Vec<Item> {
                 section(mut items, if g == .Computer { .None } else { .Some(group_heading(g)) }, part)
             }
             items.push(heading(""))
+            if multichannel(s, id) is .Some(d) {
+                let now = if s.strip_at(id) is .Some(i) { s.engine.mixer.strips[i].channels } else { proto.Channels {} }
+                let (label, _) = channels_label(now, d.channel_names.view_of())
+                let (x, y): (f32, f32) = if s.menu is .Some(m) { (m.x, m.y) } else { (180.0, 130.0) }
+                items.push(Item { label: "Channels", detail: label, tip: "Which of ${d.name}'s ${d.channels} channels this input records", msg: .OpenMenu { kind: .Channels { strip: id }, x, y } })
+            }
             items.push(Item { label: "Rename", msg: .StartRename { what: .Strip { id } } })
             items.push(Item { label: "Remove this input", msg: .Cmd { command: .RemoveStrip { id } }, danger: true })
             if s.strip_at(id) is .Some(i) { if s.engine.mixer.strips[i].source is .Virtual { index } { virtual_items(mut items, s, .Speaker, index) } }
@@ -253,7 +259,34 @@ pub fn menu_items(s: State, kind: MenuKind) -> Vec<Item> {
             let command = proto.Command.StartVideo { source: src.key.clone(), peer: peer.clone(), with_audio: src.kind != .Camera }
             items.push(Item { label: "${what}: ${src.name}", msg: .Cmd { command } })
         }
+        .Channels { strip } => if multichannel(s, strip) is .Some(d) {
+            let now = if s.strip_at(strip) is .Some(i) { s.engine.mixer.strips[i].channels } else { proto.Channels {} }
+            items.push(heading("Pairs"))
+            let single = false
+            for c in proto.channel_choices(d.channels) {
+                if c.count == 1 && !single { items.push(heading("One channel")); single = true }
+                let (label, detail) = channels_label(c, d.channel_names.view_of())
+                items.push(Item { label, detail, on: c == now, msg: .Cmd { command: .SetStripChannels { id: strip, channels: c } } })
+            }
+        }
         .Apps { .. } => {}
     }
     items
+}
+
+/// The device strip `id` records, when it has more than two channels to pick from.
+pub fn multichannel(s: State, id: u32) -> Option<proto.DeviceInfo> {
+    let .Some(i) = s.strip_at(id) else { return .None }
+    if s.engine.mixer.strips[i].source is .Device { key, .. } {
+        for d in s.engine.devices.inputs { if d.key == key && d.channels > 2 { return .Some(d.clone()) } }
+    }
+    .None
+}
+
+/// Channels as a menu shows them: the device's name for them ("S/PDIF 1-2") with their numbers beside
+/// when the name doesn't say them, or only the numbers.
+pub fn channels_label(c: proto.Channels, names: [str]) -> (str, str) {
+    let name = c.name(names)
+    // "Input 1-2" says its numbers already.
+    if name.is_empty() || name.ends_with(" ${c.text()}") { (if name.is_empty() { c.text() } else { name }, "") } else { (name, c.text()) }
 }

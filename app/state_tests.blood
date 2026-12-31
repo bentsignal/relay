@@ -166,3 +166,27 @@ test "each app's volume: listed under what a strip records, playing first, and c
     s.take_state(n)
     assert s.engine.app_volumes[0].percent == 55.0
 }
+
+test "an input on a device of many channels picks which it records" {
+    let s = State {}
+    let names: Vec<str> = ["Input 1", "Input 2", "Input 3", "Input 4", "Input 5", "Input 6", "Loop 1", "Loop 2", "S/PDIF 1", "S/PDIF 2"]
+    s.take_state(proto.EngineState {
+        mixer: proto.MixerConfig { strips: [
+            proto.Strip { id: 1, name: "Scarlett", source: .Device { key: "sc", name: "Scarlett 16i16" }, channels: proto.Channels { first: 8 } }
+            proto.Strip { id: 2, name: "Mic", source: .Device { key: "m", name: "Mic" } }
+        ] }
+        devices: proto.Devices { inputs: [proto.DeviceInfo { key: "sc", name: "Scarlett 16i16", channels: 10, channel_names: names }, proto.DeviceInfo { key: "m", name: "Mic" }] }
+    })
+    let strip = menu_items(s, .StripSource { id: 1 })
+    assert strip.any({ it => it.label == "Channels" && it.detail == "S/PDIF 1-2" && it.msg is .OpenMenu { kind: .Channels { strip: 1 }, .. } })
+    // A stereo device has nothing to pick.
+    assert !labels_of(menu_items(s, .StripSource { id: 2 })).contains("Channels")
+    let pick = menu_items(s, .Channels { strip: 1 })
+    assert pick.any({ it => it.on && it.label == "S/PDIF 1-2" && it.detail == "9-10" })
+    assert pick.any({ it => it.label == "Loop 1-2" && it.msg is .Cmd { command: .SetStripChannels { id: 1, channels: proto.Channels { first: 6, count: 2 } } } })
+    assert pick.any({ it => it.label == "Input 3" && it.msg is .Cmd { command: .SetStripChannels { id: 1, channels: proto.Channels { first: 2, count: 1 } } } })
+    assert pick.any({ it => it.label == "Input 1-2" && it.detail.is_empty() })
+    s.apply(.SetStripChannels { id: 1, channels: proto.Channels { first: 2, count: 1 } })
+    assert s.engine.mixer.strips[0].channels == proto.Channels { first: 2, count: 1 }
+    assert channels_label(proto.Channels { first: 8 }, []) == ("9-10", "")
+}
