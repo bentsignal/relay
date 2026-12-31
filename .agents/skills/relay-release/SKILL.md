@@ -32,5 +32,7 @@ each release; shipped changes wait on `main` until then. Builds for the owner to
    it, in their words. No installer and no link to one: their Relay offers the update.
 
 Every release has the same three files: `Relay-Setup.exe`, for people who get Relay for the first time,
-`Relay-0.2.N-full.nupkg` and `releases.win.json`, for those who have it. The README links to the installer by that
-name, so it is never called anything else, and there is never one of a build to try.
+`Relay-0.2.N-full.nupkg` and `releases.win.json`, for those who have it (and the Mac's three beside them). The site,
+relay.bentsignal.com (`site/`), links to `Relay-Setup.exe` and `Relay-Setup.pkg` in the latest release by those
+names, so they are never called anything else, and there is never one of a build to try. The site deploys from
+`main` by itself when `site/` changes.
