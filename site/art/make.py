@@ -35,13 +35,13 @@ def main():
     icons()
     rounded(shot, 10).save(BUILD / 'rounded.png')
     run([blender(), '-b', '--factory-startup', '-P', ART / 'scene.py', '--', BUILD / 'rounded.png', BUILD / 'shot3d.png'])
-    for name, query in (('og', ''), ('og-orange', '?orange')):
+    for name, query in (('og', '?orange'), ('og-graphite', '')):
         photograph((ART / 'og.html').as_uri() + query, BUILD / f'{name}@2x.png', 1200, 630, 2)
         Image.open(BUILD / f'{name}@2x.png').convert('RGB').resize((1200, 630), Image.LANCZOS).save(
             BUILD / f'{name}.jpg', quality=90, optimize=True, progressive=True)
     shutil.copy(BUILD / 'og.jpg', PUBLIC / 'og.jpg')
     button('Download', ROOT / 'assets' / 'download.svg')
-    print('made', PUBLIC / 'og.jpg', 'and', BUILD / 'og-orange.jpg')
+    print('made', PUBLIC / 'og.jpg', 'and', BUILD / 'og-graphite.jpg')
 
 
 def icons():

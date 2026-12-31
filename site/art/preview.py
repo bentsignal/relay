@@ -45,7 +45,7 @@ def main():
         (PUBLIC / 'phone.html').unlink()
     Image.open(out / 'site-mobile.png').crop((0, 0, 780, 1688)).save(out / 'site-mobile.png')
     shutil.copy(BUILD / 'og.jpg', out / 'og.jpg')
-    shutil.copy(BUILD / 'og-orange.jpg', out / 'og-orange.jpg')
+    shutil.copy(BUILD / 'og-graphite.jpg', out / 'og-graphite.jpg')
 
     css = BUILD / 'github-markdown-dark.css'
     if not css.exists():
