@@ -37,7 +37,13 @@ for size in 16 32 128 256 512; do
     sips -z $size $size assets/relay.png --out "$icons/icon_${size}x${size}.png" >/dev/null
     sips -z $((size * 2)) $((size * 2)) assets/relay.png --out "$icons/icon_${size}x${size}@2x.png" >/dev/null
 done
+# The small sizes as drawn for them, bolder than the big icon shrunk.
+cp assets/icon/relay-16.png "$icons/icon_16x16.png"
+cp assets/icon/relay-32.png "$icons/icon_16x16@2x.png"
+cp assets/icon/relay-32.png "$icons/icon_32x32.png"
 iconutil -c icns "$icons" -o "$app/Contents/Resources/Relay.icns"
+# The menu bar item's picture, a template macOS draws in the menu bar's colour.
+cp assets/icon/menubar.png assets/icon/menubar@2x.png "$app/Contents/Resources/"
 rm -rf "$icons"
 
 cat > "$app/Contents/Info.plist" <<PLIST

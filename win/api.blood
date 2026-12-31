@@ -129,6 +129,10 @@ pub shareable extern service Api {
     fn screen_dc(hwnd: u64) -> u64 = "GetDC";
     fn release_dc(hwnd: u64, dc: u64) -> i32 = "ReleaseDC";
     fn load_icon(module: u64, name: u64) -> u64 = "LoadIconW";
+    fn load_image(module: u64, name: u64, kind: u32, w: i32, h: i32, flags: u32) -> u64 = "LoadImageW";
+    fn metric_for_dpi(index: i32, dpi: u32) -> i32 = "GetSystemMetricsForDpi";
+    fn dpi_for_system() -> u32 = "GetDpiForSystem";
+    fn thread_dpi_context(context: u64) -> u64 = "SetThreadDpiAwarenessContext";
     fn clipboard_format(@ptr name: [u16]) -> u32 = "RegisterClipboardFormatW";
     fn clipboard_open(hwnd: u64) -> i32 = "OpenClipboard";
     fn clipboard_empty() -> i32 = "EmptyClipboard";

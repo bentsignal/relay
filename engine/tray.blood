@@ -76,8 +76,9 @@ pub fn Tray.new(hwnd: u64) -> Tray needs { win.Os, std.Unsafe } {
     win.wr64(data, 8, hwnd)
     win.wr32(data, win.NOTIFYICONDATAW_uID, 1)
     win.wr32(data, win.NOTIFYICONDATAW_uCallbackMessage, FROM_TRAY)
-    // The program's own icon (resource 1), or Windows' plain one in a build without it.
-    let icon = win.Api.load_icon(win.Api.module_handle(0), 1)
+    // The program's own icon (resource 1) at the notification area's size, or Windows' plain
+    // one in a build without it.
+    let icon = win.own_icon(true, win.system_dpi())
     if icon == 0 { icon = win.Api.load_icon(0, 32512) }
     Tray { hwnd, data, icon }
 }

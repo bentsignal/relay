@@ -79,7 +79,11 @@ void relay_menubar_show(const char *tip, const char *open, const char *quit) {
     if (item) return;
     target = [RelayMenuTarget new];
     item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSSquareStatusItemLength];
-    NSImage *image = [NSImage imageWithSystemSymbolName:@"waveform.circle" accessibilityDescription:@(tip)];
+    // The cable between two jacks from Relay's icon (menubar.png and @2x in the app's Resources),
+    // or a system symbol for an engine run outside the app.
+    NSImage *image = [NSImage imageNamed:@"menubar"];
+    if (!image) image = [NSImage imageWithSystemSymbolName:@"waveform.circle" accessibilityDescription:@(tip)];
+    image.accessibilityDescription = @(tip);
     [image setTemplate:YES];
     item.button.image = image;
     item.button.toolTip = @(tip);

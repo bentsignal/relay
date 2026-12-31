@@ -191,9 +191,30 @@ pub fn set_title_colour(hwnd: u64, colour: u32) needs { Os } {
     let _ = Api.window_attribute(hwnd, 35, mut bgr, 4)
 }
 
-/// Gives a window the program's own icon, for its title bar and the taskbar.
+/// Gives a window the program's own icon, for its title bar and the taskbar, each drawn from the
+/// size in the icon made for it.
 pub fn set_window_icon(hwnd: u64) needs { Os } {
-    let icon = Api.load_icon(Api.module_handle(0), 1)
-    if icon == 0 { return }
-    for size in 0..2u64 { let _ = Api.send_message(hwnd, 0x80, size, icon) }
+    let dpi = Api.window_dpi(hwnd)
+    // WM_SETICON: ICON_SMALL, then ICON_BIG.
+    for size in 0..2u64 {
+        let icon = own_icon(size == 0, if dpi == 0 { 96 } else { dpi })
+        if icon != 0 { let _ = Api.send_message(hwnd, 0x80, size, icon) }
+    }
+}
+
+/// The program's own icon (resource 1) at the size Windows draws small icons (title bars, the
+/// notification area) or large ones at `dpi`, so the size made for it is used, not a scaled one.
+pub fn own_icon(small: bool, dpi: u32) -> u64 needs { Os } {
+    // SM_CXSMICON or SM_CXICON; IMAGE_ICON.
+    let px = Api.metric_for_dpi(if small { 49 } else { 11 }, dpi)
+    Api.load_image(Api.module_handle(0), 1, 1, px, px, 0)
+}
+
+/// The screen's scale in dots per inch, even in a program that doesn't say it knows of scaling.
+pub fn system_dpi() -> u32 needs { Os } {
+    // DPI_AWARENESS_CONTEXT_SYSTEM_AWARE for this thread while it asks.
+    let was = Api.thread_dpi_context(0xffff_ffff_ffff_fffe)
+    let dpi = Api.dpi_for_system()
+    if was != 0 { let _ = Api.thread_dpi_context(was) }
+    if dpi == 0 { 96 } else { dpi }
 }
