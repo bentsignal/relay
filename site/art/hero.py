@@ -29,7 +29,7 @@ VIEWS = {
     # canvas in CSS pixels at the design size, pixels per unit at the panel's middle, where that middle is,
     # the side the camera looks from, and how far the panel is turned on the page (degrees)
     'wide': {'canvas': (2160, 1100), 'unit': 243, 'at': (360 + 982, 520), 'from': (-0.33, -0.36, 1), 'turn': -8.5},
-    'tall': {'canvas': (780, 860), 'unit': 152, 'at': (195 + 300, 320 + 182), 'from': (-0.33, -0.38, 1), 'turn': -8.5},
+    'tall': {'canvas': (900, 860), 'unit': 152, 'at': (195 + 300, 320 + 182), 'from': (-0.33, -0.38, 1), 'turn': -8.5},
 }
 view = VIEWS[variant]
 DISTANCE = 8.5

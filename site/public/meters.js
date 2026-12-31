@@ -7,12 +7,13 @@ const outputs = [['game', 'music', 'chat', 'studio'], ['mic'], ['mic', 'game', '
 // Where the picture's meters stand: lit up to, and the peak, as shares of the scale.
 const start = [[0.48, 0.61], [0.77, 0.89], [0.78, 0.9], [0.52, 0.65], [0.81, 0.93], [0.8, 0.9], [0.81, 0.9], [0.85, 0.96]]
 const still = matchMedia('(prefers-reduced-motion: reduce)')
-const small = matchMedia('(max-width: 800px), (max-width: 960px) and (max-aspect-ratio: 5/4)')
+const small = matchMedia('(max-width: 800px), (max-aspect-ratio: 1/1)')
 const figure = document.querySelector('figure')
 const numbers = fetch('/hero.json').then((r) => r.json())
 
 let meters = []
 let width = 0
+let moving = false
 let shown = true
 let frame = 0
 let last = 0
@@ -30,6 +31,7 @@ setUp()
 async function setUp() {
   figure.querySelectorAll('canvas').forEach((c) => c.remove())
   meters = []
+  moving = false
   if (still.matches) return
   const name = small.matches ? 'tall' : 'wide'
   const sheet = new Image()
@@ -51,7 +53,13 @@ async function setUp() {
   })
   width = 0
   fit()
-  figure.append(...meters.map((m) => m.canvas))
+  // They stand as in the picture, fade in over it, and only then start to move.
+  const mine = meters
+  figure.append(...mine.map((m) => m.canvas))
+  const fades = mine.map((m) => m.canvas.animate({ opacity: [0, 1] }, { duration: 500, delay: 700, fill: 'backwards' }))
+  await Promise.allSettled(fades.map((f) => f.finished))
+  if (meters !== mine) return
+  moving = true
   play()
 }
 
@@ -73,7 +81,7 @@ function fit() {
 
 function play() {
   cancelAnimationFrame(frame)
-  if (shown && !document.hidden && meters.length) frame = requestAnimationFrame(tick)
+  if (shown && !document.hidden && moving) frame = requestAnimationFrame(tick)
 }
 
 function tick(now) {

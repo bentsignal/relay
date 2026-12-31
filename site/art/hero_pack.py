@@ -114,7 +114,7 @@ def main():
         sheet.save(PUBLIC / f'meters-{variant}.webp', quality=80, method=4)
         numbers[variant] = {'p': [float(f'{v:.7g}') for v in p], 'strips': placed}
 
-        widths = (4320, 2880, 2160) if variant == 'wide' else (1950, 1170)
+        widths = (4320, 2880, 2160) if variant == 'wide' else (2250, 1350)
         for width in widths:
             if width > w and width != widths[0]:
                 continue
