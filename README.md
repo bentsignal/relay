@@ -1,6 +1,22 @@
-# Relay
+<p align="center">
+  <img src="site/public/og.jpg" alt="Relay: free audio and video routing for Windows and Mac" width="100%">
+</p>
 
-Free, open source audio and video routing for Windows and macOS. A modern replacement for VoiceMeeter that also sends audio and video between your devices on the same network.
+<br>
+
+<p align="center">
+  <a href="https://relay.bentsignal.com">
+    <img src="assets/download.svg" alt="Download" height="54">
+  </a>
+</p>
+
+<br>
+
+<p align="center">
+  Free, open source audio and video routing for Windows and macOS: a modern replacement for VoiceMeeter that also sends sound and video between your computers.
+</p>
+
+<br>
 
 - **Virtual devices.** Apps play to *Relay* and record from Relay's mic (*Line (Relay)* on Windows, so Windows doesn't apply voice processing to it). Relay mixes everything behind them.
 - **Mixer.** Inputs (your microphones, the sound of your computer or of one app, other computers) are sent to outputs grouped by who hears them: *You hear* (speakers and headphones, tagged A1, A2…), *Apps hear* (Relay Mic, what Discord or OBS use as their microphone: B1…) and other computers (N1…). Each has EQ, gate, compressor, limiter and noise suppression, with presets, a graph to drag and every value typeable.
@@ -12,7 +28,7 @@ Free, open source audio and video routing for Windows and macOS. A modern replac
 
 ## Install
 
-Download the latest build from [Releases](https://github.com/bentsignal/relay/releases/latest).
+Download the latest build from [relay.bentsignal.com](https://relay.bentsignal.com) or [Releases](https://github.com/bentsignal/relay/releases/latest).
 
 **Windows 10 and 11:** run `Relay-Setup.exe`. Relay installs for your user, adds itself to the Start menu and starts with Windows. It lives in the tray: click the icon to open the window, and closing the window leaves Relay running. The first time, it asks once for administrator rights to install its audio driver and firewall rule.
 

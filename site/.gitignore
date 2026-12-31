@@ -1,0 +1,4 @@
+art/build
+.vercel
+.env*
+__pycache__

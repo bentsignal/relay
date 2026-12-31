@@ -1,0 +1,88 @@
+<!doctype html>
+<!-- The picture that is shared, 1200x630. make.py photographs it; ?orange gives the orange version. -->
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      @font-face {
+        font-family: 'Geist';
+        font-weight: 400 700;
+        src: url('../public/geist.woff2') format('woff2');
+      }
+      :root {
+        --ground: #111416;
+        --ink: #f0ece8;
+        --quiet: #9d9a95;
+      }
+      :root.orange {
+        --ground: #ef663d;
+        --ink: #141210;
+        --quiet: #3d2017;
+      }
+      html, body {
+        margin: 0;
+        width: 1200px;
+        height: 630px;
+        overflow: hidden;
+        background: var(--ground);
+        font-family: Geist, sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+      .shot {
+        position: absolute;
+        inset: 0;
+        width: 1200px;
+        height: 630px;
+        filter: drop-shadow(0 24px 40px #0009);
+      }
+      .orange .shot {
+        filter: drop-shadow(0 24px 40px #4a1505aa);
+      }
+      .fade {
+        position: absolute;
+        inset: 0;
+        background: linear-gradient(90deg, var(--ground) 0, var(--ground) 44%, transparent 66%);
+      }
+      .words {
+        position: absolute;
+        left: 84px;
+        top: 50%;
+        transform: translateY(-52%);
+        color: var(--ink);
+      }
+      .words img {
+        display: block;
+        width: 104px;
+        height: 104px;
+        margin: 0 0 18px -10px;
+      }
+      h1 {
+        margin: 0 0 0 -5px;
+        font-size: 124px;
+        font-weight: 700;
+        line-height: 0.95;
+        letter-spacing: -0.05em;
+      }
+      p {
+        margin: 18px 0 0;
+        font-size: 31px;
+        font-weight: 450;
+        line-height: 1.3;
+        letter-spacing: -0.01em;
+        color: var(--quiet);
+      }
+    </style>
+  </head>
+  <body>
+    <img class="shot" src="build/shot3d.png" alt="" />
+    <div class="fade"></div>
+    <div class="words">
+      <img src="icon.png" alt="" />
+      <h1>Relay</h1>
+      <p>Free audio and video routing<br />for Windows and Mac.</p>
+    </div>
+    <script>
+      if (location.search.includes('orange')) document.documentElement.classList.add('orange')
+    </script>
+  </body>
+</html>

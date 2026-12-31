@@ -1,0 +1,148 @@
+@font-face {
+  font-family: 'Geist';
+  font-weight: 400 700;
+  font-display: swap;
+  src: url('/geist.woff2') format('woff2');
+}
+
+:root {
+  color-scheme: dark;
+  --ground: #111416;
+  --ink: #ece8e4;
+  --quiet: #9a9792;
+  --orange: #ef663d;
+  background: var(--ground);
+  color: var(--ink);
+  font: 400 1.0625rem/1.45 Geist, 'Segoe UI', system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+body {
+  margin: 0;
+}
+
+main {
+  display: grid;
+  grid-template-columns: minmax(22rem, 5fr) 8fr;
+  align-items: center;
+  min-height: 100svh;
+}
+
+section {
+  grid-row: 1;
+  padding: 3rem 2rem 3rem clamp(2rem, 8vw, 9rem);
+}
+
+figure {
+  grid-column: 2;
+  grid-row: 1;
+  margin: 0;
+  padding: 3rem clamp(1.5rem, 4vw, 4rem) 3rem 0;
+}
+
+figure img {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-width: 1120px;
+  border-radius: 10px;
+  box-shadow: 0 0 0 1px #ffffff14, 0 30px 80px -20px #000c;
+}
+
+.icon {
+  display: block;
+  margin: 0 0 1.25rem -0.4rem;
+}
+
+h1 {
+  margin: 0 0 0 -0.05em;
+  font-size: clamp(3.5rem, 6.5vw, 5.75rem);
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.045em;
+}
+
+p {
+  margin: 0.9rem 0 2.25rem;
+  font-size: 1.3rem;
+  line-height: 1.35;
+  color: var(--quiet);
+}
+
+.get {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem 1.4rem;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.button {
+  padding: 0.85rem 1.6rem;
+  border-radius: 10px;
+  background: var(--orange);
+  color: #15100e;
+  font-weight: 600;
+  transition: background 0.15s;
+}
+
+.button:hover {
+  background: #ff7a50;
+}
+
+.button.soon {
+  background: #262a2e;
+  color: var(--ink);
+}
+
+.more {
+  color: var(--quiet);
+  font-size: 0.95rem;
+}
+
+.more a:hover {
+  color: var(--ink);
+}
+
+a:focus-visible {
+  outline: 2px solid var(--orange);
+  outline-offset: 4px;
+  border-radius: 4px;
+}
+
+@media (max-width: 760px) {
+  main {
+    display: block;
+  }
+
+  figure {
+    padding: max(1.25rem, env(safe-area-inset-top)) 1.25rem 0;
+  }
+
+  figure img {
+    border-radius: 7px;
+  }
+
+  section {
+    padding: 2rem 1.5rem max(2.5rem, env(safe-area-inset-bottom));
+  }
+
+  .icon {
+    width: 64px;
+    height: 64px;
+    margin-bottom: 0.75rem;
+  }
+
+  h1 {
+    font-size: 3.5rem;
+  }
+
+  p {
+    font-size: 1.15rem;
+    margin-bottom: 1.75rem;
+  }
+}
