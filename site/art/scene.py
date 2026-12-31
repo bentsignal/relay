@@ -36,7 +36,20 @@ clear = nodes.new('ShaderNodeBsdfTransparent')
 mix = nodes.new('ShaderNodeMixShader')
 output = nodes.new('ShaderNodeOutputMaterial')
 links.new(texture.outputs['Color'], emit.inputs['Color'])
-links.new(texture.outputs['Alpha'], mix.inputs['Fac'])
+# The window's left side fades out, so no edge shows where the picture meets the ground.
+coords = nodes.new('ShaderNodeTexCoord')
+split = nodes.new('ShaderNodeSeparateXYZ')
+ramp = nodes.new('ShaderNodeMapRange')
+ramp.interpolation_type = 'SMOOTHERSTEP'
+ramp.inputs['From Min'].default_value = 0.0
+ramp.inputs['From Max'].default_value = 0.3
+fade = nodes.new('ShaderNodeMath')
+fade.operation = 'MULTIPLY'
+links.new(coords.outputs['UV'], split.inputs[0])
+links.new(split.outputs['X'], ramp.inputs['Value'])
+links.new(texture.outputs['Alpha'], fade.inputs[0])
+links.new(ramp.outputs['Result'], fade.inputs[1])
+links.new(fade.outputs[0], mix.inputs['Fac'])
 links.new(clear.outputs[0], mix.inputs[1])
 links.new(emit.outputs[0], mix.inputs[2])
 links.new(mix.outputs[0], output.inputs['Surface'])
