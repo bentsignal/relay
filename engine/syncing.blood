@@ -3,8 +3,9 @@
 namespace engine
 
 pub struct Syncing {
-    /// What each connected, paired device said it runs.
+    /// What each connected, paired device said it runs, and what those that left last said.
     pub runs: Vec<(str, proto.Runs)> = []
+    pub ran: Vec<(str, proto.Runs)> = []
     /// The devices told what runs here since they connected, and what they were told.
     pub told: Vec<str> = []
     pub said: proto.Runs = proto.Runs {}
@@ -16,6 +17,8 @@ pub struct Syncing {
     /// What each device asked said since, and when it began restarting.
     pub asked: Vec<(str, proto.SyncState)> = []
     pub restarted: Vec<(str, u64)> = []
+    /// When none of the others was downloading any more; this one restarts a little after.
+    pub others_done_at: u64 = 0
     /// This computer's part, and the version it downloads for it.
     pub here: proto.SyncState = .UpToDate
     pub fetching: str = ""
@@ -43,6 +46,14 @@ priv fn Engine.runs_of(e: Engine, id: str) -> Option<proto.Runs> {
     .None
 }
 
+/// Forgets what a device runs until it says again, as after it restarts.
+priv fn Engine.forget_runs(mut e: Engine, id: str) {
+    let .Some(r) = e.runs_of(id) else { return }
+    e.sync.ran.retain { x => x.0 != id }
+    e.sync.ran.push((id.clone(), r))
+    e.sync.runs.retain { x => x.0 != id }
+}
+
 priv fn Engine.say(mut e: Engine, peer: str, kind: str, body: str) { e.sync.out.push((peer.clone(), kind.clone(), body.clone())) }
 
 /// Where Update all would take every device now.
@@ -64,7 +75,7 @@ pub fn Engine.sync_tick(mut e: Engine, now: u64) needs { win.Os } {
         e.sync.told.clear()
     }
     e.sync.told.retain { id => live.contains(id) }
-    e.sync.runs.retain { r => live.contains(r.0) }
+    for id in [r.0.clone() for r in e.sync.runs if !live.contains(r.0)] { e.forget_runs(id) }
     for id in live {
         if !e.sync.told.contains(id) {
             e.sync.told.push(id.clone())
@@ -91,8 +102,10 @@ priv fn Engine.sync_step(mut e: Engine, live: Vec<str>, now: u64) needs { win.Os
     let states = [a.1.clone() for a in e.sync.asked]
     if e.sync.here is .Updating {
         if e.update.state is .Ready { version } && version == e.sync.fetching && !e.update_package.is_empty() {
-            // The others first, so that this one is there to see them through.
-            if others_done(states) || now > e.sync.started + SYNC_WAIT_NS {
+            // The others first, so that this one is there to see them through, and shows that they are.
+            let done = others_done(states)
+            if done && e.sync.others_done_at == 0 { e.sync.others_done_at = now }
+            if done && now > e.sync.others_done_at + 2_000_000_000 || now > e.sync.started + SYNC_WAIT_NS {
                 e.sync.here = .Restarting
                 install(e.update_package)
                 e.quit = true
@@ -144,8 +157,12 @@ pub fn Engine.sync_listed(mut e: Engine, why: str) needs { video.Os, std.sys.Fs 
     let here = e.runs_here()
     let behind: Vec<str> = []
     for id in e.live_paired() { if sync_state(e.runs_of(id), t) is .Behind { behind.push(id.clone()) } }
-    if on_target(here, t) && behind.is_empty() {
-        e.notice("Every device that can be updated from here runs ${target_text(t)}.", false)
+    if behind.is_empty() && (on_target(here, t) || !e.installed) {
+        let cant = e.live_paired().any({ id => sync_state(e.runs_of(id), t) is .Cant { .. } })
+        let said = if !on_target(here, t) { "This copy wasn't installed with ${proto.installer_name()}, so it can't update itself, and no other computer needs to." }
+            else if cant { "Every computer that can be updated from here runs ${target_text(t)}." }
+            else { "Every computer runs ${target_text(t)} already." }
+        e.notice(said, false)
         return
     }
     e.sync.running = true
@@ -153,6 +170,7 @@ pub fn Engine.sync_listed(mut e: Engine, why: str) needs { video.Os, std.sys.Fs 
     e.sync.started = now_ns()
     e.sync.asked.clear()
     e.sync.restarted.clear()
+    e.sync.others_done_at = 0
     e.sync.here = .UpToDate
     for id in behind {
         e.say(id, ASKS_UPDATE, std.json.encode(t))
@@ -198,7 +216,7 @@ pub fn Engine.on_peer_message(mut e: Engine, peer: str, kind: str, body: str) ne
         let .Ok(st) = try std.json.decode<proto.SyncState>(body) else { return }
         for a in mut e.sync.asked { if a.0 == peer { a.1 = st.clone() } }
         // What it ran until now; it says again once it is back.
-        if st is .Restarting { e.sync.runs.retain { x => x.0 != peer } }
+        if st is .Restarting { e.forget_runs(peer) }
     } else if kind == ASKS_UPDATE {
         let .Ok(t) = try std.json.decode<proto.Target>(body) else { return }
         let busy = !e.update.fetching.is_empty() || !e.sync.asker.is_empty() || e.sync.listing || e.sync.running
@@ -264,7 +282,12 @@ pub fn Engine.update_view(e: Engine) -> proto.Update {
         let runs = e.runs_of(p.id)
         let st = sync_state(runs, t)
         if !(st is .UpToDate) && asked is .Some(a) && (e.sync.running || a is .Failed { .. }) { st = a.clone() }
-        let text = match runs { .Some(r) => runs_text(r), .None => if p.version.is_empty() { "Relay" } else { "Relay ${p.version}" } }
+        let last: Option<proto.Runs> = .None
+        for r in e.sync.ran { if r.0 == p.id { last = .Some(r.1.clone()) } }
+        let text = match runs { .Some(r) => runs_text(r), .None => match last {
+            .Some(r) => if e.sync.running { runs_text(r) } else { "Relay ${p.version}" }
+            .None => if p.version.is_empty() { "Relay" } else { "Relay ${p.version}" }
+        } }
         devices.push(proto.SyncDevice { id: p.id.clone(), name: p.name.clone(), platform: p.platform, runs: text, state: st })
     }
     u.sync = proto.Sync { target: target_text(t), running: e.sync.running || e.sync.listing, devices }

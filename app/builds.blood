@@ -17,7 +17,7 @@ pub fn updates_section(s: State, w: f32, mut v: ui.View<Msg>) {
         if all {
             primary_button(mut v, "all", "Update all", t, .Cmd { command: .UpdateAll })
             hover_tip(mut v, "Brings every computer here to ${u.sync.target}. The others restart first, this one last.")
-        } else if u.dev.is_none() && u.state is .Ready { .. } { primary_button(mut v, "apply", "Restart to update", t, .Cmd { command: .ApplyUpdate }) }
+        } else if u.dev.is_none() && u.state is .Ready { .. } && !u.sync.running { primary_button(mut v, "apply", "Restart to update", t, .Cmd { command: .ApplyUpdate }) }
         if tries {
             if made_again(u) { primary_button(mut v, "builds", "New build", t, .Go { page: .Builds }) } else { button(mut v, "builds", "Pick a build", t, .Go { page: .Builds }) }
         }

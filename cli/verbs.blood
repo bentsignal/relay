@@ -229,5 +229,6 @@ priv fn update_all(mut s: Session) needs { std.sys.Net, std.sys.Clock, std.sys.S
     if !ran { fail Failed { why: "Update all didn't start." } }
     if s.state.update.sync.running { fail Failed { why: "Update all didn't finish within 15 minutes." } }
     if s.state.update.sync.devices.any({ d => d.state is .Failed { .. } }) { fail Failed { why: "Some computers didn't update." } }
-    out_line("Every computer runs ${s.state.update.sync.target}.")
+    let all = !s.state.update.sync.devices.any({ d => !(d.state is .UpToDate | .Restarting) })
+    out_line(if all { "Every computer runs ${s.state.update.sync.target}, or is restarting with it." } else { "Done. The computers above that can't be updated from here still run what they did." })
 }
