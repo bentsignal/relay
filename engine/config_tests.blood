@@ -63,3 +63,20 @@ test "settings from before presets keep their effects, and presets are kept" {
         assert Config.load("data", "Host").presets == c.presets
     }
 }
+
+test "settings from before inputs picked channels keep loading, and the choice is kept" {
+    let old = "{\"mixer\":{\"strips\":[{\"id\":1,\"name\":\"Mic\",\"source\":{\"Device\":{\"key\":\"k\",\"name\":\"USB\"}},\"routes\":[1]}]}}"
+    let c = std.json.decode<Config>(old)?
+    assert c.mixer.strips[0].channels.is_default()
+    c.mixer.strips[0].channels = proto.Channels { first: 8, count: 2 }
+    let back = std.json.decode<Config>(std.json.encode(c))?
+    assert back.mixer.strips[0].channels == proto.Channels { first: 8, count: 2 }
+}
+
+test "a strip on picked channels is named after them" {
+    let names = ["Input 1", "Input 2", "S/PDIF 1", "S/PDIF 2"]
+    assert channels_title("Scarlett 16i16", proto.Channels {}, names) == "Scarlett 16i16"
+    assert channels_title("Scarlett 16i16", proto.Channels { first: 2 }, names) == "S/PDIF 1-2"
+    assert channels_title("Scarlett 16i16", proto.Channels { first: 8 }, []) == "Scarlett 16i16 9-10"
+    assert channels_title("Scarlett 16i16", proto.Channels { first: 0, count: 1 }, names) == "Input 1"
+}

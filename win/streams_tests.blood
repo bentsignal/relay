@@ -67,3 +67,29 @@ test "a render stream's read takes what is there and pads silence only up to the
         Ring.close(move r)
     } }
 }
+
+test "a recording keeps the channels picked from many" {
+    assert picked(2, 0, 2) == (.Some(0), .Some(1))
+    assert picked(1, 0, 2) == (.Some(0), .Some(0))
+    assert picked(18, 8, 2) == (.Some(8), .Some(9))
+    assert picked(18, 4, 1) == (.Some(4), .Some(4))
+    assert picked(18, 17, 2) == (.Some(17), .Some(17))
+    assert picked(8, 8, 2) == (.None, .None)
+    assert picked(0, 0, 2) == (.None, .None)
+    provide { std.Unsafe } { provide { Api, Call, mac.Api } {
+        // Two frames of four channels: channel c of frame f is 10 * f + c.
+        let data = zalloc(32)
+        let p = std.ffi.MutPtr.from_raw<f32>(data)
+        for f in 0..2u64 { for c in 0..4u64 { p.write_at(f * 4 + c, (10 * f + c).to_f32()) } }
+        let out: Vec<f32> = []
+        stereo_from(data, 2, 4, picked(4, 2, 2), false, mut out)
+        assert out == [2.0, 3.0, 12.0, 13.0]
+        out.clear()
+        stereo_from(data, 2, 4, picked(4, 1, 1), false, mut out)
+        assert out == [1.0, 1.0, 11.0, 11.0]
+        out.clear()
+        stereo_from(data, 2, 4, picked(4, 0, 2), true, mut out)
+        assert out == [0.0, 0.0, 0.0, 0.0]
+        Api.mem_free(data)
+    } }
+}

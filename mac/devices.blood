@@ -22,6 +22,7 @@ priv const FRAME_SIZE: u32 = 0x6673_697a
 priv const VOLUME: u32 = 0x766f_6c6d
 priv const MUTE: u32 = 0x6d75_7465
 priv const UTF8: u32 = 0x0800_0100
+priv const ELEMENT_NAME: u32 = 0x6c63_686e
 
 /// A device as Relay lists it.
 @derive(Eq) pub struct Device {
@@ -157,12 +158,29 @@ priv fn le32(b: Vec<u8>, at: u64) -> u32 {
     b[at].to_u32() | b[at + 1].to_u32() << 8 | b[at + 2].to_u32() << 16 | b[at + 3].to_u32() << 24
 }
 
+/// What the device calls each of its first `n` channels on one side (kAudioObjectPropertyElementName),
+/// such as "S/PDIF 1"; empty when it names none.
+pub fn channel_names(id: u32, input: bool, n: u32) -> Vec<str> needs { Os } {
+    let scope = if input { SCOPE_INPUT } else { SCOPE_OUTPUT }
+    let names: Vec<str> = []
+    let any = false
+    for c in 0..std.num.min(n, 64u32) {
+        let name = text_at(id, Address { selector: ELEMENT_NAME, scope, element: c + 1 })
+        if !name.is_empty() { any = true }
+        names.push(name)
+    }
+    if any { names } else { [] }
+}
+
 /// A CFString property as text, or empty.
-priv fn text_of(id: u32, selector: u32) -> str needs { Os } {
+priv fn text_of(id: u32, selector: u32) -> str needs { Os } { text_at(id, Address { selector }) }
+
+priv fn text_at(id: u32, a: Address) -> str needs { Os } {
     let out: Vec<u64> = [0]
     let size: u32 = 8
     let none: Vec<u64> = [0]
-    if Api.property_ptr(id, Address { selector }, 0, none.view_of(), mut size, mut out.view_of_mut()) != 0 || out[0] == 0 { return "" }
+    if Api.has_property(id, a) == 0 { return "" }
+    if Api.property_ptr(id, a, 0, none.view_of(), mut size, mut out.view_of_mut()) != 0 || out[0] == 0 { return "" }
     let s = cf_text(out[0])
     Api.cf_release(out[0])
     s

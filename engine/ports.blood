@@ -110,8 +110,9 @@ pub linear enum Opened<T> {
     Failed { why: str }
 }
 
-/// Opens a capture, loopback or program stream and starts it on a worker. `pid` is used for `.App`.
-pub fn open_record(jobs: std.sync.Sink<Job>, kind: win.Kind, key: str, pid: u32, denoise: bool) -> Opened<mixer.Source> needs { win.Os, win.Opened, std.Unsafe } {
+/// Opens a capture, loopback or program stream and starts it on a worker. `pid` is used for `.App`;
+/// `channels` picks which of the device's it keeps.
+pub fn open_record(jobs: std.sync.Sink<Job>, kind: win.Kind, key: str, pid: u32, denoise: bool, channels: proto.Channels) -> Opened<mixer.Source> needs { win.Os, win.Opened, std.Unsafe } {
     let opened: Result<win.Stream, str> = try {
         .Ok(if kind == .App { win.Stream.open_app(pid)? } else { win.Stream.open(kind, key, true)? })
     } catch { win.Error { what, hr } => .Err(open_failure(what, hr)) }
@@ -119,6 +120,7 @@ pub fn open_record(jobs: std.sync.Sink<Job>, kind: win.Kind, key: str, pid: u32,
         .Ok(s) => s
         .Err(why) => return .Failed { why }
     }
+    if !channels.is_default() { stream.pick(channels.first, channels.count) }
     let rate = stream.rate
     let (writer, reader) = mixer.pipe(rate, rate.to_u64() / 2)
     let port = std.sync.Shared.new(PortCtl { stream, denoise: std.sync.Atomic.new(denoise), done: std.sync.Atomic.new(false) })

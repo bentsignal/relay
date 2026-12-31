@@ -57,3 +57,48 @@ test "sound is shared once something of this computer's goes to the peer" {
     assert shares_sound(m, "ab12")
     assert !shares_sound(m, "cd34")
 }
+
+test "a strip saved before inputs picked channels records the first two" {
+    let old = "{\"id\":1,\"name\":\"Mic\",\"source\":{\"Device\":{\"key\":\"k\",\"name\":\"USB\"}}}"
+    let s = std.json.decode<Strip>(old)?
+    assert s.channels == Channels {} && s.channels.is_default()
+    let d = std.json.decode<DeviceInfo>("{\"key\":\"k\",\"name\":\"USB\"}")?
+    assert d.channels == 2 && d.channel_names.is_empty()
+    let c = ClientMsg.Command { command: .SetStripChannels { id: 3, channels: Channels { first: 8, count: 2 } } }
+    assert std.json.decode<ClientMsg>(std.json.encode(c))? == c
+}
+
+test "channels are written and read as people count them" {
+    assert Channels {}.text() == "1-2"
+    assert Channels { first: 8 }.text() == "9-10"
+    assert Channels { first: 2, count: 1 }.text() == "3"
+    assert Channels.parse("9-10") == .Some(Channels { first: 8, count: 2 })
+    assert Channels.parse(" 4+5 ") == .Some(Channels { first: 3, count: 2 })
+    assert Channels.parse("3") == .Some(Channels { first: 2, count: 1 })
+    assert Channels.parse("Default") == .Some(Channels {})
+    assert Channels.parse("0") == .None
+    assert Channels.parse("9-11") == .None
+    assert Channels.parse("left") == .None
+    assert Channels.parse("1-2-3") == .None
+}
+
+test "channels take the device's names" {
+    let names = ["Input 1", "Input 2", "S/PDIF L", "S/PDIF R", "Loopback", ""]
+    assert Channels { first: 2 }.name(names) == "S/PDIF L/R"
+    assert Channels { first: 0 }.name(names) == "Input 1-2"
+    assert Channels { first: 0 }.name(["S/PDIF 1", "S/PDIF 2"]) == "S/PDIF 1-2"
+    assert Channels { first: 0 }.name(["Input 2", "Input 1"]) == "Input 2/1"
+    assert Channels { first: 3, count: 1 }.name(names) == "S/PDIF R"
+    assert Channels { first: 3 }.name(names) == "S/PDIF R / Loopback"
+    assert Channels { first: 4 }.name(names) == "Loopback"
+    assert Channels { first: 6 }.name(names) == ""
+    assert Channels {}.name([]) == ""
+}
+
+test "a device offers its pairs, then each channel" {
+    let c = channel_choices(5)
+    assert c.len() == 2 + 5
+    assert c[0] == Channels { first: 0, count: 2 } && c[1] == Channels { first: 2, count: 2 }
+    assert c[2] == Channels { first: 0, count: 1 } && c[6] == Channels { first: 4, count: 1 }
+    assert channel_choices(2).len() == 3
+}

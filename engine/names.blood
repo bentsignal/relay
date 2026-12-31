@@ -27,6 +27,14 @@ pub fn source_name(src: proto.Source) -> str {
     }
 }
 
+/// A strip's name for the channels it records: what the device calls them ("S/PDIF 1-2"), or `base`
+/// and their numbers ("Scarlett 16i16 9-10"); just `base` for the first two.
+pub fn channels_title(base: str, channels: proto.Channels, names: [str]) -> str {
+    if channels.is_default() { return base.clone() }
+    let n = channels.name(names)
+    if n.is_empty() { "${base} ${channels.text()}" } else { n }
+}
+
 pub fn sink_name(sink: proto.Sink) -> str {
     match sink {
         .Device { name, .. } => short_device_name(name)

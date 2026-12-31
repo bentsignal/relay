@@ -19,6 +19,8 @@ namespace win
     /// Windows' mix format, which shared streams run at.
     pub rate: u32 = 48000
     pub channels: u16 = 2
+    /// What the device calls each channel, when it says (a Mac does); Windows doesn't.
+    pub channel_names: Vec<str> = []
 }
 
 /// Whether an endpoint belongs to one of Relay's USB devices (pid.codes 1209, products 1 to 3), from

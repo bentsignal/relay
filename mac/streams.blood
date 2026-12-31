@@ -177,6 +177,10 @@ pub fn Stream.close(move s: Stream) needs { Os } {
 /// 0, or Core Audio's status.
 pub fn Stream.start(s: Stream) -> i32 needs { Os } { Api.io_start(s.io) }
 
+/// Records `count` channels (1 or 2; one is heard on both sides) from the device's channel `first`,
+/// counting from 0, instead of the first two. Before `record_with`.
+pub fn Stream.pick(s: Stream, first: u16, count: u16) needs { Os } { Api.io_pick(s.io, first.to_u32(), count.to_u32()) }
+
 pub fn Stream.halt(s: Stream) needs { Os } { Api.io_stop(s.io) }
 
 /// Takes recorded frames, `width` channels each, into `out`, as many as there are and fit; returns

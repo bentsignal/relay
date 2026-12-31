@@ -26,7 +26,8 @@ pub fn mac_endpoints(flow: Flow) -> Vec<Endpoint> needs { Os } {
         let channels = if input { d.inputs } else { d.outputs }
         if d.hidden || channels == 0 || d.uid.is_empty() { continue }
         let name = if d.name.is_empty() { d.uid.clone() } else { d.name.clone() }
-        found.push(Endpoint { key: mac_key(input, d.uid), is_relay: d.uid.starts_with(MAC_RELAY_UIDS), name, flow, is_default: d.uid == default, rate: d.rate, channels: channels.to_u16() })
+        let channel_names = if input && channels > 2 { mac.channel_names(d.id, true, channels) } else { [] }
+        found.push(Endpoint { key: mac_key(input, d.uid), is_relay: d.uid.starts_with(MAC_RELAY_UIDS), name, flow, is_default: d.uid == default, rate: d.rate, channels: channels.to_u16(), channel_names })
     }
     found
 }
@@ -144,6 +145,10 @@ pub fn mac_record_with(s: Stream, heard: [f32] -> ()) needs { Os } {
 
 pub fn mac_play_with(s: Stream, fill: (mut [f32], u64) -> u64) needs { Os } {
     s.on_mac.play_with(fill)
+}
+
+pub fn mac_pick(s: Stream, first: u16, count: u16) needs { Os } {
+    if s.on_mac.is_open() { s.on_mac.pick(first, count) }
 }
 
 pub fn mac_stop(s: Stream) needs { Os } {

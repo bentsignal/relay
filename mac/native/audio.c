@@ -1,7 +1,7 @@
 // What Blood can't do for Core Audio: run on its realtime thread. An IOProc moves a device's
-// first channels to or from a ring that one Blood thread fills or empties, and wakes that thread
-// each cycle. The ring is stereo, or wider for Relay's engine device. Property listeners count
-// changes for Blood to poll.
+// first channels (or, recording, the ones picked) to or from a ring that one Blood thread fills or
+// empties, and wakes that thread each cycle. The ring is stereo, or wider for Relay's engine device.
+// Property listeners count changes for Blood to poll.
 #include <CoreAudio/CoreAudio.h>
 #include <dispatch/dispatch.h>
 #include <stdatomic.h>
@@ -15,6 +15,9 @@ typedef struct RelayIo {
     int input;
     // Channels per frame in the ring, at most MOST_WIDTH.
     uint32_t width;
+    // A recording takes `take` channels (0: `width`) from the device's channel `first`, counting
+    // from 0. Set before the IOProc starts (relay_io_pick).
+    uint32_t first, take;
     float *ring;
     uint64_t room;
     _Atomic uint64_t written, taken;
@@ -28,17 +31,20 @@ typedef struct RelayIo {
 
 #define MOST_WIDTH 16
 
-// Up to `most` channels of an AudioBufferList: where each starts and how far apart its samples are.
-static int channels_of(const AudioBufferList *list, int most, float **at, uint32_t *stride, uint32_t *frames) {
+// Up to `most` channels of an AudioBufferList after the first `skip`: where each starts and how far
+// apart its samples are.
+static int channels_of(const AudioBufferList *list, uint32_t skip, int most, float **at, uint32_t *stride, uint32_t *frames) {
     int n = 0;
+    uint32_t seen = 0;
     *frames = 0;
     if (!list) return 0;
     for (UInt32 b = 0; b < list->mNumberBuffers && n < most; b++) {
         const AudioBuffer *buf = &list->mBuffers[b];
-        if (!buf->mData || buf->mNumberChannels == 0) continue;
+        if (!buf->mData || buf->mNumberChannels == 0) { seen += buf->mNumberChannels; continue; }
         uint32_t f = buf->mDataByteSize / (sizeof(float) * buf->mNumberChannels);
         if (*frames == 0 || f < *frames) *frames = f;
-        for (UInt32 c = 0; c < buf->mNumberChannels && n < most; c++) {
+        for (UInt32 c = 0; c < buf->mNumberChannels && n < most; c++, seen++) {
+            if (seen < skip) continue;
             at[n] = (float *)buf->mData + c;
             stride[n] = buf->mNumberChannels;
             n++;
@@ -61,7 +67,8 @@ static OSStatus io_proc(AudioObjectID device, const AudioTimeStamp *now, const A
     uint32_t stride[MOST_WIDTH], frames;
     uint32_t w_ch = io->width;
     if (io->input) {
-        int n = channels_of(in, (int)w_ch, at, stride, &frames);
+        uint32_t take = io->take && io->take < w_ch ? io->take : w_ch;
+        int n = channels_of(in, io->first, (int)take, at, stride, &frames);
         uint64_t w = atomic_load_explicit(&io->written, memory_order_relaxed);
         uint64_t t = atomic_load_explicit(&io->taken, memory_order_acquire);
         uint64_t free_frames = io->room - (w - t);
@@ -81,7 +88,7 @@ static OSStatus io_proc(AudioObjectID device, const AudioTimeStamp *now, const A
         atomic_store_explicit(&io->period, frames, memory_order_relaxed);
     } else {
         silence(out);
-        int n = channels_of(out, (int)w_ch, at, stride, &frames);
+        int n = channels_of(out, 0, (int)w_ch, at, stride, &frames);
         uint64_t t = atomic_load_explicit(&io->taken, memory_order_relaxed);
         uint64_t ready = atomic_load_explicit(&io->written, memory_order_acquire) - t;
         uint64_t count = ready < frames ? ready : frames;
@@ -132,6 +139,14 @@ uint64_t relay_io_open(uint32_t device, int32_t input, uint64_t room, uint32_t w
     }
     for (size_t i = 0; i < sizeof WATCHED / sizeof WATCHED[0]; i++) AudioObjectAddPropertyListener(device, &WATCHED[i], on_device_change, io);
     return (uint64_t)io;
+}
+
+// Records `take` channels (1 or 2; with one, it is heard on both sides of a stereo ring) from the
+// device's channel `first`, counting from 0, instead of the first ones. Before relay_io_start.
+void relay_io_pick(uint64_t handle, uint32_t first, uint32_t take) {
+    RelayIo *io = (RelayIo *)handle;
+    io->first = first;
+    io->take = take;
 }
 
 int32_t relay_io_start(uint64_t handle) { return AudioDeviceStart(((RelayIo *)handle)->device, ((RelayIo *)handle)->proc); }

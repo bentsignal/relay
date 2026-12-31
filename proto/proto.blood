@@ -72,6 +72,8 @@ pub struct Strip {
     pub routes: Vec<u32> = []
     pub effects: Effects = Effects {}
     pub status: PortStatus = .Idle
+    /// Which of a capture device's channels it records (`.Device` sources only).
+    pub channels: Channels = Channels {}
 }
 
 @derive(Eq, std.Json)
@@ -102,6 +104,8 @@ pub struct DeviceInfo {
     pub is_relay: bool = false
     pub sample_rate: u32 = 48000
     pub channels: u16 = 2
+    /// What the device calls each channel, when it says (a Mac's "S/PDIF L"); empty otherwise.
+    pub channel_names: Vec<str> = []
 }
 
 @derive(Eq, std.Json)
@@ -552,6 +556,8 @@ pub enum Command {
     DeletePreset { name: str }
     /// Starts Relay, in the background, when the user signs in, or stops doing so.
     SetStartAtLogin { on: bool }
+    /// Which of its device's channels a strip records.
+    SetStripChannels { id: u32, channels: Channels }
 }
 
 /// What the window sends.

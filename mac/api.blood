@@ -42,6 +42,7 @@ pub shareable extern service Api {
     // native/audio.c
     fn io_open(device: u32, input: i32, room: u64, width: u32, mut status: i32) -> u64 = "relay_io_open";
     fn io_start(io: u64) -> i32 = "relay_io_start";
+    fn io_pick(io: u64, first: u32, take: u32) = "relay_io_pick";
     fn io_stop(io: u64) = "relay_io_stop";
     fn io_wake(io: u64) = "relay_io_wake";
     fn io_close(io: u64) = "relay_io_close";

@@ -71,8 +71,8 @@ pub fn Tuner.close(move t: Tuner) needs { video.Os, std.Unsafe } {
     }
 }
 
-/// Opens a stream that hands the engine the device's sound as it comes.
-priv fn open_ear(jobs: std.sync.Sink<Job>, kind: win.Kind, key: str) -> Opened<mixer.PipeReader> needs { win.Os, std.Unsafe } {
+/// Opens a stream that hands the engine the device's sound as it comes, from the strip's `channels`.
+priv fn open_ear(jobs: std.sync.Sink<Job>, kind: win.Kind, key: str, channels: proto.Channels) -> Opened<mixer.PipeReader> needs { win.Os, std.Unsafe } {
     let opened: Result<win.Stream, str> = try { .Ok(win.Stream.open(kind, key, false)?) } catch {
         win.Error { what, hr } => .Err("couldn't ${what} (0x${std.text.fmt_hex_u64(hr.to_u64(), 8)})")
     }
@@ -80,6 +80,7 @@ priv fn open_ear(jobs: std.sync.Sink<Job>, kind: win.Kind, key: str) -> Opened<m
         .Ok(s) => s
         .Err(why) => return .Failed { why }
     }
+    if !channels.is_default() { stream.pick(channels.first, channels.count) }
     let rate = stream.rate
     // Two seconds of room: the engine reads it every few milliseconds.
     let (writer, reader) = mixer.pipe(rate, rate.to_u64() * 2)
@@ -223,7 +224,8 @@ priv fn Engine.mic_listen(mut e: Engine, take: Option<proto.Take>, seconds: f32)
     e.stop_ear()
     e.stop_playing()
     let .Some((kind, key)) = e.ear_of(strip) else { return e.mic_failed("This input has no microphone to listen to.") }
-    match move open_ear(e.jobs, kind, key) {
+    let channels = if e.strip_at(strip) is .Some(i) { e.cfg.mixer.strips[i].channels } else { proto.Channels {} }
+    match move open_ear(e.jobs, kind, key, channels) {
         .Running { port, end } => {
             let rate = end.rate()
             let s = std.f32.clamp(seconds, 1.0, 30.0)

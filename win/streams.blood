@@ -50,6 +50,9 @@ pub struct Stream {
     failure: Atomic<u32>
     moved: Atomic<u64>
     gaps: Atomic<u64>
+    /// The channels a recording keeps (`pick`): from `pick_first`, two or one.
+    pick_first: u16 = 0
+    pick_count: u16 = 2
     /// The Core Audio stream on a Mac (`mac.blood`).
     on_mac: mac.Stream = mac.Stream.none()
 }
@@ -193,6 +196,14 @@ priv fn float_format(at: u64, rate: u32, channels: u16, mask: u32) -> u64 needs 
     at
 }
 
+/// Records only channel `first` (from 0) and the one after it, or with `count` 1 that one channel on
+/// both sides, instead of the first two. Call it before `pump`.
+pub fn Stream.pick(mut s: Stream, first: u16, count: u16) needs { Os } {
+    s.pick_first = first
+    s.pick_count = count
+    if std.os.target() is .MacOs { mac_pick(s, first, count) }
+}
+
 /// Moves sound until `stop` or a failure: a capture, loopback or app stream writes into `ring`, a
 /// render stream plays from it (silence when it runs dry). Blocks, so call it on a thread of its
 /// own; it gives that thread "Pro Audio" priority while it runs. A failure, such as the device
@@ -248,6 +259,7 @@ priv fn Stream.record(s: Stream, heard: [f32] -> ()) -> i32 needs { Os, std.Unsa
     let samples: Vec<f32> = Vec.with_capacity(16384)
     let p = s.scratch
     let channels = s.channels.to_u64()
+    let picks = picked(channels, s.pick_first.to_u64(), s.pick_count.to_u64())
     while !s.stopping.load(.Acquire) {
         // Loopback of a quiet device has nothing to say: no events and no sound.
         let _ = Api.wait(s.event, 100)
@@ -262,7 +274,7 @@ priv fn Stream.record(s: Stream, heard: [f32] -> ()) -> i32 needs { Os, std.Unsa
             // AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT
             if flags & 1 != 0 { let _ = s.gaps.fetch_add(1, .Relaxed) }
             samples.clear()
-            stereo_from(rd64(p, 0), frames, channels, flags & 2 != 0, mut samples)
+            stereo_from(rd64(p, 0), frames, channels, picks, flags & 2 != 0, mut samples)
             heard(samples)
             let hr = Call.i1(method(s.io, IAudioCaptureClient_ReleaseBuffer), s.io, frames)
             if hr < 0 { return hr }
@@ -304,14 +316,24 @@ priv fn Stream.play(s: Stream, fill: (mut [f32], u64) -> u64) -> i32 needs { Os,
     0
 }
 
-/// The device's samples as stereo: mono doubled, the first two channels of more.
-priv fn stereo_from(data: u64, frames: u64, channels: u64, silent: bool, mut to: Vec<f32>) needs { std.Unsafe } {
+/// Which of a device's `channels` left and right come from, for a pick of `count` (1 or 2) from
+/// `first`: a channel past the device's last is silence, and one channel, or a pair whose second
+/// isn't there (a mono device), is heard on both sides.
+pub fn picked(channels: u64, first: u64, count: u64) -> (Option<u64>, Option<u64>) {
+    let l: Option<u64> = if first < channels { .Some(first) } else { .None }
+    let r: Option<u64> = if count >= 2 && first + 1 < channels { .Some(first + 1) } else { l }
+    (l, r)
+}
+
+/// The device's interleaved samples as stereo, from the channels `picked` chose.
+priv fn stereo_from(data: u64, frames: u64, channels: u64, picks: (Option<u64>, Option<u64>), silent: bool, mut to: Vec<f32>) needs { std.Unsafe } {
     let p = std.ffi.Ptr.from_raw<f32>(data)
+    let (l, r) = picks
     for i in 0..frames {
-        if silent || channels == 0 { to.push(0.0); to.push(0.0); continue }
-        let l = p.read_at(i * channels)
-        to.push(l)
-        to.push(if channels > 1 { p.read_at(i * channels + 1) } else { l })
+        if silent { to.push(0.0); to.push(0.0); continue }
+        let at = i * channels
+        to.push(match l { .Some(c) => p.read_at(at + c), .None => 0.0 })
+        to.push(match r { .Some(c) => p.read_at(at + c), .None => 0.0 })
     }
 }
 

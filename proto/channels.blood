@@ -1,0 +1,77 @@
+/// Which of a device's channels an input records. Most devices have two and give both; an audio
+/// interface may have many, of which an input takes a pair or one.
+namespace proto
+
+/// The most channels of a device an input can pick from.
+pub const MOST_CHANNELS: u16 = 64
+
+/// `first` counts from 0. `count` is 2 for a pair (left and right) or 1 for one channel, heard on
+/// both sides. The default is what every input recorded before there was a choice: the first two,
+/// or the only one of a mono device.
+@derive(Copy, Eq, std.Json)
+pub struct Channels {
+    pub first: u16 = 0
+    pub count: u16 = 2
+}
+
+pub fn Channels.is_default(c: Channels) -> bool { c.first == 0 && c.count == 2 }
+
+/// "1-2", "9-10", or "3" for one channel, counted as people count them.
+pub fn Channels.text(c: Channels) -> str {
+    let a = c.first.to_u64() + 1
+    if c.count == 1 { "${a}" } else { "${a}-${a + 1}" }
+}
+
+/// "9-10" (or "9+10", "9/10") for a pair, "9" for one channel, "default" for the first two.
+pub fn Channels.parse(text: str) -> Option<Channels> {
+    let t = std.text.ascii_lower_str(text.trim())
+    if t == "default" || t == "stereo" { return .Some(Channels {}) }
+    let parts: Vec<str> = []
+    for sep in ["-", "+", "/"] { if parts.is_empty() && t.contains(sep) { for p in t.split(sep) { parts.push(p.trim()) } } }
+    if parts.is_empty() { parts.push(t.clone()) }
+    if parts.len() > 2 { return .None }
+    let a = std.num.parse_u64(parts[0]) ?? 0
+    if a == 0 || a > MOST_CHANNELS.to_u64() { return .None }
+    if parts.len() == 1 { return .Some(Channels { first: (a - 1).to_u16(), count: 1 }) }
+    let b = std.num.parse_u64(parts[1]) ?? 0
+    if b != a + 1 || b > MOST_CHANNELS.to_u64() { return .None }
+    .Some(Channels { first: (a - 1).to_u16(), count: 2 })
+}
+
+/// What the device calls the channels, when it names them: "S/PDIF L/R", "Analogue 3", or empty.
+pub fn Channels.name(c: Channels, names: [str]) -> str {
+    let i = c.first.to_u64()
+    let a = if i < names.len() { names[i].trim() } else { "" }
+    if c.count == 1 { return a }
+    let b = if i + 1 < names.len() { names[i + 1].trim() } else { "" }
+    if a.is_empty() && b.is_empty() { return "" }
+    if a.is_empty() || b.is_empty() { return "${a}${b}" }
+    // "S/PDIF 1" and "S/PDIF 2" share all but the last word: "S/PDIF 1-2", "Mic L/R".
+    let (pa, wa) = last_word(a)
+    let (pb, wb) = last_word(b)
+    if !pa.is_empty() && pa == pb {
+        let na = std.num.parse_u64(wa) ?? 0
+        let nb = std.num.parse_u64(wb) ?? 0
+        return "${pa} ${wa}${if na > 0 && nb == na + 1 { "-" } else { "/" }}${wb}"
+    }
+    "${a} / ${b}"
+}
+
+/// "S/PDIF L" as "S/PDIF" and "L"; a single word has no start.
+priv fn last_word(s: str) -> (str, str) {
+    let at: Option<u64> = try { .Some(s.rfind(" ")?) } catch { std.NotFound {} => .None }
+    match at {
+        .Some(i) => (s[0..i].trim(), s[i + 1..s.len()].clone())
+        .None => ("", s.clone())
+    }
+}
+
+/// The choices for a device with `n` channels: each pair from the first, then each channel alone.
+pub fn channel_choices(n: u16) -> Vec<Channels> {
+    let out: Vec<Channels> = []
+    let most = std.num.min(n, MOST_CHANNELS)
+    let i: u16 = 0
+    while i + 1 < most { out.push(Channels { first: i, count: 2 }); i += 2 }
+    for c in 0..most { out.push(Channels { first: c, count: 1 }) }
+    out
+}

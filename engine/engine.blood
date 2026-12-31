@@ -170,7 +170,7 @@ pub fn list_devices() -> proto.Devices needs { video.Os, std.Unsafe } {
 }
 
 priv fn device_info(x: win.Endpoint) -> proto.DeviceInfo {
-    proto.DeviceInfo { key: x.key.clone(), name: x.name.clone(), is_default: x.is_default, is_relay: x.is_relay, sample_rate: x.rate, channels: x.channels }
+    proto.DeviceInfo { key: x.key.clone(), name: x.name.clone(), is_default: x.is_default, is_relay: x.is_relay, sample_rate: x.rate, channels: x.channels, channel_names: x.channel_names.clone() }
 }
 
 // ------------------------------------------------------------------ Ports
@@ -209,14 +209,14 @@ priv fn Engine.route_mask(e: Engine, routes: [u32]) -> u64 {
 
 pub fn Engine.virt_ready(e: Engine) -> bool { virt_state(e.virt) is .Ready }
 
-priv fn Engine.open_source(mut e: Engine, src: proto.Source, denoise: bool) -> (mixer.Source, Live, str) needs { video.Os, win.Opened, std.Unsafe, std.Log } {
+priv fn Engine.open_source(mut e: Engine, src: proto.Source, channels: proto.Channels, denoise: bool) -> (mixer.Source, Live, str) needs { video.Os, win.Opened, std.Unsafe, std.Log } {
     match src {
-        .Device { key, .. } => from_record(open_record(e.jobs, .Capture, key, 0, denoise))
-        .Loopback { key, .. } => from_record(open_record(e.jobs, .Loopback, key, 0, denoise))
+        .Device { key, .. } => from_record(open_record(e.jobs, .Capture, key, 0, denoise, channels))
+        .Loopback { key, .. } => from_record(open_record(e.jobs, .Loopback, key, 0, denoise, proto.Channels {}))
         .App { process } => {
             let pid = win.app_process(process)
             if pid == 0 { return (mixer.Source.silence(), .Nothing, "") }
-            from_record(open_record(e.jobs, .App, "", pid, denoise))
+            from_record(open_record(e.jobs, .App, "", pid, denoise, proto.Channels {}))
         }
         .Virtual { index } => {
             if !e.has_virtual(.Speaker, index) || !e.virt_ready() { return (mixer.Source.silence(), .Nothing, "") }
@@ -367,7 +367,7 @@ pub fn Engine.build_strip(mut e: Engine, id: u32) needs { video.Os, win.Opened, 
             .None => return
         }
     }
-    let (source, live, why) = e.open_source(strip.source, strip.effects.denoise)
+    let (source, live, why) = e.open_source(strip.source, strip.channels, strip.effects.denoise)
     let status: proto.PortStatus = if strip.source is .None { .Idle } else { port_status(live, e.source_missing(strip.source), why) }
     if rebuilding {
         e.send(mixer.MixerCmd<mixer.NoProcessor>.set_strip_source(slot, source))
@@ -456,11 +456,27 @@ pub fn Engine.handle(mut e: Engine, cmd: proto.Command) needs { video.Os, win.Op
         .SetStripSource { id, source } => {
             match e.strip_index(id) {
                 .Some(i) => {
-                    let old_title = e.source_display_name(e.cfg.mixer.strips[i].source)
+                    let old_title = e.strip_title(e.cfg.mixer.strips[i].source, e.cfg.mixer.strips[i].channels)
                     let new_title = e.source_display_name(source)
                     let s = e.cfg.mixer.strips[i]
                     if s.name.is_empty() || s.name == old_title { e.cfg.mixer.strips[i].name = new_title }
+                    // Another device has channels of its own.
+                    if e.cfg.mixer.strips[i].source != source { e.cfg.mixer.strips[i].channels = proto.Channels {} }
                     e.cfg.mixer.strips[i].source = source.clone()
+                }
+                .None => return
+            }
+            e.build_strip(id)
+            e.changed()
+        }
+        .SetStripChannels { id, channels } => {
+            let pick = proto.Channels { first: std.num.min(channels.first, proto.MOST_CHANNELS - 1), count: if channels.count == 1 { 1 } else { 2 } }
+            match e.strip_index(id) {
+                .Some(i) => {
+                    let s = e.cfg.mixer.strips[i].clone()
+                    if s.channels == pick { return }
+                    if s.name.is_empty() || s.name == e.strip_title(s.source, s.channels) { e.cfg.mixer.strips[i].name = e.strip_title(s.source, pick) }
+                    e.cfg.mixer.strips[i].channels = pick
                 }
                 .None => return
             }
@@ -777,6 +793,13 @@ priv fn Engine.source_display_name(e: Engine, source: proto.Source) -> str {
         .Virtual { index } => e.speaker_title(index)
         _ => source_name(source)
     }
+}
+
+/// A strip's name from its source and the channels it records (`channels_title`).
+priv fn Engine.strip_title(e: Engine, source: proto.Source, channels: proto.Channels) -> str {
+    let names: Vec<str> = []
+    if source is .Device { key, .. } { for d in e.devices.inputs { if d.key == key { names = d.channel_names.clone() } } }
+    channels_title(e.source_display_name(source), channels, names.view_of())
 }
 
 pub fn Engine.peer_name(e: Engine, id: str) -> str {
