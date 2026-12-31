@@ -20,9 +20,9 @@ image = bpy.data.images.load(shot)
 aspect = image.size[0] / image.size[1]
 bpy.ops.mesh.primitive_plane_add(size=1)
 plane = bpy.context.object
-plane.scale = (2.5, 2.5 / aspect, 1)
+plane.scale = (4.3, 4.3 / aspect, 1)
 plane.rotation_euler = (math.radians(90 - 6), math.radians(2), math.radians(-34))
-plane.location = (1.0, 0.5, -0.05)
+plane.location = (1.45, 0.75, -0.03)
 
 material = bpy.data.materials.new('shot')
 material.use_nodes = True
@@ -47,14 +47,14 @@ camera_data = bpy.data.cameras.new('camera')
 camera_data.lens = 50
 camera_data.sensor_width = 36
 camera_data.dof.use_dof = True
-camera_data.dof.aperture_fstop = 0.3
+camera_data.dof.aperture_fstop = 0.14
 camera = bpy.data.objects.new('camera', camera_data)
 scene.collection.objects.link(camera)
 camera.location = (0, -4.2, 0)
 camera.rotation_euler = (math.radians(90), 0, 0)
 scene.camera = camera
 bpy.context.view_layer.update()
-focus = plane.matrix_world @ Vector((-0.22, 0.05, 0))
+focus = plane.matrix_world @ Vector((-0.3, 0.0, 0))
 camera_data.dof.focus_distance = (focus - camera.location).dot(Vector((0, 1, 0)))
 
 world = bpy.data.worlds.new('world')
@@ -63,7 +63,7 @@ scene.world = world
 
 scene.render.engine = 'CYCLES'
 cycles = scene.cycles
-cycles.samples = 256
+cycles.samples = int(__import__('os').environ.get('OG_SAMPLES', 256))
 cycles.use_denoising = True
 prefs = bpy.context.preferences.addons['cycles'].preferences
 for kind in ('OPTIX', 'CUDA'):
