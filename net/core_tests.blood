@@ -234,3 +234,20 @@ test "an unanswered dial says the device can't be reached" {
     run_for(mut w, mut a, mut b, 3500)
     assert state_of(a, b.me.id) == .Refused("Can't reach it (check its firewall)")
 }
+
+test "a device that isn't paired can't send application messages" {
+    let w = Wire {}
+    let a = core_of(1, "Ay")
+    let b = core_of(2, "Bee")
+    ask(mut w, mut a, mut b)
+    // A has a session, but B hasn't let it in: what A says on it goes nowhere.
+    assert !a.send_message(b.me.id, "relay.update", "{}")
+    a.sessions[0].send_ctrl(.App { kind: "relay.update", body: "{}" })
+    run_for(mut w, mut a, mut b, 200)
+    for e in b.events { assert !(e is .Message { .. }) }
+    b.accept(a.me.id, w.now)
+    run_for(mut w, mut a, mut b, 50)
+    assert a.send_message(b.me.id, "relay.update", "{}")
+    run_for(mut w, mut a, mut b, 50)
+    assert b.events.any({ e => e is .Message { kind, .. } && kind == "relay.update" })
+}

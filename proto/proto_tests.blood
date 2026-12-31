@@ -102,3 +102,24 @@ test "a device offers its pairs, then each channel" {
     assert c[2] == Channels { first: 0, count: 1 } && c[6] == Channels { first: 4, count: 1 }
     assert channel_choices(2).len() == 3
 }
+
+test "what devices say about the Relay they run comes through, and older ones still read" {
+    let r = Runs { version: "0.0.41", dev: .Some(DevBuild { pr: 0, title: "main", commit: "1a2b3c4d" }), platform: .Macos, installed: true }
+    assert std.json.decode<Runs>(std.json.encode(r))? == r
+    let t = Target { dev: .Some(DevBuild { pr: 12, commit: "ff00" }) }
+    assert std.json.decode<Target>(std.json.encode(t))? == t
+    for st in [SyncState.Behind, .Failed { why: "offline" }, .Cant { why: "not installed" }] { assert std.json.decode<SyncState>(std.json.encode(st))? == st }
+    // From a Relay before Update all: no runs, no sync, no commit.
+    let old = std.json.decode<Peer>("{\"id\":\"ab12\",\"name\":\"Mac\",\"version\":\"0.3.0\"}")?
+    assert old.runs.is_none() && old.version == "0.3.0"
+    assert std.json.decode<Update>("{\"current\":\"0.3.0\"}")?.sync == Sync {}
+    assert std.json.decode<DevBuild>("{\"pr\":3,\"title\":\"Three\"}")?.commit.is_empty()
+    assert std.json.decode<ClientMsg>(std.json.encode(ClientMsg.Command { command: .UpdateAll }))? == ClientMsg.Command { command: .UpdateAll }
+}
+
+test "Update all is offered while a device is behind" {
+    let s = Sync { devices: [SyncDevice { runs: "Relay 0.3.1" }, SyncDevice { id: "ab12", state: .Cant { why: "old" } }] }
+    assert !s.behind()
+    s.devices[1].state = .Behind
+    assert s.behind()
+}

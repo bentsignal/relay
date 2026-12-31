@@ -517,7 +517,8 @@ priv fn Core.on_ctrl(mut c: Core, j: u64, msg: Ctrl, now: u64) {
             c.peers[p].name = clip_name(name)
             c.changed = true
         }
-        .App { kind, body } => c.events.push(.Message { peer, kind: kind.clone(), body: body.clone() }),
+        // Only from a device this one paired with: it can ask for things, such as updating Relay.
+        .App { kind, body } => if c.sessions[j].accepted && c.peers[p].paired { c.events.push(.Message { peer, kind: kind.clone(), body: body.clone() }) },
     }
 }
 

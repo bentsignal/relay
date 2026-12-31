@@ -272,6 +272,8 @@ pub struct Peer {
     pub stats: LinkStats = LinkStats {}
     /// The streams the peer is sending us now.
     pub incoming: Vec<RemoteStream> = []
+    /// Which Relay it runs, when it is connected and paired and its Relay says so.
+    pub runs: Option<Runs> = .None
 }
 
 @derive(Eq, std.Json)
@@ -360,11 +362,14 @@ pub struct Build {
     pub version: str = ""
     /// When it was made, in seconds since 1970; 0 for the released Relay.
     pub made: i64 = 0
+    /// The commit a build to try was made from. Windows and the Mac number their builds apart, so this is
+    /// what says two of them are the same.
+    pub commit: str = ""
 }
 
 /// What `dev.json` beside the programs says this copy is: a build to try, with settings of its own.
 @derive(Eq, std.Json)
-pub struct DevBuild { pub pr: u64 = 0, pub title: str = "" }
+pub struct DevBuild { pub pr: u64 = 0, pub title: str = "", pub commit: str = "" }
 
 @derive(Eq, std.Json)
 pub struct Update {
@@ -385,7 +390,68 @@ pub struct Update {
     /// Said in place of the builds while there are none: that they are being looked up, that there are
     /// none, or what went wrong.
     pub builds_note: str = ""
+    /// This computer and the connected devices, and whether Update all would change any (`UpdateAll`).
+    pub sync: Sync = Sync {}
 }
+
+/// Which Relay a device runs, as connected, paired devices tell each other.
+@derive(Eq, std.Json)
+pub struct Runs {
+    pub version: str = ""
+    /// Set on a build to try.
+    pub dev: Option<DevBuild> = .None
+    pub platform: Platform = .Other
+    /// Installed with Relay's installer, so it can update itself and change builds.
+    pub installed: bool = false
+    pub offer_builds: bool = false
+}
+
+/// Where Update all takes every device: the release `version`, or with `dev` a build to try, the same
+/// commit on every system.
+@derive(Eq, std.Json)
+pub struct Target {
+    pub version: str = ""
+    pub dev: Option<DevBuild> = .None
+}
+
+/// Where a device is, against the target of Update all.
+@derive(Eq, std.Json)
+pub enum SyncState {
+    UpToDate
+    /// Runs another version or build; Update all changes it.
+    Behind
+    /// Downloading the target.
+    Updating
+    Restarting
+    Failed { why: str }
+    /// Can't be changed from here, and why.
+    Cant { why: str }
+}
+
+/// One device in Update all.
+@derive(Eq, std.Json)
+pub struct SyncDevice {
+    /// Empty for this computer.
+    pub id: str = ""
+    pub name: str = ""
+    pub platform: Platform = .Other
+    /// What it runs, said for the user: "Relay 0.3.1", "main 1a2b3c4".
+    pub runs: str = ""
+    pub state: SyncState = .UpToDate
+}
+
+@derive(Eq, std.Json)
+pub struct Sync {
+    /// What Update all brings every device to, said as `SyncDevice.runs` is; empty when unknown.
+    pub target: str = ""
+    /// Update all is under way.
+    pub running: bool = false
+    /// This computer first, then each connected, paired device.
+    pub devices: Vec<SyncDevice> = []
+}
+
+/// Whether a device in Update all would be changed by it.
+pub fn Sync.behind(s: Sync) -> bool { s.devices.any({ d => d.state is .Behind }) }
 
 // ------------------------------------------------------------------ Engine
 
@@ -558,6 +624,9 @@ pub enum Command {
     SetStartAtLogin { on: bool }
     /// Which of its device's channels a strip records.
     SetStripChannels { id: u32, channels: Channels }
+    /// Brings this computer and every connected, paired device to the same Relay: the newest release, or
+    /// the newest of the build to try this one runs. The others restart first, this one last.
+    UpdateAll
 }
 
 /// What the window sends.

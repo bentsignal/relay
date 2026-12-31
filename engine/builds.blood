@@ -12,7 +12,7 @@ pub fn dev_list_path() -> str { if std.os.target() is .MacOs { MAC_DEV_LIST } el
 pub struct Listed { pub info: proto.Build, pub release: Release }
 
 @derive(std.Json) struct Listing { builds: Vec<OneBuild> = [] }
-@derive(std.Json) struct OneBuild { pr: u64 = 0, title: str = "", version: str = "", file: str = "", sha256: str = "", size: u64 = 0, made: i64 = 0 }
+@derive(std.Json) struct OneBuild { pr: u64 = 0, title: str = "", version: str = "", file: str = "", sha256: str = "", size: u64 = 0, made: i64 = 0, commit: str = "" }
 
 /// The builds in a list, newest first. Leaves out what cannot be installed.
 pub fn builds_in(text: str) -> Vec<Listed> fails { std.json.Bad } {
@@ -20,7 +20,7 @@ pub fn builds_in(text: str) -> Vec<Listed> fails { std.json.Bad } {
     for b in std.json.decode<Listing>(text)?.builds {
         if !safe_name(b.file) || b.sha256.len() != 64 || b.size == 0 { continue }
         let release = Release { version: b.version.clone(), file: b.file.clone(), sha256: std.text.ascii_lower_str(b.sha256), bytes: b.size, tag: "dev" }
-        let one = Listed { info: proto.Build { pr: b.pr, title: b.title.clone(), version: b.version.clone(), made: b.made }, release }
+        let one = Listed { info: proto.Build { pr: b.pr, title: b.title.clone(), version: b.version.clone(), made: b.made, commit: b.commit.clone() }, release }
         let older = [o.clone() for o in out if !newer(o.release.version, b.version)]
         out = [o.clone() for o in out if newer(o.release.version, b.version)]
         out.push(one)
