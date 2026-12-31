@@ -2,3 +2,6 @@ art/build
 .vercel
 .env*
 __pycache__
+
+.vercel
+.env*
