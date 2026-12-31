@@ -33,6 +33,8 @@ priv const INPUTS: str = "Inputs:
   relayctl input remove|rename|gain|mute|unmute|source <input> [...]
       relayctl input gain Mic -6          relayctl input mute Mic [on|off]
       relayctl input rename 3 Headset     relayctl input source Mic device:USB Microphone
+  relayctl input channels <input> [9-10|9|default|NAME]   which of a device's channels it records:
+      a pair, one (heard on both sides), the first two, or a name from relayctl devices (S/PDIF 1-2)
   relayctl route <input> <output> [on|off]   (also: relayctl input route ...)
   Sources: device:<capture device>, loopback:<output device>, app:<program, e.g. Spotify.exe>,
            virtual (what apps play to Relay; virtual:N for others), network:<computer>[:<stream>],

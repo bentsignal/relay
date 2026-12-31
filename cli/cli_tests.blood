@@ -135,3 +135,16 @@ test "programs are found by file name or name, once each" {
     assert lines[0] == "Spotify  80 %  playing  on S2719DGF (NVIDIA High Definition Audio)  (Spotify.exe)"
     assert lines[2] == "Discord  100 %, muted  on S2719DGF (NVIDIA High Definition Audio)  (Discord.exe)"
 }
+
+test "channels are typed as numbers or as the device names them" {
+    let d = proto.DeviceInfo { key: "sc", name: "Scarlett 16i16", channels: 18, channel_names: ["Input 1", "Input 2", "Input 3", "Input 4", "Input 5", "Input 6", "Loop 1", "Loop 2", "S/PDIF 1", "S/PDIF 2"] }
+    assert pick_channels("9-10", d)? == proto.Channels { first: 8, count: 2 }
+    assert pick_channels("s/pdif 1-2", d)? == proto.Channels { first: 8, count: 2 }
+    assert pick_channels("Input 3", d)? == proto.Channels { first: 2, count: 1 }
+    assert pick_channels("default", d)? == proto.Channels {}
+    assert (try { let _ = pick_channels("19", d)?; 0u8 } catch { Failed { code, .. } => code }) == 2
+    assert (try { let _ = pick_channels("17-18", d)?; 0u8 } catch { Failed { code, .. } => code }) == 0
+    assert (try { let _ = pick_channels("ADAT 9", d)?; 0u8 } catch { Failed { code, .. } => code }) == 2
+    assert channel_text(proto.Channels { first: 8 }, d.channel_names.view_of()) == "9-10 (S/PDIF 1-2)"
+    assert channel_text(proto.Channels { first: 16 }, d.channel_names.view_of()) == "17-18"
+}

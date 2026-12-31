@@ -71,6 +71,7 @@ relayctl input gain <input> <dB>
 relayctl input mute <input> [on|off]
 relayctl input unmute <input>
 relayctl input source <input> <source>
+relayctl input channels <input> [<channels>]
 
 relayctl output add <sink> [--name NAME]
 relayctl output remove|rename|gain|mute|unmute <output> [...]
@@ -89,6 +90,11 @@ Sources:
 | `virtual`, `virtual:N` | What apps play to Relay's virtual speakers (`N` picks another of them). |
 | `network:<computer>[:<stream>]` | A stream from another computer running Relay. |
 | `none` | Nothing. |
+
+`input channels` picks which of a capture device's channels an input records, for an audio interface that
+shows many as one device: a pair (`9-10`), one channel heard on both sides (`9`), `default` (the first two), or
+what the device calls them (`"S/PDIF 1-2"`; on a Mac `relayctl devices` lists the names). Without a value it
+shows the choices. A new source starts again from the first two.
 
 Sinks: `device:<output device>` (also `output:`, `speakers:`), `virtual-mic` or `virtual-mic:N` (Relay's
 microphone), `network:<computer>`, or `none`. Either can also be the JSON of a `proto.Source` or `proto.Sink`.

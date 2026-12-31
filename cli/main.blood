@@ -235,11 +235,37 @@ priv fn input(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Fs, std.sys.
         let source = parse_source(a.rest(3), e)?
         s.change(.SetStripSource { id, source: source.clone() }, "the source changed", { n => strip_has(n, id, { y => y.source == source }) })?
         out_line("\"${x.name}\" listens to ${source_text(source, s.state)}.")
+    } else if what == "channels" {
+        channels(a, mut s, x)?
     } else if what == "effects" || what == "fx" {
         effects(a, mut s, .Strip { id }, x.name, x.effects)?
     } else {
         fail Failed { why: "relayctl input doesn't know \"${what}\". See relayctl help inputs.", code: 2 }
     }
+}
+
+/// `relayctl input channels <input> [9-10|9|default|name]`: shows or sets which of its device's
+/// channels an input records.
+priv fn channels(a: Args, mut s: Session, x: proto.Strip) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let id = x.id
+    if !(x.source is .Device { .. }) { fail Failed { why: "Only an input that records a capture device picks its channels.", code: 2 } }
+    let connected = input_device(s.state, x.source)
+    // An unplugged device is taken at its word: any channels it may have.
+    let d = connected.clone() ?? proto.DeviceInfo { key: "", name: "", channels: proto.MOST_CHANNELS }
+    let names = d.channel_names.view_of()
+    let typed = a.rest(3).trim()
+    if typed.is_empty() && connected.is_none() {
+        out_line("\"${x.name}\" records channels ${channel_text(x.channels, names)}; its device isn't connected.")
+        return
+    }
+    if typed.is_empty() {
+        out_line("\"${x.name}\" records channels ${channel_text(x.channels, names)} of ${d.name}'s ${d.channels}. The choices:")
+        for c in proto.channel_choices(d.channels) { out_line("  ${channel_text(c, names)}") }
+        return
+    }
+    let c = pick_channels(typed, d)?
+    s.change(.SetStripChannels { id, channels: c }, "the channels changed", { n => strip_has(n, id, { y => y.channels == c }) })?
+    out_line("\"${x.name}\" records channels ${channel_text(c, names)}.")
 }
 
 priv fn output(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Failed } {

@@ -17,6 +17,41 @@ pub fn source_text(src: proto.Source, e: proto.EngineState) -> str {
     }
 }
 
+/// The capture device an input records, when it is connected.
+pub fn input_device(e: proto.EngineState, src: proto.Source) -> Option<proto.DeviceInfo> {
+    if src is .Device { key, .. } { for d in e.devices.inputs { if d.key == key { return .Some(d.clone()) } } }
+    .None
+}
+
+/// What the device an input records calls its channels; empty when it doesn't say.
+pub fn channel_names(e: proto.EngineState, src: proto.Source) -> Vec<str> {
+    if input_device(e, src) is .Some(d) { d.channel_names.clone() } else { [] }
+}
+
+/// "9-10 (S/PDIF 1-2)", or "9-10" when the device names none.
+pub fn channel_text(c: proto.Channels, names: [str]) -> str {
+    let name = c.name(names)
+    if name.is_empty() { c.text() } else { "${c.text()} (${name})" }
+}
+
+/// Channels as typed: "9-10", "9", "default", or what the device calls them ("S/PDIF 1-2"), within
+/// the device's.
+pub fn pick_channels(typed: str, d: proto.DeviceInfo) -> proto.Channels fails { Failed } {
+    let names = d.channel_names.view_of()
+    let found = match proto.Channels.parse(typed) {
+        .Some(c) => c
+        .None => {
+            let named = proto.channel_choices(d.channels).find({ c => std.text.eq_ignore_ascii_case(c.name(names), typed.trim()) })
+            match named {
+                .Some(c) => c
+                .None => fail Failed { why: "Channels are a pair like 9-10, one like 9, default (the first two), or a name relayctl devices lists, not \"${typed}\".", code: 2 }
+            }
+        }
+    }
+    if found.first.to_u64() + found.count.to_u64() > d.channels.to_u64() && !found.is_default() { fail Failed { why: "${d.name} has ${d.channels} channels.", code: 2 } }
+    found
+}
+
 /// Where an output plays, in words.
 pub fn sink_text(sink: proto.Sink, e: proto.EngineState) -> str {
     match sink {
@@ -71,7 +106,8 @@ pub fn strip_lines(e: proto.EngineState) -> Vec<str> {
     let out: Vec<str> = []
     for x in e.mixer.strips {
         let to: Vec<str> = [bus_name(e, b) for b in x.routes]
-        out.push("  ${x.id}  \"${x.name}\"  ${source_text(x.source, e)}")
+        let on = if x.channels.is_default() { "" } else { ", channels ${channel_text(x.channels, channel_names(e, x.source))}" }
+        out.push("  ${x.id}  \"${x.name}\"  ${source_text(x.source, e)}${on}")
         out.push("      ${db_text(x.gain_db)}${if x.mute { ", muted" } else { "" }}, to: ${if to.is_empty() { "nothing" } else { std.text.join(to, ", ") }}, effects: ${effects_on(x.effects)}${on_preset(e, x.effects)}, ${status_text(x.status)}")
     }
     if out.is_empty() { out.push("  none") }
@@ -201,7 +237,14 @@ pub fn status_lines(e: proto.EngineState) -> Vec<str> {
 pub fn device_lines(e: proto.EngineState) -> Vec<str> {
     let out: Vec<str> = []
     out.push("Capture devices (device:<name> as a source):")
-    for d in e.devices.inputs { out.push("  \"${d.name}\"${if d.is_default { ", the default" } else { "" }}${if d.is_relay { ", Relay's own" } else { "" }}") }
+    for d in e.devices.inputs {
+        out.push("  \"${d.name}\"${if d.is_default { ", the default" } else { "" }}${if d.is_relay { ", Relay's own" } else { "" }}${if d.channels > 2 { ", ${d.channels} channels" } else { "" }}")
+        if !d.channel_names.is_empty() {
+            let named: Vec<str> = []
+            for i in 0..d.channel_names.len() { named.push("${i + 1} ${d.channel_names[i]}") }
+            out.push("      ${std.text.join(named, ", ")}")
+        }
+    }
     out.push("Output devices (device:<name> as a sink, loopback:<name> as a source):")
     for d in e.devices.outputs { out.push("  \"${d.name}\"${if d.is_default { ", the default" } else { "" }}${if d.is_relay { ", Relay's own" } else { "" }}") }
     out.push("Programs playing sound (app:<program> as a source):")
