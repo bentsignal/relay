@@ -4,10 +4,10 @@ namespace app
 
 pub const TITLE: str = "Relay"
 /// On macOS the title bar is as tall as the header, so the window's buttons sit centred beside the tabs.
-priv fn window_spec() -> ui.app.WindowSpec {
+priv fn window_spec(size: ui.app.Size) -> ui.app.WindowSpec {
     let toolbar: ui.app.Toolbar = if std.os.target() is .MacOs { .Unified { sidebar_w: 0.0 } } else { .None }
     ui.app.WindowSpec {
-        kind: .Standard { initial_size: ui.app.Size { w: 1120.0, h: 700.0 }, min: .Some(ui.app.Size { w: 720.0, h: 460.0 }), toolbar }
+        kind: .Standard { initial_size: size, min: .Some(ui.app.Size { w: 720.0, h: 460.0 }), toolbar }
     }
 }
 
@@ -113,12 +113,13 @@ priv fn window(p: Post, demo: str) -> u8 needs { win.Os, std.Unsafe, std.sys.Fs,
     let looked = now
     // A developer switch: `RELAY_DEMO_SHOT=<file.png>` saves the window two seconds in, and closes it.
     let shot = std.sys.Env.var_non_empty("RELAY_DEMO_SHOT") ?? ""
+    let size = demo_size()
     // On a Mac, Relay is in the menu bar and not in the Dock.
     let undocked = std.os.target() is .Windows
     while !s.quitting {
         // Often enough for the levels, which arrive about 30 times a second.
         r.set_idle_wait_ms(16)
-        let on = r.next(mut s, { _, mut sh => sh.window_with(ui.app.MAIN, TITLE, window_spec()) }, { _, s, mut v => draw(s, mut v) }, { mut s, move msg, mut cmds =>
+        let on = r.next(mut s, { _, mut sh => sh.window_with(ui.app.MAIN, TITLE, window_spec(size)) }, { _, s, mut v => draw(s, mut v) }, { mut s, move msg, mut cmds =>
             // Here, so that the field is there when the window is drawn for the focus.
             if msg is .StartRename { what } { s.begin_rename(what); cmds.focus(rename_field(s, what)) } else { s.messages.push(msg) }
         })

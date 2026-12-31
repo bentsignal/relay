@@ -40,29 +40,62 @@ pub struct Theme {
     /// The background as `0xrrggbb`, for the title bar.
     pub bg_hex: u32
     pub light: bool
+    /// The materials, each lit from above: the top and bottom of a vertical gradient. The window's
+    /// floor (its top; `bg` is the bottom), the header, cards, keys and the orange of what is on.
+    pub bg_top: ui.Color
+    pub head_top: ui.Color
+    pub head_bot: ui.Color
+    pub card_top: ui.Color
+    pub card_bot: ui.Color
+    pub key_top: ui.Color
+    pub key_bot: ui.Color
+    pub lit_top: ui.Color
+    pub lit_bot: ui.Color
+    /// The dark seam around raised things, and the edge of the orange ones.
+    pub edge: ui.Color
+    pub lit_edge: ui.Color
+    /// The light caught by a raised top edge.
+    pub sheen: ui.Color
+    /// What is set into a surface: meters, tracks, fields. Darker at the top, in its own shade.
+    pub well_top: ui.Color
+    pub well_bot: ui.Color
+    /// A fader's cap.
+    pub cap_top: ui.Color
+    pub cap_bot: ui.Color
+    /// How dark the shadows under raised things are.
+    pub shade: f32
 }
 
 pub fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
 
+/// Graphite and black with the orange of Relay's patch cable, as its icon is.
 pub fn Theme.dark() -> Theme {
     Theme {
-        bg: rgb(0x0f1012), panel: rgb(0x151619), card: rgb(0x1b1c20), card_hover: rgb(0x212328), raised: rgb(0x282a30)
-        border: rgb(0x2a2c32), text: rgb(0xeceef2), muted: rgb(0x9a9ea8), faint: rgb(0x5d616b), accent: rgb(0x7c8cff)
-        accent_text: rgb(0x0f1012), good: rgb(0x3ccf8e), warn: rgb(0xf2b544), bad: rgb(0xf0605d)
-        meter_lo: rgb(0x3ccf8e), meter_mid: rgb(0xd6d45a), meter_hi: rgb(0xf0605d), track: rgb(0x0b0c0e)
-        overlay: ui.Color.from_rgb(0x000000, 0.6), tag_a: rgb(0x7c8cff), tag_b: rgb(0x3cc6b4), tag_n: rgb(0xe8a25a)
-        bg_hex: 0x0f1012, light: false
+        bg: rgb(0x0a0b0d), panel: rgb(0x14171a), card: rgb(0x1c1f23), card_hover: rgb(0x272b30), raised: rgb(0x2b2f35)
+        border: rgb(0x2c3036), text: rgb(0xeef0f2), muted: rgb(0x9da3ab), faint: rgb(0x60666e), accent: rgb(0xf26a3c)
+        accent_text: rgb(0x1a0f0a), good: rgb(0x4cc97f), warn: rgb(0xf2b544), bad: rgb(0xe5484d)
+        meter_lo: rgb(0x4cc97f), meter_mid: rgb(0xe2c84b), meter_hi: rgb(0xe5484d), track: rgb(0x07080a)
+        overlay: ui.Color.from_rgb(0x000000, 0.6), tag_a: rgb(0xf26a3c), tag_b: rgb(0xb7c0ca), tag_n: rgb(0xdcb48a)
+        bg_hex: 0x1e2125, light: false
+        bg_top: rgb(0x16181b), head_top: rgb(0x1e2125), head_bot: rgb(0x15171a), card_top: rgb(0x272b31), card_bot: rgb(0x16181b)
+        key_top: rgb(0x363a41), key_bot: rgb(0x272a2f), lit_top: rgb(0xfa8456), lit_bot: rgb(0xdc5426)
+        edge: rgb(0x050607), lit_edge: rgb(0x6e260c), sheen: ui.Color.from_rgb(0xffffff, 0.035)
+        well_top: rgb(0x040506), well_bot: rgb(0x0e1013), cap_top: rgb(0xf3f4f5), cap_bot: rgb(0xa3a8ae), shade: 0.55
     }
 }
 
 pub fn Theme.light() -> Theme {
     Theme {
-        bg: rgb(0xf4f5f7), panel: rgb(0xeceef1), card: rgb(0xffffff), card_hover: rgb(0xf7f8fa), raised: rgb(0xe6e8ec)
-        border: rgb(0xdcdfe4), text: rgb(0x16181c), muted: rgb(0x60646d), faint: rgb(0xa2a6ae), accent: rgb(0x4e5ff0)
-        accent_text: rgb(0xffffff), good: rgb(0x1fa36b), warn: rgb(0xc98a12), bad: rgb(0xd8423f)
-        meter_lo: rgb(0x2bb47a), meter_mid: rgb(0xc2b02c), meter_hi: rgb(0xd8423f), track: rgb(0xe4e6ea)
-        overlay: ui.Color.from_rgb(0x000000, 0.33), tag_a: rgb(0x4e5ff0), tag_b: rgb(0x14998a), tag_n: rgb(0xc0742a)
-        bg_hex: 0xf4f5f7, light: true
+        bg: rgb(0xe3e4e6), panel: rgb(0xebeced), card: rgb(0xf8f8f9), card_hover: rgb(0xeff0f1), raised: rgb(0xe9eaec)
+        border: rgb(0xd2d4d8), text: rgb(0x16181b), muted: rgb(0x5d636b), faint: rgb(0x9fa4ab), accent: rgb(0xe8582a)
+        accent_text: rgb(0x1a0f0a), good: rgb(0x1f9e5e), warn: rgb(0xc98a12), bad: rgb(0xd23c40)
+        meter_lo: rgb(0x2bb06c), meter_mid: rgb(0xc2a92c), meter_hi: rgb(0xd23c40), track: rgb(0xd5d7da)
+        overlay: ui.Color.from_rgb(0x000000, 0.33), tag_a: rgb(0xe8582a), tag_b: rgb(0x8a96a3), tag_n: rgb(0xb98a5a)
+        bg_hex: 0xfbfbfb, light: true
+        bg_top: rgb(0xf2f2f3), head_top: rgb(0xfbfbfb), head_bot: rgb(0xeeeef0), card_top: rgb(0xffffff), card_bot: rgb(0xf0f1f2)
+        key_top: rgb(0xffffff), key_bot: rgb(0xe4e6e9), lit_top: rgb(0xf8794a), lit_bot: rgb(0xe2511f)
+        edge: rgb(0xb9bcc1), lit_edge: rgb(0xb8441a), sheen: ui.Color.from_rgb(0xffffff, 0.9)
+        well_top: rgb(0xc9ccd0), well_bot: rgb(0xdfe1e4), cap_top: rgb(0xffffff), cap_bot: rgb(0xc8ccd1), shade: 0.18
     }
 }
 
@@ -103,6 +136,55 @@ pub fn fit(mut v: ui.View<Msg>, text: str, f: ui.Font, w: f32) -> str {
 /// Small grey capitals over a group.
 pub fn section_title(mut v: ui.View<Msg>, key: str, text: str, t: Theme) { say(mut v, key, text, T_SMALL, ui.FACE_SEMIBOLD, t.faint) }
 
+// ---- Materials -----------------------------------------------------------------------------------
+
+/// Lit from above: a gradient from `top` down to `bot`.
+pub fn lit(top: ui.Color, bot: ui.Color) -> Option<ui.Gradient> { .Some(ui.Gradient { from: top, to: bot, vertical: true }) }
+
+/// A card or panel standing on the window: lit from above, in a dark seam, with a soft shadow.
+pub fn panel_style(t: Theme, radius: f32) -> ui.Style {
+    ui.Style { radius, gradient: lit(t.card_top, t.card_bot), border_w: 1.0, border: .Some(t.edge), shadow_blur: 12.0, shadow_dy: 5.0, shadow_alpha: t.shade }
+}
+
+/// What floats over the page, such as a menu: a panel with a deeper shadow.
+pub fn float_style(t: Theme, radius: f32) -> ui.Style {
+    ui.Style { shadow_blur: 26.0, shadow_dy: 10.0, shadow_alpha: std.f32.min(t.shade + 0.1, 0.7), ..panel_style(t, radius) }
+}
+
+/// A key raised from its card, its seam lighter under the pointer; orange when `on`.
+pub fn key_style(t: Theme, radius: f32, on: bool) -> ui.Style {
+    let (top, bot, edge) = if on { (t.lit_top, t.lit_bot, t.lit_edge) } else { (t.key_top, t.key_bot, t.edge) }
+    let hover = if on { ui.Color.mix_srgb(t.lit_top, t.text, 0.35) } else { ui.Color.mix_srgb(t.key_top, t.text, 0.25) }
+    ui.Style { radius, gradient: lit(top, bot), border_w: 1.0, border: .Some(edge), hover_border: .Some(hover), pressed_border: .Some(t.accent), shadow_blur: 3.0, shadow_dy: 1.5, shadow_alpha: t.shade }
+}
+
+/// A key lit in `c`, such as a red mute that is on.
+pub fn tinted_key_style(t: Theme, radius: f32, c: ui.Color) -> ui.Style {
+    let white = rgb(0xffffff)
+    let black = rgb(0x000000)
+    ui.Style { radius, gradient: lit(ui.Color.mix_srgb(c, white, 0.18), ui.Color.mix_srgb(c, black, 0.1)), border_w: 1.0, border: .Some(ui.Color.mix_srgb(c, black, 0.55)), hover_border: .Some(ui.Color.mix_srgb(c, white, 0.45)), pressed_border: .Some(t.text), shadow_blur: 3.0, shadow_dy: 1.5, shadow_alpha: t.shade }
+}
+
+/// Set into the surface, as a meter, a track or a field is: shaded from the top.
+pub fn well_style(t: Theme, radius: f32) -> ui.Style {
+    ui.Style { radius, gradient: lit(t.well_top, t.well_bot), border_w: 1.0, border: .Some(t.edge) }
+}
+
+/// A well that opens something when pressed: its seam lighter under the pointer.
+pub fn opener_style(t: Theme) -> ui.Style {
+    ui.Style { hover_border: .Some(ui.Color.mix_srgb(t.key_top, t.text, 0.25)), pressed_border: .Some(t.accent), ..well_style(t, 6.0) }
+}
+
+/// The top edge of something raised, `w` wide with corners of `radius`, catching the light.
+pub fn sheen(mut v: ui.View<Msg>, w: f32, radius: f32, t: Theme) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(radius, 0.0, std.f32.max(w - 2.0 * radius, 0.0), 1.0), fill: t.sheen })
+}
+
+/// A round cap, `size` across, as on a knob or a switch: metal lit from above.
+pub fn cap_style(t: Theme) -> ui.Style {
+    ui.Style { corners: .Circle, gradient: lit(t.cap_top, t.cap_bot), border_w: 1.0, border: .Some(t.edge), shadow_blur: 3.0, shadow_dy: 1.5, shadow_alpha: t.shade + 0.1 }
+}
+
 // ---- Controls ------------------------------------------------------------------------------------
 
 /// A coloured dot `size` across.
@@ -114,7 +196,7 @@ pub fn dot(mut v: ui.View<Msg>, key: str, color: ui.Color, size: f32) {
 pub fn button(mut v: ui.View<Msg>, key: str, label: str, t: Theme, move msg: Msg) {
     let f = ui.Font.aligned(T_LABEL, ui.FACE_REGULAR, .Center)
     let w = v.measure_text(label, f) + 28.0
-    let st = v.style(ui.Style { font: f, pad: label_pad(BUTTON_H, T_LABEL, 0.0), color: .Some(t.text), radius: 7.0, bg: .Some(t.raised), hover_bg: .Some(ui.Color.mix_srgb(t.raised, t.text, 0.08)), pressed_bg: .Some(t.border) })
+    let st = v.style(ui.Style { font: f, pad: label_pad(BUTTON_H, T_LABEL, 0.0), color: .Some(t.text), ..key_style(t, 7.0, false) })
     v.button_box(key, label, .Fixed(w), .Fixed(BUTTON_H), st, msg)
 }
 
@@ -122,7 +204,7 @@ pub fn button(mut v: ui.View<Msg>, key: str, label: str, t: Theme, move msg: Msg
 pub fn primary_button(mut v: ui.View<Msg>, key: str, label: str, t: Theme, move msg: Msg) {
     let f = ui.Font.aligned(T_LABEL, ui.FACE_SEMIBOLD, .Center)
     let w = v.measure_text(label, f) + 32.0
-    let st = v.style(ui.Style { font: f, pad: label_pad(BUTTON_H, T_LABEL, 0.0), color: .Some(t.accent_text), radius: 7.0, bg: .Some(t.accent), hover_bg: .Some(ui.Color.mix_srgb(t.accent, t.bg, 0.1)), pressed_bg: .Some(ui.Color.mix_srgb(t.accent, t.bg, 0.2)) })
+    let st = v.style(ui.Style { font: f, pad: label_pad(BUTTON_H, T_LABEL, 0.0), color: .Some(t.accent_text), ..key_style(t, 7.0, true) })
     v.button_box(key, label, .Fixed(w), .Fixed(BUTTON_H), st, msg)
 }
 
@@ -131,35 +213,37 @@ pub fn chip(mut v: ui.View<Msg>, key: str, label: str, on: bool, w: f32, t: Them
     let f = ui.Font.aligned(T_SMALL, ui.FACE_MEDIUM, .Center)
     let width = if w > 0.0 { w } else { v.measure_text(label, f) + 20.0 }
     let text = if w > 0.0 { fit(mut v, label, f, w - 14.0) } else { label.clone() }
-    let (bg, fg) = if on { (t.accent, t.accent_text) } else { (t.raised, t.muted) }
-    let hover = if on { ui.Color.mix_srgb(t.accent, t.bg, 0.1) } else { t.card_hover }
-    let st = v.style(ui.Style { font: f, pad: label_pad(CHIP_H, T_SMALL, 0.0), color: .Some(fg), hover_color: .Some(if on { fg } else { t.text }), radius: 6.0, bg: .Some(bg), hover_bg: .Some(hover) })
+    let fg = if on { t.accent_text } else { t.muted }
+    let st = v.style(ui.Style { font: f, pad: label_pad(CHIP_H, T_SMALL, 0.0), color: .Some(fg), hover_color: .Some(if on { fg } else { t.text }), ..key_style(t, 6.0, on) })
     v.button_box(key, text, .Fixed(width), .Fixed(CHIP_H), st, msg)
 }
 
-/// An on/off switch, 36 by 20.
+/// An on/off switch, 36 by 20: a metal cap in a slot that glows orange when on.
 pub fn toggle(mut v: ui.View<Msg>, key: str, label: str, on: bool, t: Theme, move msg: Msg) {
     v.stack(key, ui.Box { w: .Fixed(36.0), h: .Fixed(20.0) }) { mut v =>
-        let hit = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), corners: .Capsule, bg: .Some(if on { t.accent } else { t.raised }), hover_bg: .Some(if on { ui.Color.mix_srgb(t.accent, t.bg, 0.1) } else { t.card_hover }) })
+        let slot = if on { ui.Style { corners: .Capsule, gradient: lit(t.lit_bot, t.lit_top), border_w: 1.0, border: .Some(t.lit_edge), hover_border: .Some(ui.Color.mix_srgb(t.lit_top, t.text, 0.35)) } }
+            else { ui.Style { corners: .Capsule, hover_border: .Some(ui.Color.mix_srgb(t.key_top, t.text, 0.25)), ..well_style(t, 10.0) } }
+        let hit = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), ..slot })
         v.button_box("hit", label, .Fill, .Fill, hit, msg)
         v.describe_switch(on)
         let at: f32 = if on { 18.0 } else { 2.0 }
         v.col("knob", ui.Box { h: .Fill, pad: ui.Insets { left: at, top: 2.0, right: 0.0, bottom: 2.0 } }) { mut v =>
             v.decorative()
-            v.rect("face", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(if on { t.accent_text } else { t.muted }) }) })
+            v.rect("face", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: v.style(cap_style(t)) })
         }
     }
 }
 
-/// Choices side by side; the one at `pick` is raised.
+/// Choices side by side, set in a well; the one at `pick` is raised.
 pub fn segmented(mut v: ui.View<Msg>, key: str, labels: [str], pick: u64, t: Theme, choose: u64 -> Msg) {
-    let track = v.style(ui.Style { radius: 7.0, bg: .Some(t.raised) })
+    let track = v.style(well_style(t, 8.0))
     v.row(key, ui.Box { w: .Hug, gap: 2.0, pad: ui.Insets.all(2.0), style: track }) { mut v =>
         for i in 0..labels.len() {
             let on = i == pick
             let f = ui.Font.aligned(T_LABEL, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center)
             let w = v.measure_text(labels[i], f) + 28.0
-            let st = v.style(ui.Style { font: f, pad: label_pad(BUTTON_H - 4.0, T_LABEL, 0.0), color: .Some(if on { t.text } else { t.muted }), hover_color: .Some(t.text), radius: 5.0, bg: .Some(if on { t.card } else { ui.Color.clear() }), hover_bg: .Some(if on { t.card } else { t.card_hover }) })
+            let face = if on { key_style(t, 6.0, false) } else { ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(tint(t.text, 0.06)) } }
+            let st = v.style(ui.Style { font: f, pad: label_pad(BUTTON_H - 4.0, T_LABEL, 0.0), color: .Some(if on { t.text } else { t.muted }), hover_color: .Some(t.text), ..face })
             v.button_box(labels[i], labels[i], .Fixed(w), .Fixed(BUTTON_H - 4.0), st, choose(i))
         }
     }
@@ -170,13 +254,13 @@ pub fn button_w(mut v: ui.View<Msg>, label: str, primary: bool) -> f32 {
     v.measure_text(label, ui.Font.aligned(T_LABEL, if primary { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center)) + if primary { 32.0 } else { 28.0 }
 }
 
-/// What opens a menu or a panel: a filled field, lighter under the pointer.
-pub fn opener_style(t: Theme) -> ui.Style {
-    ui.Style { radius: 6.0, bg: .Some(t.raised), hover_bg: .Some(ui.Color.mix_srgb(t.raised, t.text, 0.08)), pressed_bg: .Some(ui.Color.mix_srgb(t.raised, t.text, 0.14)) }
+/// A thin line across, cut into the surface: a dark groove over a lit edge.
+pub fn rule(mut v: ui.View<Msg>, key: str, t: Theme) {
+    v.col(key, ui.Box { h: .Fixed(2.0) }) { mut v =>
+        v.rect("groove", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(if t.light { t.border } else { t.edge }) }) })
+        v.rect("lip", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.sheen) }) })
+    }
 }
-
-/// A thin line across.
-pub fn rule(mut v: ui.View<Msg>, key: str, t: Theme) { v.rect(key, ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.border) }) }) }
 
 /// The padding that keeps a button's label on one centred line. The toolkit lays a label out as
 /// text that wraps from the top left once the room for it is more than 2.2 times the font's size,
@@ -188,7 +272,7 @@ pub fn group_color(t: Theme, g: Group) -> ui.Color { match g { .AppsHear => t.ta
 
 /// An output's tag, such as `A1`, in its group's colour: filled when `on`.
 pub fn tag(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color, on: bool) {
-    let st = v.style(ui.Style { radius: 4.0, bg: .Some(if on { color } else { tint(color, 0.16) }) })
+    let st = v.style(if on { ui.Style { radius: 4.0, gradient: lit(ui.Color.mix_srgb(color, rgb(0xffffff), 0.22), ui.Color.mix_srgb(color, rgb(0x000000), 0.08)) } } else { ui.Style { radius: 4.0, bg: .Some(tint(color, 0.16)) } })
     v.row(key, ui.Box { w: .Fixed(26.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: st }) { mut v =>
         v.decorative()
         let f = ui.Font.aligned(T_SMALL, ui.FACE_BOLD, .Center)

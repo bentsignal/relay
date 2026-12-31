@@ -39,6 +39,8 @@ priv const THUMB_HOT_H: f32 = 12.0
 priv const THUMB_MIN: f32 = 48.0
 /// Points of drag that sweep a fader end to end, as in the Rust window.
 priv const FADER_SPAN: f32 = 220.0
+/// How tall a meter's lights are, with the gap above each.
+priv const SEGMENT: f32 = 3.0
 /// The shortest a fader is drawn.
 priv const FADER_MIN: f32 = 60.0
 /// Below this, an input's outputs are shown by their tags alone, three to a line.
@@ -121,7 +123,11 @@ priv fn cards(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
                 let line_drawn = false
                 for l in ls {
                     if !l.group.is_input() && shown_in && !line_drawn {
-                        v.rect("between", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(t.border) }) })
+                        // A groove: a dark line with a lit edge beside it.
+                        v.row("between", ui.Box { w: .Fixed(2.0), h: .Fill }) { mut v =>
+                            v.rect("groove", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(if t.light { t.border } else { t.edge }) }) })
+                            v.rect("lip", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(t.sheen) }) })
+                        }
                         line_drawn = true
                     }
                     if l.group.is_input() { shown_in = true }
@@ -188,7 +194,7 @@ pub fn row_w(ls: [Lane]) -> f32 {
         if l.group.is_input() { ins = true } else { outs = true }
     }
     // The line between inputs and outputs is one more thing in the row.
-    if ins && outs { w += 1.0; n += 1 }
+    if ins && outs { w += 2.0; n += 1 }
     if n > 1 { w += (n - 1).to_f32() * LANE_GAP }
     w
 }
@@ -264,7 +270,7 @@ priv fn lane(s: State, l: Lane, card_h: f32, fit: Fit, mut v: ui.View<Msg>) {
 
 /// The `+` beside a group's title.
 priv fn plus(mut v: ui.View<Msg>, g: Group, t: Theme) {
-    let st = v.style(ui.Style { radius: 7.0, bg: .Some(t.raised), hover_bg: .Some(ui.Color.mix_srgb(t.raised, t.text, 0.1)) })
+    let st = v.style(key_style(t, 7.0, false))
     v.row("add", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: st }) { mut v =>
         say(mut v, "plus", "+", 17.0, ui.FACE_REGULAR, t.text)
     }
@@ -283,7 +289,7 @@ priv fn plus(mut v: ui.View<Msg>, g: Group, t: Theme) {
 priv fn empty_card(s: State, g: Group, card_h: f32, mut v: ui.View<Msg>) {
     let t = s.theme
     let can = can_add(s, g)
-    let st = v.style(ui.Style { radius: 10.0, border_w: 1.0, border: .Some(t.border), bg: .Some(ui.Color.clear()), hover_bg: .Some(if can { t.card_hover } else { ui.Color.clear() }), hover_border: .Some(if can { t.muted } else { t.border }) })
+    let st = v.style(ui.Style { radius: 10.0, border_w: 1.0, border: .Some(t.border), bg: .Some(tint(t.well_top, 0.35)), hover_bg: .Some(if can { tint(t.text, 0.04) } else { tint(t.well_top, 0.35) }), hover_border: .Some(if can { t.muted } else { t.border }) })
     v.col("empty", ui.Box { w: .Fixed(CARD_W), h: .Fixed(std.f32.min(card_h, 150.0)), align: .Center, justify: .Center, gap: 6.0, pad: ui.Insets.all(12.0), style: st }) { mut v =>
         if can { say(mut v, "plus", "+", 22.0, ui.FACE_REGULAR, t.muted) }
         let label = if can { group_add_label(g) } else { "Nothing to add yet" }
@@ -300,7 +306,8 @@ priv fn empty_card(s: State, g: Group, card_h: f32, mut v: ui.View<Msg>) {
 
 /// A card's frame: outlined in the accent while its effects are being edited.
 priv fn card_style(t: Theme, editing: bool) -> ui.Style {
-    ui.Style { radius: 10.0, bg: .Some(if editing { ui.Color.mix_srgb(t.card, t.accent, 0.08) } else { t.card }), border_w: if editing { 2.0 } else { 1.0 }, border: .Some(if editing { t.accent } else { t.border }) }
+    let lit_by = if editing { 0.07 } else { 0.0 }
+    ui.Style { gradient: lit(ui.Color.mix_srgb(t.card_top, t.accent, lit_by), ui.Color.mix_srgb(t.card_bot, t.accent, lit_by)), border_w: if editing { 2.0 } else { 1.0 }, border: .Some(if editing { t.accent } else { t.edge }), ..panel_style(t, 10.0) }
 }
 
 /// A card's name, pressed to rename it in place; the tag goes before an output's.
@@ -382,6 +389,7 @@ priv fn strip_card(s: State, x: proto.Strip, card_h: f32, fit: Fit, mut v: ui.Vi
     let compact = fit != .Roomy
     let fader = std.f32.max(card_h - strip_fixed(fit) - routes_h(buses.len(), compact), FADER_MIN)
     v.col("card", ui.Box { w: .Fixed(CARD_W), h: .Fixed(card_h), gap: ITEM_GAP, pad: ui.Insets.all(CARD_PAD), style: v.style(card_style(t, editing)) }) { mut v =>
+        sheen(mut v, CARD_W, 10.0, t)
         name_row(s, .Strip { id: x.id }, x.name, "", t.text, mut v)
         picker(mut v, source_text(s, x.source), .StripSource { id: x.id }, t)
         if port_status(t, x.status).is_none() && strip_group(x.source) == .Computer {
@@ -405,6 +413,7 @@ priv fn bus_card(s: State, b: proto.Bus, card_h: f32, mut v: ui.View<Msg>) {
     let g = bus_group(b.sink)
     let fader = std.f32.max(card_h - bus_fixed(), FADER_MIN)
     v.col("card", ui.Box { w: .Fixed(CARD_W), h: .Fixed(card_h), gap: ITEM_GAP, pad: ui.Insets.all(CARD_PAD), style: v.style(card_style(t, editing)) }) { mut v =>
+        sheen(mut v, CARD_W, 10.0, t)
         name_row(s, .Bus { id: b.id }, b.name, bus_tag(s.engine.mixer.buses, b.id), group_color(t, g), mut v)
         picker(mut v, sink_text(s, b.sink), .BusSink { id: b.id }, t)
         status_line(mut v, b.status, t)
@@ -427,13 +436,14 @@ priv fn keys(s: State, target: Target, mute: bool, fx: proto.Effects, editing: b
     let half = (INNER_W - 6.0) / 2.0
     v.row("keys", ui.Box { h: .Fixed(CHIP_H), gap: 6.0 }) { mut v =>
         let f = ui.Font.aligned(T_SMALL, ui.FACE_MEDIUM, .Center)
-        let mst = v.style(ui.Style { font: f, pad: label_pad(CHIP_H, T_SMALL, 0.0), color: .Some(if mute { rgb(0xffffff) } else { t.muted }), hover_color: .Some(if mute { rgb(0xffffff) } else { t.text }), radius: 6.0, bg: .Some(if mute { t.bad } else { t.raised }), hover_bg: .Some(if mute { ui.Color.mix_srgb(t.bad, t.bg, 0.12) } else { t.card_hover }) })
+        let face = if mute { tinted_key_style(t, 6.0, t.bad) } else { key_style(t, 6.0, false) }
+        let mst = v.style(ui.Style { font: f, pad: label_pad(CHIP_H, T_SMALL, 0.0), color: .Some(if mute { rgb(0xffffff) } else { t.muted }), hover_color: .Some(if mute { rgb(0xffffff) } else { t.text }), ..face })
         v.button_box("mute", if mute { "Muted" } else { "Mute" }, .Fixed(half), .Fixed(CHIP_H), mst, .Mute { target })
         let on = !effects_on(fx).is_empty()
-        let st = v.style(ui.Style { radius: 6.0, bg: .Some(if editing { tint(t.accent, 0.16) } else { t.raised }), hover_bg: .Some(if editing { tint(t.accent, 0.24) } else { t.card_hover }), border_w: if editing { 1.5 } else { 0.0 }, border: .Some(t.accent) })
+        let st = v.style(ui.Style { border_w: if editing { 1.5 } else { 1.0 }, border: .Some(if editing { t.accent } else { t.edge }), ..key_style(t, 6.0, false) })
         v.row("fx", ui.Box { w: .Fixed(half), h: .Fixed(CHIP_H), align: .Center, justify: .Center, gap: 6.0, style: st }) { mut v =>
             v.on_click(.Fx { target })
-            v.rect("light", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(if on { t.good } else { ui.Color.clear() }), border_w: if on { 0.0 } else { 1.0 }, border: .Some(t.faint) }) })
+            v.rect("light", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(led_style(t, on)) })
             say(mut v, "text", "FX", T_SMALL, ui.FACE_MEDIUM, t.text)
             icon(mut v, "open", .Right, 9.0, t.muted)
         }
@@ -480,10 +490,12 @@ priv fn route(s: State, x: proto.Strip, b: proto.Bus, w: f32, short: bool, mut v
     if short {
         // The button is the tag: filled in the group's colour where the sound goes.
         let f = ui.Font.aligned(T_SMALL, ui.FACE_BOLD, .Center)
-        let st = v.style(ui.Style { font: f, pad: label_pad(ROUTE_H, T_SMALL, 0.0), color: .Some(if on { rgb(0x0f1012) } else { color }), radius: 6.0, bg: .Some(if on { color } else { tint(color, 0.1) }), hover_bg: .Some(if on { ui.Color.mix_srgb(color, t.bg, 0.12) } else { tint(color, 0.2) }), border_w: 1.0, border: .Some(if on { color } else { tint(color, 0.35) }) })
+        let face = if on { tinted_key_style(t, 6.0, color) } else { ui.Style { radius: 6.0, bg: .Some(tint(color, 0.08)), hover_bg: .Some(tint(color, 0.16)), border_w: 1.0, border: .Some(tint(color, 0.3)) } }
+        let st = v.style(ui.Style { font: f, pad: label_pad(ROUTE_H, T_SMALL, 0.0), color: .Some(if on { rgb(0x14110f) } else { color }), ..face })
         v.button_box(key, label, .Fixed(w), .Fixed(ROUTE_H), st, .Route { strip: x.id, bus: b.id })
     } else {
-        let st = v.style(ui.Style { radius: 6.0, bg: .Some(if on { tint(color, 0.2) } else { ui.Color.clear() }), hover_bg: .Some(if on { tint(color, 0.28) } else { t.card_hover }), border_w: 1.0, border: .Some(if on { tint(color, 0.6) } else { t.border }) })
+        let st = v.style(if on { ui.Style { radius: 6.0, gradient: lit(tint(color, 0.3), tint(color, 0.16)), border_w: 1.0, border: .Some(tint(color, 0.6)), hover_border: .Some(color), shadow_blur: 3.0, shadow_dy: 1.5, shadow_alpha: t.shade } }
+            else { ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(tint(t.text, 0.05)), border_w: 1.0, border: .Some(tint(t.text, 0.08)) } })
         v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(ROUTE_H), align: .Center, gap: 6.0, pad: ui.Insets.xy(4.0, 0.0), style: st }) { mut v =>
             v.on_click(.Route { strip: x.id, bus: b.id })
             tag(mut v, "tag", label, color, on)
@@ -519,11 +531,13 @@ priv fn meter_and_fader(s: State, target: Target, gain_db: f32, h: f32, mut v: u
         }
         let pos = db_to_pos(gain_db)
         v.stack("track", ui.Box { w: .Fixed(30.0), h: .Fill }) { mut v =>
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(13.0, 0.0, 4.0, bar_h), radius: 2.0, fill: t.track })
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(13.0, bar_h * (1.0 - pos), 4.0, bar_h * pos), radius: 2.0, fill: tint(t.accent, 0.55) })
-            v.col("knob", ui.Box { h: .Fill, pad: ui.Insets { left: 2.0, top: bar_h * (1.0 - pos) - 7.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            // A slot cut into the card, orange below the cap.
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(12.0, -1.0, 6.0, bar_h + 2.0), radius: 3.0, fill: t.well_top, border_w: 1.0, border_color: t.edge })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(13.0, bar_h * (1.0 - pos), 4.0, bar_h * pos), radius: 2.0, fill: tint(t.accent, 0.8) })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(14.0, bar_h * (1.0 - pos), 1.0, bar_h * pos), fill: tint(rgb(0xffffff), 0.25) })
+            v.col("knob", ui.Box { h: .Fill, pad: ui.Insets { left: 1.0, top: bar_h * (1.0 - pos) - 9.0, right: 0.0, bottom: 0.0 } }) { mut v =>
                 v.decorative()
-                v.rect("face", ui.Box { w: .Fixed(26.0), h: .Fixed(14.0), style: v.style(ui.Style { radius: 4.0, bg: .Some(t.text), border_w: 1.0, border: .Some(t.border), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.35 }) })
+                fader_cap(mut v, t)
             }
         }
         // The toolkit gives the wheel to the fader alone, so it slides the cards itself.
@@ -543,16 +557,51 @@ priv fn meter_and_fader(s: State, target: Target, gain_db: f32, h: f32, mut v: u
     }
 }
 
-/// One side's level: the peak faintly, the RMS in full.
+/// A fader's cap, 28 by 18: lit from above, with an orange line across where it points.
+priv fn fader_cap(mut v: ui.View<Msg>, t: Theme) {
+    let st = ui.Style { radius: 4.0, gradient: lit(t.cap_top, t.cap_bot), border_w: 1.0, border: .Some(t.edge), shadow_blur: 5.0, shadow_dy: 3.0, shadow_alpha: t.shade + 0.15 }
+    v.col("face", ui.Box { w: .Fixed(28.0), h: .Fixed(18.0), align: .Center, justify: .Center, gap: 2.0, style: v.style(st) }) { mut v =>
+        let groove = v.style(ui.Style { bg: .Some(tint(rgb(0x000000), 0.22)) })
+        v.rect("over", ui.Box { w: .Fixed(18.0), h: .Fixed(1.0), style: groove })
+        v.rect("mark", ui.Box { w: .Fixed(20.0), h: .Fixed(2.0), style: v.style(ui.Style { radius: 1.0, bg: .Some(t.accent) }) })
+        v.rect("under", ui.Box { w: .Fixed(18.0), h: .Fixed(1.0), style: groove })
+    }
+}
+
+/// The light on a key: lit green when `on`, a dark lens when not.
+pub fn led_style(t: Theme, on: bool) -> ui.Style {
+    if on { ui.Style { corners: .Circle, gradient: lit(ui.Color.mix_srgb(t.good, rgb(0xffffff), 0.45), t.good), shadow_blur: 3.0, shadow_dy: 0.0, shadow_alpha: 0.3 } }
+    else { ui.Style { corners: .Circle, gradient: lit(t.well_top, t.well_bot), border_w: 1.0, border: .Some(tint(t.text, 0.18)) } }
+}
+
+/// One side's level, set into the card as a column of lights: green, yellow above -12 dBFS and
+/// red above -3, the peak faintly over the RMS.
 priv fn level_bar(mut v: ui.View<Msg>, key: str, peak: f32, rms: f32, h: f32, t: Theme) {
     v.stack(key, ui.Box { w: .Fixed(6.0), h: .Fixed(h) }) { mut v =>
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 6.0, h), radius: 2.0, fill: t.track })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 6.0, h), radius: 2.0, fill: t.well_top, border_w: 1.0, border_color: tint(t.edge, 0.8) })
         let ph = level_pos(peak) * h
-        if ph >= 1.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, h - ph, 6.0, ph), radius: 2.0, fill: tint(level_color(t, peak), 0.45) }) }
         let rh = level_pos(rms) * h
-        if rh >= 1.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, h - rh, 6.0, rh), radius: 2.0, fill: level_color(t, rms) }) }
+        lights(mut v, ph, h, 0.4, t)
+        lights(mut v, rh, h, 1.0, t)
+        if rh >= 2.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(1.0, h - rh + 1.0, 1.5, rh - 2.0), fill: tint(rgb(0xffffff), 0.3) }) }
+        // The gaps between the lights, where any are lit.
+        let y = h - SEGMENT
+        while y > h - std.f32.max(ph, rh) {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, 6.0, 1.0), fill: t.well_top })
+            y -= SEGMENT
+        }
         v.decorative()
     }
+}
+
+/// The lights of a meter `h` tall lit to `up` from the bottom, each in the colour of its zone.
+priv fn lights(mut v: ui.View<Msg>, up: f32, h: f32, alpha: f32, t: Theme) {
+    if up < 1.0 { return }
+    let mid = level_pos(dsp.db_to_gain(-12.0)) * h
+    let hi = level_pos(dsp.db_to_gain(-3.0)) * h
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, h - std.f32.min(up, mid), 6.0, std.f32.min(up, mid)), radius: 1.5, fill: tint(t.meter_lo, alpha) })
+    if up > mid { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, h - std.f32.min(up, hi), 6.0, std.f32.min(up, hi) - mid), fill: tint(t.meter_mid, alpha) }) }
+    if up > hi { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, h - up, 6.0, up - hi), radius: 1.5, fill: tint(t.meter_hi, alpha) }) }
 }
 
 /// How far the dynamics turn it down, hanging from the top: the full height is 24 dB.

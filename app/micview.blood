@@ -62,7 +62,7 @@ pub fn dialog(s: State, key: str, w: f32, h: f32, mut v: ui.View<Msg>, body: |mu
     v.stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(th.overlay) }) }) { mut v =>
         v.rect("away", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
         v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(16.0) }) { mut v =>
-            let panel = v.style(ui.Style { radius: 14.0, bg: .Some(th.card), border_w: 1.0, border: .Some(th.border), shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: 0.55 })
+            let panel = v.style(float_style(th, 14.0))
             v.col("card", ui.Box { w: .Fixed(w), max_h: h - 32.0, style: panel }) { mut v =>
                 v.scroll("scroll", ui.Box { max_h: h - 32.0, gap: 18.0, pad: ui.Insets { left: 28.0, top: 24.0, right: 28.0, bottom: 26.0 } }) { mut v => body(mut v) }
             }
@@ -305,7 +305,7 @@ priv fn live_level(mut v: ui.View<Msg>, db: f32, w: f32, th: Theme) {
     v.row("level", ui.Box { h: .Fixed(24.0), align: .Center, gap: 12.0 }) { mut v =>
         v.row("label", ui.Box { w: .Fixed(52.0) }) { mut v => say(mut v, "t", "Level", E_TEXT, ui.FACE_MEDIUM, th.muted) }
         v.stack("bar", ui.Box { w: .Fixed(bar_w), h: .Fixed(12.0) }) { mut v =>
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, bar_w, 12.0), radius: 6.0, fill: th.track })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, bar_w, 12.0), radius: 6.0, fill: th.well_top, border_w: 1.0, border_color: th.edge })
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, bar_w * k, 12.0), radius: 6.0, fill: color })
         }
         say(mut v, "db", if db <= -119.0 { "—" } else { "${fixed(db, 0)} dB" }, E_BODY, ui.FACE_SEMIBOLD, th.text)
@@ -315,7 +315,6 @@ priv fn live_level(mut v: ui.View<Msg>, db: f32, w: f32, th: Theme) {
 /// One of the answers to "How does it sound?", `w` wide.
 pub fn answer(mut v: ui.View<Msg>, key: str, label: str, w: f32, primary: bool, th: Theme, move msg: Msg) {
     let f = ui.Font.aligned(E_HEAD, ui.FACE_SEMIBOLD, .Center)
-    let (bg, fg) = if primary { (th.accent, th.accent_text) } else { (th.raised, th.text) }
-    let st = v.style(ui.Style { font: f, pad: ui.Insets.xy(0.0, 14.0), color: .Some(fg), radius: 10.0, bg: .Some(bg), hover_bg: .Some(ui.Color.mix_srgb(bg, if primary { th.bg } else { th.text }, 0.1)), pressed_bg: .Some(ui.Color.mix_srgb(bg, th.bg, 0.2)) })
+    let st = v.style(ui.Style { font: f, pad: ui.Insets.xy(0.0, 14.0), color: .Some(if primary { th.accent_text } else { th.text }), ..key_style(th, 10.0, primary) })
     v.button_box(key, label, .Fixed(w), .Fixed(54.0), st, msg)
 }

@@ -45,7 +45,7 @@ pub fn settings_heading(mut v: ui.View<Msg>, key: str, text: str, t: Theme) {
 /// A setting: its name, and a short value under it when `note` isn't empty, on the left; its
 /// control on the right. What it does shows as `tip` while the pointer rests on it.
 priv fn row(mut v: ui.View<Msg>, key: str, label: str, note: str, tip: str, t: Theme, body: |mut ui.View<Msg>| -> ()) {
-    let st = v.style(ui.Style { radius: 10.0, bg: .Some(t.card), border_w: 1.0, border: .Some(t.border) })
+    let st = v.style(panel_style(t, 10.0))
     v.row(key, ui.Box { w: .Fixed(SETTINGS_W), align: .Center, gap: 20.0, pad: ui.Insets.xy(18.0, 12.0), min_h: 54.0, style: st }) { mut v =>
         v.col("words", ui.Box { w: .Fixed(SETTINGS_W - 36.0 - 20.0 - 170.0), gap: 3.0 }) { mut v =>
             say(mut v, "label", label, T_BODY, ui.FACE_MEDIUM, t.text)

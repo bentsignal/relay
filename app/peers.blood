@@ -57,7 +57,7 @@ pub fn network_page(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
 
 /// A line about something wrong with the network, with what fixes it when `action` isn't empty.
 priv fn warning(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color, action: str, move msg: Msg, t: Theme) {
-    let st = v.style(ui.Style { radius: 9.0, bg: .Some(ui.Color.mix_srgb(t.card, color, 0.1)), border_w: 1.0, border: .Some(ui.Color.mix_srgb(t.card, color, 0.45)) })
+    let st = v.style(ui.Style { radius: 9.0, gradient: lit(ui.Color.mix_srgb(t.card_top, color, 0.12), ui.Color.mix_srgb(t.card_bot, color, 0.08)), border_w: 1.0, border: .Some(ui.Color.mix_srgb(t.card, color, 0.45)), shadow_blur: 10.0, shadow_dy: 4.0, shadow_alpha: t.shade })
     v.row(key, ui.Box { w: .Fixed(NET_W), h: .Fixed(46.0), align: .Center, gap: 12.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 8.0, bottom: 0.0 }, style: st }) { mut v =>
         dot(mut v, "dot", color, 9.0)
         say_fit(mut v, "text", text, NET_W - 140.0, T_BODY, ui.FACE_REGULAR, t.text)
@@ -83,7 +83,7 @@ priv fn peer_row(s: State, p: proto.Peer, mut v: ui.View<Msg>) {
     let actions_w = buttons_w(mut v, list)
     let beside = actions_w > 0.0 && UNDER_W - actions_w - 16.0 >= std.f32.min(text_w, 150.0)
     let room = if beside { UNDER_W - actions_w - 16.0 } else { UNDER_W }
-    let st = v.style(ui.Style { radius: 12.0, bg: .Some(t.card), border_w: 1.0, border: .Some(if p.state is .Incoming { t.accent } else { t.border }) })
+    let st = v.style(ui.Style { border: .Some(if p.state is .Incoming { t.accent } else { t.edge }), ..panel_style(t, 12.0) })
     v.col("peer", ui.Box { gap: 12.0, pad: ui.Insets.all(14.0), style: st }) { mut v =>
         v.row("head", ui.Box { gap: PEER_BADGE_GAP, align: .Center }) { mut v =>
             v.row("who", ui.Box { w: .Hug, gap: PEER_BADGE_GAP, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 8.0, bottom: 0.0 }, style: v.style(ui.Style { radius: 8.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(t.card_hover) }) }) { mut v =>
@@ -118,7 +118,7 @@ priv fn peer_row(s: State, p: proto.Peer, mut v: ui.View<Msg>) {
                     for i in 0..lines.len() { v.row_ix(i, ui.Box {}) { mut v => say_fit(mut v, "line", lines[i], UNDER_W, T_SMALL, ui.FACE_REGULAR, t.muted) } }
                     if p.paired {
                         v.rect("gap2", ui.Box { h: .Fixed(8.0) })
-                        let forget = v.style(ui.Style { font: ui.Font.aligned(T_LABEL, ui.FACE_REGULAR, .Center), pad: label_pad(BUTTON_H, T_LABEL, 0.0), color: .Some(t.bad), radius: 7.0, bg: .Some(t.raised), hover_bg: .Some(ui.Color.mix_srgb(t.raised, t.bad, 0.15)) })
+                        let forget = v.style(ui.Style { font: ui.Font.aligned(T_LABEL, ui.FACE_REGULAR, .Center), pad: label_pad(BUTTON_H, T_LABEL, 0.0), color: .Some(t.bad), hover_border: .Some(t.bad), ..key_style(t, 7.0, false) })
                         let label = "Forget this computer"
                         v.row("forget", ui.Box { w: .Hug }) { mut v => v.button_box("forget", label, .Fixed(button_w(mut v, label, false)), .Fixed(BUTTON_H), forget, .Cmd { command: .ForgetPeer { peer: p.id.clone() } }) }
                     }
@@ -130,7 +130,7 @@ priv fn peer_row(s: State, p: proto.Peer, mut v: ui.View<Msg>) {
 
 /// A computer in a soft circle.
 priv fn badge(mut v: ui.View<Msg>, t: Theme) {
-    v.row("badge", ui.Box { w: .Fixed(PEER_BADGE), h: .Fixed(PEER_BADGE), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(t.raised) }) }) { mut v =>
+    v.row("badge", ui.Box { w: .Fixed(PEER_BADGE), h: .Fixed(PEER_BADGE), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, gradient: lit(t.key_top, t.key_bot), border_w: 1.0, border: .Some(t.edge), shadow_blur: 3.0, shadow_dy: 1.5, shadow_alpha: t.shade }) }) { mut v =>
         v.decorative()
         icon(mut v, "icon", .Computer, 18.0, t.muted)
     }

@@ -190,3 +190,12 @@ test "an input on a device of many channels picks which it records" {
     assert s.engine.mixer.strips[0].channels == proto.Channels { first: 2, count: 1 }
     assert channels_label(proto.Channels { first: 8 }, []) == ("9-10", "")
 }
+
+test "a picture's window size comes from RELAY_DEMO_SIZE, and anything else opens the usual size" {
+    let big = parse_size("1720x1000")
+    assert big.w == 1720.0 && big.h == 1000.0
+    for bad in ["", "1720", "10x10", "ax700", "1720x1000x3"] {
+        let s = parse_size(bad)
+        assert s.w == 1120.0 && s.h == 700.0
+    }
+}

@@ -7,7 +7,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let t = s.theme
     let w = v.width()
     let h = v.height()
-    v.stack("window", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(t.bg) }) }) { mut v =>
+    v.stack("window", ui.Box { h: .Fill, style: v.style(ui.Style { gradient: lit(t.bg_top, t.bg) }) }) { mut v =>
         v.col("root", ui.Box { h: .Fill }) { mut v =>
             header(s, mut v)
             let body_h = std.f32.max(h - HEADER_H, 0.0)
@@ -32,8 +32,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
 /// The pages on the left; on the right, how Relay is doing: a word only when something is wrong.
 priv fn header(s: State, mut v: ui.View<Msg>) {
     let t = s.theme
-    v.col("header", ui.Box { h: .Fixed(HEADER_H) }) { mut v =>
-        v.row("bar", ui.Box { h: .Fixed(HEADER_H - 1.0), align: .Center, gap: 4.0, pad: ui.Insets { left: header_left(s), top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
+    v.col("header", ui.Box { h: .Fixed(HEADER_H), style: v.style(ui.Style { gradient: lit(t.head_top, t.head_bot) }) }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed(HEADER_H - 2.0), align: .Center, gap: 4.0, pad: ui.Insets { left: header_left(s), top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
             tab(mut v, "mixer", "Mixer", s.page == .Mixer, "", t, .Go { page: .Mixer })
             tab(mut v, "network", "Other computers", s.page == .Network, network_badge(s), t, .Go { page: .Network })
             tab(mut v, "settings", "Settings", s.page == .Settings || s.page == .Builds, "", t, .Go { page: .Settings })
@@ -50,7 +50,7 @@ pub fn header_left(s: State) -> f32 { if std.os.target() is .MacOs && !s.full_sc
 
 /// A page's name in the header, raised while it is shown, with a count beside it when `badge` isn't empty.
 priv fn tab(mut v: ui.View<Msg>, key: str, label: str, on: bool, badge: str, t: Theme, move msg: Msg) {
-    let st = v.style(ui.Style { radius: 8.0, bg: .Some(if on { t.raised } else { ui.Color.clear() }), hover_bg: .Some(if on { t.raised } else { t.card_hover }) })
+    let st = v.style(if on { ui.Style { pressed_border: .None, ..key_style(t, 8.0, false) } } else { ui.Style { radius: 8.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(tint(t.text, 0.06)) } })
     v.row(key, ui.Box { w: .Hug, h: .Fixed(34.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(14.0, 0.0), style: st }) { mut v =>
         v.on_click(msg)
         say(mut v, "label", label, T_BODY, if on { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, if on { t.text } else { t.muted })
@@ -92,7 +92,7 @@ priv fn status_item(s: State, mut v: ui.View<Msg>) {
     let (color, word) = health(s)
     // Before any state, the page itself offers to start it.
     if s.conn() == .Lost && s.has_state { primary_button(mut v, "restart", "Start Relay", t, .Restart) }
-    let st = v.style(ui.Style { radius: 8.0, bg: .Some(if s.status_open { t.raised } else { ui.Color.clear() }), hover_bg: .Some(t.card_hover) })
+    let st = v.style(if s.status_open { key_style(t, 8.0, false) } else { ui.Style { radius: 8.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(tint(t.text, 0.06)) } })
     v.row("status", ui.Box { w: .Hug, h: .Fixed(34.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(if word.is_empty() { 12.0 } else { 12.0 }, 0.0), style: st }) { mut v =>
         v.on_click(.ToggleStatus)
         dot(mut v, "dot", color, if word.is_empty() { 8.0 } else { 9.0 })
@@ -112,7 +112,7 @@ priv fn status_details(s: State, w: f32, mut v: ui.View<Msg>) {
         v.on_click(.ToggleStatus)
         v.key(.Escape, ui.Mods {}, .ToggleStatus)
         v.col("place", ui.Box { pad: ui.Insets { left: std.f32.max(w - DETAILS_W - 12.0, 8.0), top: HEADER_H - 4.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-            let panel = v.style(ui.Style { radius: 10.0, bg: .Some(t.card), border_w: 1.0, border: .Some(t.border), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.45, pad: ui.Insets.all(16.0) })
+            let panel = v.style(ui.Style { pad: ui.Insets.all(16.0), ..float_style(t, 10.0) })
             v.col("panel", ui.Box { w: .Fixed(DETAILS_W), gap: 12.0, style: panel }) { mut v =>
                 say(mut v, "title", "How Relay is doing", T_TITLE, ui.FACE_SEMIBOLD, t.text)
                 let connected = s.conn() == .Connected
@@ -215,7 +215,7 @@ pub fn banners(s: State, w: f32, mut v: ui.View<Msg>) -> f32 {
     let h = EDGE + n * BANNER_H + (n - 1.0) * BANNER_GAP
     v.col("banners", ui.Box { h: .Fixed(h), gap: BANNER_GAP, pad: ui.Insets { left: EDGE, top: EDGE, right: EDGE, bottom: 0.0 } }) { mut v =>
         for b in list {
-            let st = v.style(ui.Style { radius: 9.0, bg: .Some(ui.Color.mix_srgb(t.card, b.color, 0.1)), border_w: 1.0, border: .Some(ui.Color.mix_srgb(t.card, b.color, 0.45)) })
+            let st = v.style(ui.Style { radius: 9.0, gradient: lit(ui.Color.mix_srgb(t.card_top, b.color, 0.12), ui.Color.mix_srgb(t.card_bot, b.color, 0.08)), border_w: 1.0, border: .Some(ui.Color.mix_srgb(t.card, b.color, 0.45)), shadow_blur: 10.0, shadow_dy: 4.0, shadow_alpha: t.shade })
             v.row(b.key, ui.Box { h: .Fixed(BANNER_H), align: .Center, gap: 12.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 8.0, bottom: 0.0 }, style: st }) { mut v =>
                 dot(mut v, "dot", b.color, 9.0)
                 let room = w - 2.0 * EDGE - 60.0 - (b.actions.len().to_f32() * 96.0)
@@ -259,7 +259,7 @@ priv fn menu(s: State, m: Menu, w: f32, h: f32, mut v: ui.View<Msg>) {
         v.on_click(.CloseMenu)
         v.key(.Escape, ui.Mods {}, .CloseMenu)
         v.col("place", ui.Box { pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } }) { mut v =>
-            let panel = v.style(ui.Style { radius: 9.0, bg: .Some(t.card), border_w: 1.0, border: .Some(t.border), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.45 })
+            let panel = v.style(float_style(t, 9.0))
             v.col("panel", ui.Box { w: .Fixed(MENU_W), h: .Fixed(panel_h), style: panel }) { mut v =>
                 v.scroll("items", ui.Box { h: .Fill, pad: ui.Insets.all(4.0) }) { mut v =>
                     let indent = false
@@ -359,13 +359,13 @@ priv fn rename(s: State, n: Rename, mut v: ui.View<Msg>) {
         v.rect("away", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
         v.on_click(.NameCancel)
         v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            let panel = v.style(ui.Style { radius: 12.0, bg: .Some(t.card), border_w: 1.0, border: .Some(t.border), pad: ui.Insets.all(22.0), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.5 })
+            let panel = v.style(ui.Style { pad: ui.Insets.all(22.0), ..float_style(t, 12.0) })
             v.col("panel", ui.Box { w: .Fixed(400.0), gap: 14.0, style: panel }) { mut v =>
                 v.key(.Escape, ui.Mods {}, .NameCancel)
                 v.key(.Enter, ui.Mods {}, .NameDone)
                 say(mut v, "title", title, T_HEAD, ui.FACE_SEMIBOLD, t.text)
                 v.stack("name", ui.Box { h: .Fixed(36.0) }) { mut v =>
-                    let st = v.style(ui.Style { font: font(T_BODY, ui.FACE_REGULAR), color: .Some(t.text), caret_ink: .Some(t.text), radius: 7.0, bg: .Some(t.track), border_w: 1.0, border: .Some(t.border), pad: ui.Insets.xy(10.0, 8.0) })
+                    let st = v.style(ui.Style { font: font(T_BODY, ui.FACE_REGULAR), color: .Some(t.text), caret_ink: .Some(t.text), radius: 7.0, bg: .Some(t.track), border_w: 1.0, border: .Some(t.edge), pad: ui.Insets.xy(10.0, 8.0) })
                     v.field("field", title, n.text, ui.FieldSpec { h: .Fill, style: st }, { move text => .NameText { text } })
                 }
                 if note.len() > 0 { say(mut v, "note", note, T_LABEL, ui.FACE_REGULAR, t.muted) }
@@ -383,7 +383,7 @@ priv fn rename(s: State, n: Rename, mut v: ui.View<Msg>) {
 priv fn notice(s: State, mut v: ui.View<Msg>) {
     let t = s.theme
     v.col("notice", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 16.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
-        let st = v.style(ui.Style { radius: 9.0, bg: .Some(t.raised), border_w: 1.0, border: .Some(if s.notice_error { t.bad } else { t.border }), shadow_blur: 12.0, shadow_dy: 4.0, shadow_alpha: 0.35, fade_enter: true })
+        let st = v.style(ui.Style { border: .Some(if s.notice_error { t.bad } else { t.edge }), fade_enter: true, ..float_style(t, 9.0) })
         v.row("pill", ui.Box { w: .Hug, align: .Center, pad: ui.Insets.xy(14.0, 10.0), style: st }) { mut v =>
             v.on_click(.DismissNotice)
             say(mut v, "text", s.notice, T_LABEL, ui.FACE_REGULAR, t.text)

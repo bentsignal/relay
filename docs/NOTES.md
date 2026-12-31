@@ -126,7 +126,7 @@ Things that aren't obvious from the code.
 - `RELAY_PEER_HINT`: addresses to dial when discovery can't see a device. `RELAY_NO_DISCOVERY=1`: no beacon and no mDNS, so devices are reached only at the addresses they are remembered or hinted at.
 - `RELAY_USBIP_DIR`: where the usbip-win2 client is, when not beside the programs. `RELAY_MIC_TERMINAL`: the USB terminal type of Relay's microphone, in hex.
 - `RELAY_THEME=light|dark`: the window's look, whatever Windows says.
-- `RELAY_DEMO_STATE`, `RELAY_DEMO_VIEW`, `RELAY_DEMO_LOG`: the window without an engine, drawing a saved state (`app/demo`).
+- `RELAY_DEMO_STATE`, `RELAY_DEMO_VIEW`, `RELAY_DEMO_LOG`: the window without an engine, drawing a saved state (`app/demo`). `RELAY_DEMO_SIZE=1720x1000` opens it that large, and `Relay.exe --headless-render out.png --frames 90` draws it off screen at 2x (the views of `RELAY_DEMO_VIEW` don't open there): the pictures of the mixer for the website.
 
 ## CI
 

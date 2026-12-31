@@ -43,7 +43,7 @@ pub fn fx_editor(s: State, t: Target, w: f32, h: f32, mut v: ui.View<Msg>) {
     v.stack("fx-editor", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(th.overlay) }) }) { mut v =>
         v.rect("away", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
         v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            let panel = v.style(ui.Style { radius: 14.0, bg: .Some(th.card), border_w: 1.0, border: .Some(th.border), shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: 0.5, clip_children: true })
+            let panel = v.style(ui.Style { clip_children: true, ..float_style(th, 14.0) })
             v.col("sheet", ui.Box { w: .Fixed(sw), h: .Fixed(sh), style: panel }) { mut v =>
                 v.key(.Escape, ui.Mods {}, escape)
                 top_bar(s, t, fx, sw, narrow, mut v)
@@ -128,7 +128,7 @@ priv fn preset_picker(s: State, fx: proto.Effects, mut v: ui.View<Msg>) {
     let open = s.sound.popup == .FxPresets || s.sound.popup == .NamePreset || s.sound.popup == .ConfirmDelete
     let edited = label.ends_with(" (edited)")
     let name = if label.is_empty() { "No preset" } else if edited { label[0..label.len() - 9].clone() } else { label.clone() }
-    let st = v.style(ui.Style { radius: 9.0, bg: .Some(if open { th.card_hover } else { th.raised }), hover_bg: .Some(th.card_hover), border_w: 1.0, border: .Some(if open { th.accent } else { tint(th.accent, 0.45) }) })
+    let st = v.style(ui.Style { border: .Some(if open { th.accent } else { tint(th.accent, 0.45) }), hover_border: .Some(th.accent), ..key_style(th, 9.0, false) })
     v.row("preset", ui.Box { w: .Fixed(PICKER_W), h: .Fixed(PICKER_H), align: .Center, gap: 8.0, pad: ui.Insets.xy(14.0, 0.0), style: st }) { mut v =>
         v.on_click(.Sound { m: .Open { popup: .FxPresets } })
         let room = PICKER_W - 28.0 - 22.0 - (if edited { 62.0 } else { 0.0 })
@@ -329,8 +329,7 @@ pub fn big_w(mut v: ui.View<Msg>, label: str, primary: bool) -> f32 {
 pub fn big_button(mut v: ui.View<Msg>, key: str, label: str, primary: bool, t: Theme, move msg: Msg) {
     let f = ui.Font.aligned(E_TEXT, if primary { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center)
     let w = v.measure_text(label, f) + 36.0
-    let (bg, fg) = if primary { (t.accent, t.accent_text) } else { (t.raised, t.text) }
-    let st = v.style(ui.Style { font: f, pad: ui.Insets.xy(0.0, 8.0), color: .Some(fg), radius: 8.0, bg: .Some(bg), hover_bg: .Some(ui.Color.mix_srgb(bg, if primary { t.bg } else { t.text }, 0.1)), pressed_bg: .Some(ui.Color.mix_srgb(bg, t.bg, 0.2)) })
+    let st = v.style(ui.Style { font: f, pad: ui.Insets.xy(0.0, 8.0), color: .Some(if primary { t.accent_text } else { t.text }), ..key_style(t, 8.0, primary) })
     v.button_box(key, label, .Fixed(w), .Fixed(BIG_H), st, msg)
 }
 

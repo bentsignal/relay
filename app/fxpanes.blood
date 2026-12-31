@@ -55,11 +55,11 @@ pub fn slider(s: State, t: Target, param: Param, pos: f32, w: f32, mut v: ui.Vie
     let th = s.theme
     let dragging = s.drag.is_some()
     v.stack("slider", ui.Box { w: .Fixed(w), h: .Fixed(28.0) }) { mut v =>
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 12.0, w, 4.0), radius: 2.0, fill: th.track })
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 12.0, w * pos, 4.0), radius: 2.0, fill: th.accent })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 11.0, w, 6.0), radius: 3.0, fill: th.well_top, border_w: 1.0, border_color: th.edge })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(1.0, 12.0, std.f32.max(w * pos - 1.0, 0.0), 4.0), radius: 2.0, fill: th.accent })
         v.col("knob", ui.Box { h: .Fill, pad: ui.Insets { left: std.f32.clamp(w * pos - 8.0, 0.0, w - 16.0), top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
             v.decorative()
-            v.rect("face", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(th.text), shadow_blur: 4.0, shadow_dy: 1.0, shadow_alpha: 0.3 }) })
+            v.rect("face", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: v.style(cap_style(th)) })
         }
         v.rect("hit", ui.Box { h: .Fill })
     }
@@ -108,7 +108,7 @@ priv fn curve(s: State, fx: proto.Effects, mut v: ui.View<Msg>) {
     let n = CURVE
     let p = fx.distortion
     let ink_c = if p.enabled { th.accent } else { th.faint }
-    let well = v.style(ui.Style { radius: 10.0, bg: .Some(th.track), border_w: 1.0, border: .Some(th.border), clip_children: true })
+    let well = v.style(ui.Style { clip_children: true, ..well_style(th, 10.0) })
     v.stack("curve", ui.Box { w: .Fixed(n), h: .Fixed(n), style: well }) { mut v =>
         v.canvas_static("lines", ui.Size { w: n, h: n }) { mut c =>
             let faint = ui.canvas.StrokeStyle { ink: th.border, width: 1.0 }
@@ -154,7 +154,7 @@ pub fn preset_popup(s: State, t: Target, fx: proto.Effects, w: f32, h: f32, mut 
         v.rect("away", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
         v.on_click(.Sound { m: .Open { popup: pop } })
         v.col("place", ui.Box { pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } }) { mut v =>
-            let panel = v.style(ui.Style { radius: 10.0, bg: .Some(th.card), border_w: 1.0, border: .Some(th.border), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.45 })
+            let panel = v.style(float_style(th, 10.0))
             v.col("panel", ui.Box { w: .Fixed(PRESET_MENU_W), h: .Hug, style: panel }) { mut v =>
                 if pop == .NamePreset { name_box(s, mut v) }
                 else if pop == .ConfirmDelete { delete_box(s, mut v) }

@@ -51,7 +51,7 @@ priv fn plot(s: State, t: Target, fx: proto.Effects, w: f32, h: f32, mut v: ui.V
     let th = s.theme
     let curve = if fx.eq_enabled { th.accent } else { th.faint }
     let dragging = s.drag.is_some()
-    let well = v.style(ui.Style { radius: 10.0, bg: .Some(th.track), border_w: 1.0, border: .Some(th.border), clip_children: true })
+    let well = v.style(ui.Style { clip_children: true, ..well_style(th, 10.0) })
     v.stack("plot", ui.Box { w: .Fixed(w), h: .Fixed(h), style: well }) { mut v =>
         v.canvas_static("curve", ui.Size { w, h }) { mut c =>
             let faint = ui.canvas.StrokeStyle { ink: th.border.with_alpha(0.55), width: 1.0 }
@@ -99,7 +99,8 @@ priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x, y } }
 /// A band's numbered point: filled when picked, hollow when off.
 priv fn band_dot(mut v: ui.View<Msg>, key: str, i: u64, on: bool, picked: bool, th: Theme) {
     let ring = if on { th.accent } else { th.faint }
-    let st = v.style(ui.Style { corners: .Circle, bg: .Some(if picked && on { th.accent } else { th.card }), border_w: 2.0, border: .Some(ring) })
+    let face = if picked && on { lit(th.lit_top, th.lit_bot) } else { lit(th.key_top, th.key_bot) }
+    let st = v.style(ui.Style { corners: .Circle, gradient: face, border_w: 2.0, border: .Some(ring), shadow_blur: 4.0, shadow_dy: 2.0, shadow_alpha: th.shade })
     v.row(key, ui.Box { w: .Fixed(HANDLE), h: .Fixed(HANDLE), align: .Center, justify: .Center, style: st }) { mut v =>
         let ink_c = if picked && on { th.accent_text } else if on { th.text } else { th.faint }
         v.text("n", "${i + 1}", v.style(ui.Style { font: ui.Font.aligned(E_SMALL, ui.FACE_BOLD, .Center), color: .Some(ink_c) }))

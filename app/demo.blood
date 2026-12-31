@@ -6,11 +6,25 @@
 /// `peer:<id>`, `rename:device`, `rename:strip:<id>`, `rename:virtual:<speaker|mic>:<index>`,
 /// `notice:<text>`, `error:<text>`, `sound:<what>` (see `sounddemo.blood`), `scroll:<points>` and
 /// `bar` (the pointer over the mixer's bar).
+/// `RELAY_DEMO_SIZE=<w>x<h>` opens the window that many points large, for pictures of it.
 /// `RELAY_DEMO_LOG=<file>` collects the commands the window sends, one JSON line each, and
 /// `RELAY_DEMO_SHOT=<file.png>` saves the window two seconds in and closes it.
 namespace app
 
 pub fn demo_path() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("RELAY_DEMO_STATE") ?? "" }
+
+/// How large the window opens: 1120 by 700 points, or what `RELAY_DEMO_SIZE` says.
+pub fn demo_size() -> ui.app.Size needs { std.sys.Env } { parse_size(std.sys.Env.var_non_empty("RELAY_DEMO_SIZE") ?? "") }
+
+pub fn parse_size(text: str) -> ui.app.Size {
+    let bits = text.split("x")
+    if bits.len() == 2 {
+        let w = std.num.parse_u64(bits[0].trim()) ?? 0
+        let h = std.num.parse_u64(bits[1].trim()) ?? 0
+        if w >= 720 && h >= 460 && w <= 8000 && h <= 8000 { return ui.app.Size { w: w.to_f32(), h: h.to_f32() } }
+    }
+    ui.app.Size { w: 1120.0, h: 700.0 }
+}
 
 pub fn read_demo(path: str) -> Option<proto.EngineState> needs { std.sys.Fs } {
     try { .Some(std.json.decode<proto.EngineState>(std.sys.Fs.read_text(path)?)?) }
