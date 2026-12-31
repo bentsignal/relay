@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>Relay: audio and video routing for Windows and Mac</title>
     <meta name="description" content="Free audio and video routing for Windows and Mac. Mix every app, mic and speaker, and send sound and video between your computers." />
-    <meta name="theme-color" content="#111416" />
+    <meta name="theme-color" content="#25282a" />
     <link rel="icon" href="/favicon.ico" sizes="48x48" />
     <link rel="icon" type="image/png" sizes="192x192" href="/icon.png" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
@@ -27,7 +27,12 @@
   <body>
     <main>
       <figure>
-        <img src="/screenshot.png" width="1120" height="731" alt="Relay's mixer: microphones and computer sound sent to speakers, a stream and a virtual mic" />
+        <picture>
+          <source media="(max-width: 800px), (max-width: 960px) and (max-aspect-ratio: 5/4)" type="image/avif" srcset="/hero-tall-1170.avif 1170w, /hero-tall-1950.avif 1950w" sizes="780px" width="780" height="540" />
+          <source media="(max-width: 800px), (max-width: 960px) and (max-aspect-ratio: 5/4)" type="image/webp" srcset="/hero-tall.webp" width="780" height="540" />
+          <source type="image/avif" srcset="/hero-wide-2160.avif 2160w, /hero-wide-2880.avif 2880w, /hero-wide-4320.avif 4320w" sizes="150vw" />
+          <img src="/hero-wide.webp" width="2160" height="1100" fetchpriority="high" alt="Relay's mixer: microphones and computer sound sent to speakers, a stream and a virtual mic" />
+        </picture>
       </figure>
       <section>
         <div class="brand">
@@ -42,5 +47,6 @@
       </section>
     </main>
     <script type="module" src="/main.js"></script>
+    <script type="module" src="/meters.js"></script>
   </body>
 </html>

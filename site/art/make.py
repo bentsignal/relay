@@ -1,5 +1,6 @@
-"""Makes the site's pictures from a screenshot of the app and the icon: the screenshot the site shows,
-the favicons, the picture that is shared (og.jpg, also the README's header) and the README's button.
+"""Makes the site's pictures from a screenshot of the app and the icon: the favicons, the picture that
+is shared (og.jpg, also the README's header) and the README's button. hero_pack.py makes the mixer
+the site shows.
 
     python site/art/make.py [SCREENSHOT.png]
 
@@ -30,7 +31,6 @@ def main():
     if len(sys.argv) > 1 and Path(sys.argv[1]).resolve() != (ART / 'screenshot.png'):
         trimmed(Image.open(sys.argv[1]).convert('RGB')).save(ART / 'screenshot.png')
     shot = Image.open(ART / 'screenshot.png').convert('RGB')
-    shot.save(PUBLIC / 'screenshot.png', optimize=True)
     print(f'screenshot {shot.width}x{shot.height}')
     icons()
     rounded(shot, 10).save(BUILD / 'rounded.png')
