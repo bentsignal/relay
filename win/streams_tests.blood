@@ -90,6 +90,6 @@ test "a recording keeps the channels picked from many" {
         out.clear()
         stereo_from(data, 2, 4, picked(4, 0, 2), true, mut out)
         assert out == [0.0, 0.0, 0.0, 0.0]
-        Api.mem_free(data)
+        zfree(data)
     } }
 }
