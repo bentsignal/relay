@@ -1,5 +1,5 @@
 # The site's hero: the app's mixer as a graphite panel lying on the page, with the icon's orange
-# cable plugged into it. Rendered with a transparent page around it, seen from above and a little
+# cable plugged into it and a black one going out. Rendered with a transparent page around it, seen from above and a little
 # from the left, so its shadows fall on the site's own background.
 #
 #   blender -b --factory-startup -P site/art/hero.py -- BUILD wide|tall SCALE SAMPLES
@@ -29,7 +29,7 @@ VIEWS = {
     # canvas in CSS pixels at the design size, pixels per unit at the panel's middle, where that middle is,
     # the side the camera looks from, and how far the panel is turned on the page (degrees)
     'wide': {'canvas': (2160, 1100), 'unit': 243, 'at': (360 + 982, 520), 'from': (-0.33, -0.36, 1), 'turn': -8.5},
-    'tall': {'canvas': (780, 540), 'unit': 152, 'at': (195 + 300, 182), 'from': (-0.33, -0.38, 1), 'turn': -8.5},
+    'tall': {'canvas': (780, 860), 'unit': 152, 'at': (195 + 300, 320 + 182), 'from': (-0.33, -0.38, 1), 'turn': -8.5},
 }
 view = VIEWS[variant]
 DISTANCE = 8.5
@@ -75,6 +75,7 @@ rubber = material('rubber', '15171a', 0.0, 0.5, 0, 0.1)
 chrome = material('chrome', 'd8dadc', 1.0, 0.16)
 steel = material('steel', '777a7d', 0.95, 0.28)
 orange = material('orange', 'f04a14', 0.0, 0.36, 0.25, 0.05)
+black = material('black', '141517', 0.0, 0.32, 0.45, 0.04)
 
 
 def put(name, data, m):
@@ -129,18 +130,19 @@ def ring(radius, start, end, lip=0.008):
     return out + [(0.0001, end)]
 
 
-def plug(at, axis):
-    """A chrome jack in the panel's side with the cable's plug in it; `at` is on the side, `axis` out of it."""
+def plug(at, axis, band):
+    """A chrome jack in the panel's side with the cable's plug in it; `at` is on the side, `axis` out of it,
+    `band` the ring that marks it."""
     for radius, start, end, m, lip in (
             (0.091, -0.01, 0.036, chrome, 0.014), (0.066, 0.03, 0.055, steel, 0.006),
-            (0.081, 0.04, 0.20, rubber, 0.02), (0.0825, 0.158, 0.176, orange, 0.004)):
+            (0.081, 0.04, 0.20, rubber, 0.02), (0.0825, 0.158, 0.176, band, 0.004)):
         turned('plug', ring(radius, start, end, lip), at, axis, m)
     for i in range(5):
         turned('collar', ring(0.0815 - 0.0012 * i, 0.206 + 0.026 * i, 0.226 + 0.026 * i, 0.008), at, axis, rubber)
     turned('sleeve', ring(0.0765, 0.19, 0.335, 0.004), at, axis, rubber)
 
 
-def cable(points):
+def cable(points, m):
     curve = bpy.data.curves.new('cable', 'CURVE')
     curve.dimensions, curve.resolution_u = '3D', 48
     curve.bevel_depth, curve.bevel_resolution = CABLE, 12
@@ -149,7 +151,7 @@ def cable(points):
     for p, (co, left, right) in zip(spline.bezier_points, points):
         p.handle_left_type = p.handle_right_type = 'FREE'
         p.co, p.handle_left, p.handle_right = co, left, right
-    put('cable', curve, orange)
+    put('cable', curve, m)
 
 
 # The panel, a dark seam, and the screen in it.
@@ -179,29 +181,46 @@ face.node_tree.links.new(texture.outputs['Color'], glow.inputs['Emission Color']
 glass.data.materials.clear()
 glass.data.materials.append(face)
 
-# The cable: in from the left of the page, lying on it, up into the panel's side.
+# The orange cable comes in from the left of the page, lying on it, up into the panel's side. The black
+# one goes out at the far corner and off the page: to the right, or off the top where the page is tall.
 side = LIFT + DEPTH / 2
 lying = CABLE + 0.002
 x0 = -WIDTH / 2
 if variant == 'wide':
     y0 = -0.74
-    plug((x0, y0, side), (-1, 0, 0))
+    plug((x0, y0, side), (-1, 0, 0), orange)
     a = (x0 - 0.30, y0, side)
     cable([
         (a, (x0, y0, side), (x0 - 0.62, y0, side)),
         ((-2.86, -1.13, lying), (-2.60, -0.95, lying), (-3.18, -1.35, lying)),
         ((-4.15, -1.20, lying), (-3.70, -1.40, lying), (-4.75, -0.93, lying)),
         ((-7.6, -1.0, lying), (-6.4, -0.5, lying), (-8.6, -1.4, lying)),
-    ])
+    ], orange)
+    x0, y0 = WIDTH / 2, 0.68
+    plug((x0, y0, side), (1, 0, 0), chrome)
+    cable([
+        ((x0 + 0.30, y0, side), (x0, y0, side), (x0 + 0.62, y0, side)),
+        ((3.15, 0.92, lying), (2.82, 0.76, lying), (3.60, 1.14, lying)),
+        ((5.0, 1.15, lying), (4.3, 1.32, lying), (5.8, 0.96, lying)),
+        ((9.0, 1.3, lying), (7.5, 0.7, lying), (10.0, 1.7, lying)),
+    ], black)
 else:
     x0, y0 = -0.42, -HEIGHT / 2
-    plug((x0, y0, side), (0, -1, 0))
+    plug((x0, y0, side), (0, -1, 0), orange)
     cable([
         ((x0, y0 - 0.30, side), (x0, y0, side), (x0, y0 - 0.56, side)),
         ((-1.20, -1.83, lying), (-0.76, -1.90, lying), (-1.68, -1.75, lying)),
         ((-2.6, -1.50, lying), (-2.12, -1.50, lying), (-3.3, -1.50, lying)),
         ((-5.6, -2.2, lying), (-4.6, -1.9, lying), (-6.6, -2.5, lying)),
-    ])
+    ], orange)
+    x0, y0 = 0.62, HEIGHT / 2
+    plug((x0, y0, side), (0, 1, 0), chrome)
+    cable([
+        ((x0, y0 + 0.30, side), (x0, y0, side), (x0, y0 + 0.62, side)),
+        ((0.84, 2.45, lying), (0.70, 2.08, lying), (1.02, 2.92, lying)),
+        ((0.9, 4.2, lying), (1.1, 3.6, lying), (0.7, 4.8, lying)),
+        ((1.2, 7.0, lying), (0.6, 6.0, lying), (1.8, 8.0, lying)),
+    ], black)
 
 bpy.ops.mesh.primitive_plane_add(size=60)
 page = bpy.context.object

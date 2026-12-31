@@ -264,11 +264,15 @@ a:focus-visible {
     top: auto;
     left: auto;
     flex: none;
-    width: max(780px, 100vw);
+    --width: max(780px, 100vw);
+    width: var(--width);
+    /* Above the panel there is a long run of cable, for tall windows; most of it is off the page. */
+    margin-top: calc(-0.362 * var(--width));
+    margin-bottom: -36px;
     transform: none;
     /* The cable's shadow fades before the picture ends. */
-    -webkit-mask: linear-gradient(#000 88%, #0000);
-    mask: linear-gradient(#000 88%, #0000);
+    -webkit-mask: linear-gradient(#000 92%, #0000 99%);
+    mask: linear-gradient(#000 92%, #0000 99%);
   }
 
   section {
@@ -316,8 +320,9 @@ a:focus-visible {
   }
 
   figure {
-    width: 650px;
-    margin: -22px 0 -36px -52px;
+    --width: 560px;
+    margin-bottom: -24px;
+    margin-left: -90px;
   }
 
   h1 {
