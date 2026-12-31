@@ -1,0 +1,184 @@
+/// Update all, the part that decides: where every connected, paired device should be, which are behind,
+/// and what a device does when another asks it to update. The engine's side is `syncing.blood`.
+///
+/// Devices say which Relay they run (`proto.Runs`) as `Ctrl.App` messages on the encrypted link, which only
+/// a paired device's reach the engine through. The target is what this computer runs, at its newest: the
+/// newest release any of them knows of, or the newest build of the build to try it runs. Builds to try are
+/// told apart by the commit they were made from, since Windows and the Mac number theirs apart. A device
+/// taken onto a build to try turns on "Offer builds that are not released yet" too, so it can find its way
+/// back.
+namespace engine
+
+/// What a device runs (`proto.Runs`), said when it connects and when it changes.
+pub const SAYS_RUNS: str = "relay.runs"
+/// Update to the `proto.Target` in the body.
+pub const ASKS_UPDATE: str = "relay.update"
+/// How updating goes, a `proto.SyncState`.
+pub const SAYS_UPDATE: str = "relay.update.state"
+/// How long this computer waits for the others to download before it restarts anyway.
+pub const SYNC_WAIT_NS: u64 = 10 * 60 * 1_000_000_000
+/// How long a device that restarted has to come back before Update all stops waiting for it.
+pub const COME_BACK_NS: u64 = 3 * 60 * 1_000_000_000
+
+/// The start of a commit, as one reads it.
+pub fn short_commit(c: str) -> str { if c.len() > 7 { c[0..7].clone() } else { c.clone() } }
+
+/// A build to try, said for the user: `main 1a2b3c4`, `#12 1a2b3c4`, or `main, build 41` without a commit.
+pub fn dev_text(d: proto.DevBuild, version: str) -> str {
+    if !d.commit.is_empty() { return "${build_name(d.pr)} ${short_commit(d.commit)}" }
+    let n = try { let i = std.text.rfind(version, ".")?; version[i + 1..].clone() } catch { std.NotFound {} => version.clone() }
+    "${build_name(d.pr)}, build ${n}"
+}
+
+/// What a device runs, said for the user: `Relay 0.3.1`, `main 1a2b3c4`.
+pub fn runs_text(r: proto.Runs) -> str {
+    match r.dev {
+        .Some(d) => dev_text(d, r.version)
+        .None => "Relay ${r.version}"
+    }
+}
+
+pub fn target_text(t: proto.Target) -> str {
+    match t.dev {
+        .Some(d) => dev_text(d, t.version)
+        .None => "Relay ${t.version}"
+    }
+}
+
+/// Where Update all takes every device. On a build to try: the newest build of it this computer's list
+/// has (`newest_dev`), or the one it runs when the list isn't known. Otherwise the newest release this
+/// computer or any device knows of.
+pub fn sync_target(here: proto.Runs, released: str, newest_dev: Option<proto.Build>, peers: Vec<proto.Runs>) -> proto.Target {
+    if here.dev is .Some(d) {
+        if newest_dev is .Some(b) && b.pr == d.pr && !b.commit.is_empty() {
+            return proto.Target { version: b.version.clone(), dev: .Some(proto.DevBuild { pr: b.pr, title: b.title.clone(), commit: b.commit.clone() }) }
+        }
+        return proto.Target { version: here.version.clone(), dev: .Some(d.clone()) }
+    }
+    let v = here.version.clone()
+    if newer(released, v) { v = released.clone() }
+    for p in peers { if p.dev.is_none() && newer(p.version, v) { v = p.version.clone() } }
+    proto.Target { version: v }
+}
+
+/// Whether a device that runs `r` is where `t` takes it.
+pub fn on_target(r: proto.Runs, t: proto.Target) -> bool {
+    match t.dev {
+        .Some(want) => if r.dev is .Some(d) { d.pr == want.pr && (want.commit.is_empty() || d.commit == want.commit) } else { false }
+        .None => r.dev.is_none() && !newer(t.version, r.version)
+    }
+}
+
+/// Where a device stands against `t`. `runs` is `.None` for a Relay from before Update all, which never says.
+pub fn sync_state(runs: Option<proto.Runs>, t: proto.Target) -> proto.SyncState {
+    let .Some(r) = runs else { return .Cant { why: "Its Relay is from before Update all. Update it there once." } }
+    if on_target(r, t) { return .UpToDate }
+    if !r.installed { return .Cant { why: "It wasn't installed with Relay's installer." } }
+    .Behind
+}
+
+/// What a device does when another asks it to update.
+@derive(Eq)
+pub enum AskedTo {
+    /// Not from a paired device: no answer at all.
+    Ignore
+    Answer(proto.SyncState)
+    Go
+}
+
+pub fn on_asked(paired: bool, here: proto.Runs, t: proto.Target, busy: bool) -> AskedTo {
+    if !paired { return .Ignore }
+    if on_target(here, t) { return .Answer(.UpToDate) }
+    if !here.installed { return .Answer(.Cant { why: "It wasn't installed with Relay's installer." }) }
+    if busy { return .Answer(.Failed { why: "It was busy with another update. Try again." }) }
+    .Go
+}
+
+/// The package of `t` for this system, from its own lists: a build to try of the same commit, or the same
+/// release (or a newer one).
+pub fn release_for(t: proto.Target, released: Option<Release>, builds: Vec<Listed>) -> Result<Release, str> {
+    match t.dev {
+        .Some(want) => {
+            for b in builds { if b.info.pr == want.pr && (want.commit.is_empty() || b.info.commit == want.commit) { return .Ok(b.release.clone()) } }
+            .Err("${target_text(t)} isn't built for ${proto.os_name()} yet.")
+        }
+        .None => match released {
+            .Some(r) => if !newer(t.version, r.version) { .Ok(r.clone()) } else { .Err("Relay ${t.version} isn't out for ${proto.os_name()} yet.") }
+            .None => .Err("Nothing is released for ${proto.os_name()} yet.")
+        }
+    }
+}
+
+/// Whether this computer may restart now: none of the devices it asked is still downloading.
+pub fn others_done(states: Vec<proto.SyncState>) -> bool { !states.any({ s => s is .Updating }) }
+
+fn runs_of(version: str, pr: Option<u64>, commit: str) -> proto.Runs {
+    let dev: Option<proto.DevBuild> = match pr {
+        .Some(n) => .Some(proto.DevBuild { pr: n, title: "main", commit: commit.clone() })
+        .None => .None
+    }
+    proto.Runs { version: version.clone(), dev, installed: true }
+}
+
+fn listed(pr: u64, version: str, commit: str) -> Listed {
+    Listed { info: proto.Build { pr, title: "main", version: version.clone(), commit: commit.clone() }, release: Release { version: version.clone(), file: "Relay-${version}-full.nupkg", sha256: "", bytes: 1, tag: "dev" } }
+}
+
+test "the target is the newest release any device knows of" {
+    let here = runs_of("0.3.1", .None, "")
+    let t = sync_target(here, "0.3.0", .None, [runs_of("0.3.2", .None, ""), runs_of("0.0.40", .Some(0), "aa")])
+    assert t == proto.Target { version: "0.3.2" }
+    assert sync_state(.Some(here), t) == .Behind
+    assert sync_state(.Some(runs_of("0.3.2", .None, "")), t) == .UpToDate
+    // A device on a build to try is on another build, whatever its number.
+    assert sync_state(.Some(runs_of("0.0.40", .Some(0), "aa")), t) == .Behind
+    assert target_text(t) == "Relay 0.3.2"
+}
+
+test "on a build to try, the target is its newest build, compared by commit" {
+    let here = runs_of("0.0.41", .Some(0), "1111111aaaa")
+    let t = sync_target(here, "0.3.0", .Some(proto.Build { pr: 0, title: "main", version: "0.0.43", commit: "2222222bbbb" }), [])
+    assert t.dev == .Some(proto.DevBuild { pr: 0, title: "main", commit: "2222222bbbb" })
+    assert target_text(t) == "main 2222222"
+    assert sync_state(.Some(here.clone()), t) == .Behind
+    // The Mac's build of the same commit has another number, and is the same build.
+    assert sync_state(.Some(runs_of("0.0.44", .Some(0), "2222222bbbb")), t) == .UpToDate
+    assert sync_state(.Some(runs_of("0.0.43", .Some(12), "2222222bbbb")), t) == .Behind
+    assert sync_state(.Some(runs_of("0.3.0", .None, "")), t) == .Behind
+    // The list not known: the build it runs.
+    assert sync_target(here, "", .None, []).dev == here.dev
+}
+
+test "a device that can't be updated from here says why" {
+    let t = proto.Target { version: "0.3.1" }
+    assert sync_state(.None, t) is .Cant { .. }
+    let loose = runs_of("0.3.0", .None, "")
+    loose.installed = false
+    assert sync_state(.Some(loose), t) is .Cant { .. }
+}
+
+test "only a paired device may ask for an update" {
+    let here = runs_of("0.3.0", .None, "")
+    let t = proto.Target { version: "0.3.1" }
+    assert on_asked(false, here, t, false) == .Ignore
+    assert on_asked(true, here, t, false) == .Go
+    assert on_asked(true, here, t, true) is .Answer(.Failed { .. })
+    assert on_asked(true, runs_of("0.3.1", .None, ""), t, false) == .Answer(.UpToDate)
+}
+
+test "each system finds its own package of the same build" {
+    let t = proto.Target { version: "0.0.41", dev: .Some(proto.DevBuild { pr: 0, commit: "abc" }) }
+    let mine: Vec<Listed> = [listed(7, "0.0.45", "abc"), listed(0, "0.0.44", "abc")]
+    let .Ok(r) = release_for(t, .None, mine) else { assert false; return }
+    assert r.version == "0.0.44"
+    let other: Vec<Listed> = [listed(0, "0.0.45", "def")]
+    assert release_for(t, .None, other) is .Err(_)
+    let rel = Release { version: "0.3.1", file: "Relay-0.3.1-full.nupkg", sha256: "", bytes: 1, tag: "v0.3.1" }
+    assert release_for(proto.Target { version: "0.3.1" }, .Some(rel.clone()), []) is .Ok(_)
+    assert release_for(proto.Target { version: "0.3.2" }, .Some(rel), []) is .Err(_)
+}
+
+test "this computer restarts once no other device is downloading" {
+    assert others_done([proto.SyncState.Restarting, .Failed { why: "x" }, .UpToDate])
+    assert !others_done([proto.SyncState.Restarting, .Updating])
+}

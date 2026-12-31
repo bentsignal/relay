@@ -407,6 +407,8 @@ priv fn serve(s: Shared, token: str, file: str, data: str, cfg: Config, jobs: st
         }
         for (text, error) in e.notices { clients.send(0, proto.encode_server(.Notice { text: text.clone(), error }), false) }
         e.notices.clear()
+        // What Update all says to other devices, before a restart for it.
+        for (peer, kind, body) in std.mem.take(mut e.sync.out) { let _ = svc.send_message(peer, kind, body) }
         if e.quit { s.control.with { mut c => c.stop = true } }
         if now - last_ping >= 10_000_000 {
             last_ping = now

@@ -109,6 +109,8 @@ pub linear struct Engine {
     pub tuner: Tuner = Tuner {}
     /// The sound streams other computers are sending, by peer and stream.
     priv streams_in: Vec<(str, u32)> = []
+    /// Update all (`syncing.blood`).
+    pub sync: Syncing = Syncing {}
 }
 
 /// Nanoseconds on the performance counter.
@@ -598,6 +600,7 @@ pub fn Engine.handle(mut e: Engine, cmd: proto.Command) needs { video.Os, win.Op
             e.dirty = true
         }
         .CheckForUpdates | .ApplyUpdate | .SetOfferBuilds { .. } | .ListBuilds | .SwitchBuild { .. } => e.on_update_command(cmd)
+        .UpdateAll => e.update_all()
         .SetDeviceName { name } => {
             let n = name.trim().clone()
             if !n.is_empty() {
@@ -736,6 +739,7 @@ pub fn Engine.tick(mut e: Engine) needs { video.Os, win.Opened, std.Unsafe, std.
         e.look_for_updates()
     }
     e.tick_video(now)
+    e.sync_tick(now)
     // It can be turned off in the system's settings too, so it is looked up while a window shows it.
     if e.windows > 0 && e.ticks % 10 == 0 {
         let on = start_at_login(e.run_name)
@@ -748,7 +752,7 @@ pub fn Engine.tick(mut e: Engine) needs { video.Os, win.Opened, std.Unsafe, std.
 }
 
 /// What a chore came back with.
-pub fn Engine.on_chore(mut e: Engine, done: ChoreDone) needs { video.Os } {
+pub fn Engine.on_chore(mut e: Engine, done: ChoreDone) needs { video.Os, std.sys.Fs } {
     match done {
         .Setup { ok, why } => {
             e.installing = false
@@ -842,6 +846,7 @@ pub fn Engine.on_net_event(mut e: Engine, ev: net.Event) needs { video.Os, win.O
             e.streams_in.push((peer.clone(), stream))
             e.hear_stream(peer, stream)
         }
+        .Message { peer, kind, body } => e.on_peer_message(peer, kind, body)
         _ => {}
     }
     e.dirty = true
@@ -884,6 +889,7 @@ pub fn Engine.meters(e: Engine) -> proto.Meters {
 
 pub fn Engine.state(e: Engine) -> proto.EngineState needs { video.Os } {
     let network = e.network.clone()
+    e.network_view(mut network)
     network.this_name = e.cfg.device_name.clone()
     network.enabled = e.cfg.network_enabled
     let virt = if e.installing { proto.VirtualAudioState.Installing } else { virt_state(e.virt) }
@@ -905,7 +911,7 @@ pub fn Engine.state(e: Engine) -> proto.EngineState needs { video.Os } {
         virtual_audio: proto.VirtualAudio { state: virt, is_default: e.cfg.relay_default && e.defaults_applied, devices: e.virtual_list(), most: MOST_VIRTUAL.to_u8(), driver_update: e.driver_update }
         network
         video: e.video_state()
-        update: e.update.clone()
+        update: e.update_view()
         engine: proto.EngineHealth {
             cpu_pct: e.cpu_pct
             block_ms: mixer.BLOCK.to_f32() / 48.0

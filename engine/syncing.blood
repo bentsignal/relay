@@ -1,0 +1,277 @@
+/// Update all, on the engine: telling connected devices what runs here, asking them to update, and
+/// updating when one of them asks. What it decides with is in `sync.blood`.
+namespace engine
+
+pub struct Syncing {
+    /// What each connected, paired device said it runs.
+    pub runs: Vec<(str, proto.Runs)> = []
+    /// The devices told what runs here since they connected, and what they were told.
+    pub told: Vec<str> = []
+    pub said: proto.Runs = proto.Runs {}
+    /// Update all started here: waiting for the lists, under way, where to, and since when.
+    pub listing: bool = false
+    pub running: bool = false
+    pub target: proto.Target = proto.Target {}
+    pub started: u64 = 0
+    /// What each device asked said since, and when it began restarting.
+    pub asked: Vec<(str, proto.SyncState)> = []
+    pub restarted: Vec<(str, u64)> = []
+    /// This computer's part, and the version it downloads for it.
+    pub here: proto.SyncState = .UpToDate
+    pub fetching: str = ""
+    /// Another device asked this one to update: which, where to, and whether the lists are awaited.
+    pub asker: str = ""
+    pub asker_target: proto.Target = proto.Target {}
+    pub asker_listing: bool = false
+    /// Messages for connected devices, `(device, kind, body)`, which `serve` sends.
+    pub out: Vec<(str, str, str)> = []
+}
+
+pub fn Engine.runs_here(e: Engine) -> proto.Runs {
+    proto.Runs { version: e.update.current.clone(), dev: e.update.dev.clone(), platform: net.platform_now(), installed: e.installed, offer_builds: e.cfg.offer_builds }
+}
+
+/// The paired devices connected now.
+priv fn Engine.live_paired(e: Engine) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in e.network.peers { if p.paired && p.state is .Live | .Degraded { .. } { out.push(p.id.clone()) } }
+    out
+}
+
+priv fn Engine.runs_of(e: Engine, id: str) -> Option<proto.Runs> {
+    for r in e.sync.runs { if r.0 == id { return .Some(r.1.clone()) } }
+    .None
+}
+
+priv fn Engine.say(mut e: Engine, peer: str, kind: str, body: str) { e.sync.out.push((peer.clone(), kind.clone(), body.clone())) }
+
+/// Where Update all would take every device now.
+pub fn Engine.sync_target_now(e: Engine) -> proto.Target {
+    let here = e.runs_here()
+    let released = match e.released { .Some(r) => r.version.clone(), .None => "" }
+    if e.update.state is .Available { version } | .Ready { version } && newer(version, released) { released = version.clone() }
+    let newest: Option<proto.Build> = .None
+    if here.dev is .Some(d) { for b in e.dev_builds { if b.info.pr == d.pr && newest.is_none() { newest = .Some(b.info.clone()) } } }
+    sync_target(here, released, newest, [r.1.clone() for r in e.sync.runs])
+}
+
+/// About every half second: tells devices that connected what runs here, and moves Update all along.
+pub fn Engine.sync_tick(mut e: Engine, now: u64) needs { win.Os } {
+    let live = e.live_paired()
+    let here = e.runs_here()
+    if here != e.sync.said {
+        e.sync.said = here.clone()
+        e.sync.told.clear()
+    }
+    e.sync.told.retain { id => live.contains(id) }
+    e.sync.runs.retain { r => live.contains(r.0) }
+    for id in live {
+        if !e.sync.told.contains(id) {
+            e.sync.told.push(id.clone())
+            e.say(id, SAYS_RUNS, std.json.encode(here))
+        }
+    }
+    if e.sync.running { e.sync_step(live, now) }
+}
+
+priv fn Engine.sync_step(mut e: Engine, live: Vec<str>, now: u64) needs { win.Os } {
+    let t = e.sync.target.clone()
+    for i in 0..e.sync.asked.len() {
+        let id = e.sync.asked[i].0.clone()
+        let st = e.sync.asked[i].1.clone()
+        // Dropping off while downloading is restarting; the message may not have come first.
+        if st is .Updating && !live.contains(id) { e.sync.asked[i].1 = .Restarting }
+        if e.sync.asked[i].1 is .Restarting && !e.sync.restarted.any({ r => r.0 == id }) { e.sync.restarted.push((id.clone(), now)) }
+        // Back, and it says what it runs now.
+        if e.sync.asked[i].1 is .Restarting && e.runs_of(id) is .Some(r) {
+            e.sync.asked[i].1 = if on_target(r, t) { .UpToDate } else { .Failed { why: "It started again on ${runs_text(r)}." } }
+            e.dirty = true
+        }
+    }
+    let states = [a.1.clone() for a in e.sync.asked]
+    if e.sync.here is .Updating {
+        if e.update.state is .Ready { version } && version == e.sync.fetching && !e.update_package.is_empty() {
+            // The others first, so that this one is there to see them through.
+            if others_done(states) || now > e.sync.started + SYNC_WAIT_NS {
+                e.sync.here = .Restarting
+                install(e.update_package)
+                e.quit = true
+                return
+            }
+        } else if e.update.state is .Error { why } && e.update.fetching.is_empty() {
+            e.sync.here = .Failed { why: why.clone() }
+            e.dirty = true
+        }
+    }
+    let waiting = false
+    for i in 0..e.sync.asked.len() {
+        let a = e.sync.asked[i]
+        if a.1 is .Updating { waiting = true }
+        if a.1 is .Restarting {
+            let since = now
+            for r in e.sync.restarted { if r.0 == a.0 { since = r.1 } }
+            if now < since + COME_BACK_NS { waiting = true }
+        }
+    }
+    if !waiting && !(e.sync.here is .Updating) && now > e.sync.started + 2_000_000_000 {
+        e.sync.running = false
+        e.dirty = true
+    }
+}
+
+/// The button: looks up the lists, then asks every device that is behind, and updates this one last.
+pub fn Engine.update_all(mut e: Engine) {
+    if e.sync.listing || e.sync.running {
+        e.notice("Update all is under way already.", false)
+        return
+    }
+    e.sync.listing = true
+    e.update.builds_note = "Looking for builds"
+    let _ = e.chores.send(.ListBuilds)
+    e.dirty = true
+}
+
+/// The lists came back (`why` empty), or couldn't be had.
+pub fn Engine.sync_listed(mut e: Engine, why: str) needs { video.Os, std.sys.Fs } {
+    if e.sync.asker_listing { e.go_where_asked(why) }
+    if !e.sync.listing { return }
+    e.sync.listing = false
+    if !why.is_empty() {
+        e.notice(why, true)
+        return
+    }
+    let t = e.sync_target_now()
+    let here = e.runs_here()
+    let behind: Vec<str> = []
+    for id in e.live_paired() { if sync_state(e.runs_of(id), t) is .Behind { behind.push(id.clone()) } }
+    if on_target(here, t) && behind.is_empty() {
+        e.notice("Every device that can be updated from here runs ${target_text(t)}.", false)
+        return
+    }
+    e.sync.running = true
+    e.sync.target = t.clone()
+    e.sync.started = now_ns()
+    e.sync.asked.clear()
+    e.sync.restarted.clear()
+    e.sync.here = .UpToDate
+    for id in behind {
+        e.say(id, ASKS_UPDATE, std.json.encode(t))
+        e.sync.asked.push((id.clone(), .Updating))
+    }
+    if on_target(here, t) { return }
+    if !e.installed {
+        e.sync.here = .Cant { why: "This copy wasn't installed with ${proto.installer_name()}." }
+        return
+    }
+    match release_for(t, e.released, e.dev_builds) {
+        .Ok(r) => {
+            e.sync.here = .Updating
+            e.sync.fetching = r.version.clone()
+            let have = e.update.state is .Ready { version } && version == r.version && !e.update_package.is_empty()
+            if have || e.update.fetching == r.version { return }
+            if !e.update.fetching.is_empty() {
+                e.sync.here = .Failed { why: "Relay ${e.update.fetching} is downloading already." }
+                return
+            }
+            e.fetch_for_sync(r, false)
+        }
+        .Err(why) => e.sync.here = .Failed { why }
+    }
+}
+
+priv fn Engine.fetch_for_sync(mut e: Engine, r: Release, apply: bool) {
+    let r = r.clone()
+    e.update_package = ""
+    e.update.fetching = r.version.clone()
+    e.update.state = .Downloading { done: 0.0 }
+    let _ = e.chores.send(.Fetch { release: r, apply })
+}
+
+/// A message from a connected device. The network passes on only a paired device's; this looks again.
+pub fn Engine.on_peer_message(mut e: Engine, peer: str, kind: str, body: str) needs { std.Log } {
+    let paired = e.cfg.peers.any({ p => p.id == peer })
+    if kind == SAYS_RUNS && paired {
+        let .Ok(r) = try std.json.decode<proto.Runs>(body) else { return }
+        e.sync.runs.retain { x => x.0 != peer }
+        e.sync.runs.push((peer.clone(), r))
+    } else if kind == SAYS_UPDATE && paired {
+        let .Ok(st) = try std.json.decode<proto.SyncState>(body) else { return }
+        for a in mut e.sync.asked { if a.0 == peer { a.1 = st.clone() } }
+        // What it ran until now; it says again once it is back.
+        if st is .Restarting { e.sync.runs.retain { x => x.0 != peer } }
+    } else if kind == ASKS_UPDATE {
+        let .Ok(t) = try std.json.decode<proto.Target>(body) else { return }
+        let busy = !e.update.fetching.is_empty() || !e.sync.asker.is_empty() || e.sync.listing || e.sync.running
+        match on_asked(paired, e.runs_here(), t, busy) {
+            .Ignore => std.Log.log(.Warn, "update", "refused an update asked for by ${peer}, which isn't paired")
+            .Answer(st) => e.say(peer, SAYS_UPDATE, std.json.encode(st))
+            .Go => {
+                std.Log.log(.Info, "update", "${e.peer_name(peer)} asked to update to ${target_text(t)}")
+                e.sync.asker = peer.clone()
+                e.sync.asker_target = t.clone()
+                e.sync.asker_listing = true
+                let _ = e.chores.send(.ListBuilds)
+                e.say(peer, SAYS_UPDATE, std.json.encode(proto.SyncState.Updating))
+                e.notice("${e.peer_name(peer)} asked Relay to update to ${target_text(t)}. It restarts when it's downloaded.", false)
+            }
+        }
+    }
+    e.dirty = true
+}
+
+/// Asked by another device, with the lists in: downloads the same release or build for this system, and
+/// restarts with it (`on_update_chore`). A build to try brings the setting that offers them along.
+priv fn Engine.go_where_asked(mut e: Engine, why: str) needs { std.sys.Fs } {
+    e.sync.asker_listing = false
+    let t = e.sync.asker_target.clone()
+    let found: Result<Release, str> = if why.is_empty() { release_for(t, e.released, e.dev_builds) } else { .Err(why.clone()) }
+    match found {
+        .Err(w) => e.tell_asker(.Failed { why: w })
+        .Ok(r) => {
+            if t.dev.is_some() && !e.cfg.offer_builds {
+                e.cfg.offer_builds = true
+                e.update.offer_builds = true
+                e.save_due = true
+            }
+            // A build to try starts from the released Relay's settings as they are now, as when picked.
+            if t.dev.is_some() && e.update.dev.is_none() && !e.dev_data.is_empty() { ipc.forget_dev_settings(e.dev_data) }
+            e.fetch_for_sync(r, true)
+        }
+    }
+}
+
+/// Tells the device that asked for an update how it goes; it is done with once it failed or restarts.
+pub fn Engine.tell_asker(mut e: Engine, st: proto.SyncState) {
+    if e.sync.asker.is_empty() { return }
+    let to = e.sync.asker.clone()
+    e.say(to, SAYS_UPDATE, std.json.encode(st))
+    if st is .Failed { .. } | .Restarting { e.sync.asker = "" }
+}
+
+/// The updates part of the state the window gets: with this computer and every connected, paired device.
+pub fn Engine.update_view(e: Engine) -> proto.Update {
+    let u = e.update.clone()
+    let t = if e.sync.running { e.sync.target.clone() } else { e.sync_target_now() }
+    let here = e.runs_here()
+    let mine: proto.SyncState = if e.sync.running && !(e.sync.here is .UpToDate) { e.sync.here.clone() } else if on_target(here, t) { proto.SyncState.UpToDate } else if !e.installed { .Cant { why: "This copy wasn't installed with ${proto.installer_name()}." } } else { .Behind }
+    let devices: Vec<proto.SyncDevice> = [proto.SyncDevice { name: e.cfg.device_name.clone(), platform: here.platform, runs: runs_text(here), state: mine }]
+    for p in e.network.peers {
+        let asked: Option<proto.SyncState> = .None
+        for a in e.sync.asked { if a.0 == p.id { asked = .Some(a.1.clone()) } }
+        let live = p.paired && p.state is .Live | .Degraded { .. }
+        // While it restarts it is gone from the network, and still part of it.
+        if !live && !(e.sync.running && asked.is_some()) { continue }
+        let runs = e.runs_of(p.id)
+        let st = sync_state(runs, t)
+        if !(st is .UpToDate) && asked is .Some(a) && (e.sync.running || a is .Failed { .. }) { st = a.clone() }
+        let text = match runs { .Some(r) => runs_text(r), .None => if p.version.is_empty() { "Relay" } else { "Relay ${p.version}" } }
+        devices.push(proto.SyncDevice { id: p.id.clone(), name: p.name.clone(), platform: p.platform, runs: text, state: st })
+    }
+    u.sync = proto.Sync { target: target_text(t), running: e.sync.running || e.sync.listing, devices }
+    u
+}
+
+/// The network's peers as the window gets them, with what each said it runs.
+pub fn Engine.network_view(e: Engine, mut n: proto.Network) {
+    for p in mut n.peers { p.runs = e.runs_of(p.id) }
+}

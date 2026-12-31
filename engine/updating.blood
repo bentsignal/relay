@@ -88,10 +88,12 @@ priv fn Engine.switch_build(mut e: Engine, pr: Option<u64>) needs { std.sys.Fs }
     e.dirty = true
 }
 
-pub fn Engine.on_update_chore(mut e: Engine, done: ChoreDone) needs { video.Os } {
+pub fn Engine.on_update_chore(mut e: Engine, done: ChoreDone) needs { video.Os, std.sys.Fs } {
     match done {
         .Update { state } => {
             if state is .Error { .. } | .UpToDate | .Available { .. } { e.update.fetching = "" }
+            // A download another device asked for failed.
+            if state is .Error { why } && !e.sync.asker_listing { e.tell_asker(.Failed { why: why.clone() }) }
             e.update.state = state.clone()
         }
         .Fetching { version } => e.update.fetching = version.clone()
@@ -100,6 +102,7 @@ pub fn Engine.on_update_chore(mut e: Engine, done: ChoreDone) needs { video.Os }
             e.update_package = package.clone()
             e.update.state = .Ready { version: version.clone() }
             if apply {
+                e.tell_asker(.Restarting)
                 install(package)
                 e.quit = true
             }
@@ -113,8 +116,12 @@ pub fn Engine.on_update_chore(mut e: Engine, done: ChoreDone) needs { video.Os }
             e.update.builds = [b.info.clone() for b in builds]
             e.dev_builds = builds.clone()
             e.update.builds_note = if builds.is_empty() { "There are no builds to try right now" } else { "" }
+            e.sync_listed("")
         }
-        .NoBuilds { why } => e.update.builds_note = why.clone()
+        .NoBuilds { why } => {
+            e.update.builds_note = why.clone()
+            e.sync_listed(why)
+        }
         _ => {}
     }
     e.dirty = true
