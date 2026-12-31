@@ -114,6 +114,10 @@ pub fn updates(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Clock, std.
         out_line("Relay is restarting with the update.")
         return
     }
+    if what == "all" {
+        update_all(mut s)?
+        return
+    }
     if what == "switch" {
         let typed = std.text.ascii_lower_str(need_word(a, 2, "which build: released, main or #N")?)
         let pr: Option<u64> = if typed == "released" || typed == "stable" { .None } else if typed == "main" { .Some(0) } else {
@@ -188,4 +192,42 @@ pub fn send_json(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Clock, st
     s.linger(200)
     if s.errors > errors { fail Failed { why: "The engine refused it." } }
     out_line(if got { "Sent. The engine's state changed; relayctl state shows it." } else { "Sent. The engine's state didn't change." })
+}
+
+/// `relayctl updates all`: Update all, printing how each computer goes, until this one restarts or all are done.
+priv fn update_all(mut s: Session) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let errors = s.errors
+    let notices = s.notices.len()
+    s.command(.UpdateAll)
+    let ran = false
+    let shown: Vec<str> = []
+    // The lists from GitHub, the downloads, and the others restarting.
+    let end = std.sys.Clock.now() + 900_000_000_000
+    while std.sys.Clock.now() < end && !s.closed {
+        let _ = s.pump({ _ => {} })
+        let sy = s.state.update.sync
+        if sy.running { ran = true }
+        for l in sync_lines(sy) {
+            if !shown.contains(l) {
+                out_line(l)
+                shown.push(l.clone())
+            }
+        }
+        if s.errors > errors { fail Failed { why: s.notices[s.notices.len() - 1].0.clone() } }
+        // Nothing to do: the engine says so instead of starting.
+        if !ran && !sy.running && s.notices.len() > notices {
+            out_line(s.notices[s.notices.len() - 1].0)
+            return
+        }
+        if ran && !sy.running { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    if s.closed {
+        out_line("This computer is restarting with ${s.state.update.sync.target}, after the others.")
+        return
+    }
+    if !ran { fail Failed { why: "Update all didn't start." } }
+    if s.state.update.sync.running { fail Failed { why: "Update all didn't finish within 15 minutes." } }
+    if s.state.update.sync.devices.any({ d => d.state is .Failed { .. } }) { fail Failed { why: "Some computers didn't update." } }
+    out_line("Every computer runs ${s.state.update.sync.target}.")
 }

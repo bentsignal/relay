@@ -27,3 +27,24 @@ test "how long ago a build was made" {
     assert ago(1000, 1000 + 2 * 86_400) == "2 days ago"
     assert ago(0, 5000) == ""
 }
+
+test "Update all is offered with another computer connected and one of them behind" {
+    let here = proto.SyncDevice { runs: "Relay 0.3.1" }
+    let alone = proto.Sync { devices: [proto.SyncDevice { runs: "Relay 0.3.0", state: .Behind }] }
+    assert !offers_update_all(alone)
+    let s = proto.Sync { target: "Relay 0.3.1", devices: [here.clone(), proto.SyncDevice { id: "ab12", name: "Mac", runs: "Relay 0.3.0", state: .Behind }] }
+    assert offers_update_all(s)
+    s.running = true
+    assert !offers_update_all(s)
+    s.devices[1].state = .UpToDate
+    s.running = false
+    assert !offers_update_all(s)
+    assert sync_state_text(.Cant { why: "old" }) == "Can't update"
+}
+
+test "while Update all runs, this computer says it restarts last" {
+    let u = proto.Update { installed: true, state: .Ready { version: "0.3.1" }, sync: proto.Sync { running: true, devices: [proto.SyncDevice { state: .Updating }] } }
+    assert update_note(u) == "Restarts once the others have"
+    u.sync.devices[0].state = .Failed { why: "Relay 0.3.1 isn't out for macOS yet." }
+    assert update_note(u).contains("isn't out")
+}

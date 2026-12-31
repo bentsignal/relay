@@ -111,6 +111,7 @@ priv const UPDATES: str = "Updates and Relay itself:
   relayctl updates offer on|off       offer builds that are not released yet
   relayctl updates builds             the released Relay and the builds to try
   relayctl updates switch released|main|#N   installs that build in place of this one, and restarts
+  relayctl updates all                brings this computer and every connected one to the same Relay
   relayctl virtual [install | default on|off] Relay's audio devices, and whether Windows uses them
   relayctl login [on|off]             whether Relay starts when you sign in to the computer
   relayctl start                      starts Relay in the background; relayctl quit stops it

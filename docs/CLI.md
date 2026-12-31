@@ -238,6 +238,7 @@ relayctl updates apply                  # restarts Relay with the downloaded rel
 relayctl updates offer on|off           # offer builds that are not released yet
 relayctl updates builds                 # the released Relay and the builds to try
 relayctl updates switch released|main|#N   # installs that build in place of this one, and restarts
+relayctl updates all                    # this computer and every connected one to the same Relay, and restarts
 relayctl virtual                        # Relay's audio devices
 relayctl virtual install                # Windows asks for permission on this computer's screen
 relayctl virtual default on|off         # whether Windows uses Relay's devices by default
@@ -247,6 +248,15 @@ relayctl quit                           # stops it
 ```
 
 Only a copy installed with `Relay-Setup.exe` (`Relay-Setup.pkg` on a Mac) can update itself or change builds.
+
+`updates all` is the window's Update all. It brings every connected, paired computer to what this one runs, at its
+newest: the newest release any of them knows of, or the newest build of the build to try this one runs, the
+same commit on each (Windows and the Mac number their builds apart). Each downloads its own system's package
+and checks it as usual; the others restart first, this one last, and it prints how each one goes. A computer
+taken onto a build to try turns on "Offer builds that are not released yet" too, so it can find its way back.
+Only a paired computer can ask; a Relay from before Update all is listed as one that can't be updated from
+here, and needs updating there once. `relayctl updates` lists the connected computers and where each stands,
+and `relayctl network` what each runs.
 `login off` on Windows is the same as turning Relay off in Startup apps, and lasts through updates. On a Mac it is
 Relay under Login Items in System Settings.
 

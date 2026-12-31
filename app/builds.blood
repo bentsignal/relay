@@ -9,15 +9,24 @@ pub fn updates_section(s: State, w: f32, mut v: ui.View<Msg>) {
     let t = s.theme
     let u = s.engine.update
     let tries = u.offer_builds || u.dev.is_some()
-    let bad = u.state is .Error { .. }
+    let bad = u.state is .Error { .. } || here_state(u) is .Failed { .. }
+    // With other computers connected, one button brings them all to the same Relay.
+    let all = offers_update_all(u.sync)
     settings_heading(mut v, "updates", "Updates", t)
     update_row(mut v, "version", version_title(u), update_note(u), update_tip(u), bad, w, t) { mut v =>
-        if u.dev.is_none() && u.state is .Ready { .. } { primary_button(mut v, "apply", "Restart to update", t, .Cmd { command: .ApplyUpdate }) }
+        if all {
+            primary_button(mut v, "all", "Update all", t, .Cmd { command: .UpdateAll })
+            hover_tip(mut v, "Brings every computer here to ${u.sync.target}. The others restart first, this one last.")
+        } else if u.dev.is_none() && u.state is .Ready { .. } { primary_button(mut v, "apply", "Restart to update", t, .Cmd { command: .ApplyUpdate }) }
         if tries {
             if made_again(u) { primary_button(mut v, "builds", "New build", t, .Go { page: .Builds }) } else { button(mut v, "builds", "Pick a build", t, .Go { page: .Builds }) }
         }
         let busy = u.state is .Checking | .Downloading { .. } | .Ready { .. }
         if u.dev.is_none() && !busy { button(mut v, "check", "Check now", t, .Cmd { command: .CheckForUpdates }) }
+    }
+    for i in 1..u.sync.devices.len() {
+        let d = u.sync.devices[i]
+        v.col_ix(i, ui.Box {}) { mut v => device_row(mut v, d, w, t) }
     }
     // A build to try has the page of builds anyway.
     if u.dev.is_none() {
@@ -33,8 +42,46 @@ pub fn version_title(u: proto.Update) -> str {
     "Relay ${u.current}"
 }
 
+/// Whether to offer Update all: another computer is connected, and one of them, or this one, is behind.
+pub fn offers_update_all(s: proto.Sync) -> bool { s.devices.len() > 1 && s.behind() && !s.running }
+
+/// Where this computer is in Update all.
+pub fn here_state(u: proto.Update) -> proto.SyncState { if u.sync.devices.is_empty() { .UpToDate } else { u.sync.devices[0].state.clone() } }
+
+/// Another connected computer: what it runs, and how Update all goes for it.
+priv fn device_row(mut v: ui.View<Msg>, d: proto.SyncDevice, w: f32, t: Theme) {
+    let plat = platform_name(d.platform)
+    let note = match d.state {
+        .Failed { why } => why.clone()
+        _ => if plat.is_empty() { d.runs.clone() } else { "${d.runs} · ${plat}" }
+    }
+    let tip = match d.state { .Cant { why } => why.clone(), _ => "" }
+    update_row(mut v, "peer", d.name, note, tip, d.state is .Failed { .. }, w, t) { mut v =>
+        say(mut v, "state", sync_state_text(d.state), T_BODY, ui.FACE_REGULAR, if d.state is .UpToDate | .Cant { .. } { t.muted } else { t.text })
+    }
+}
+
+/// How a computer stands in Update all, in a word or two.
+pub fn sync_state_text(st: proto.SyncState) -> str {
+    match st {
+        .UpToDate => "Up to date"
+        .Behind => "Not up to date"
+        .Updating => "Updating…"
+        .Restarting => "Restarting…"
+        .Failed { .. } => "Failed"
+        .Cant { .. } => "Can't update"
+    }
+}
+
 /// The line under the version: what updating is doing, or what went wrong.
 pub fn update_note(u: proto.Update) -> str {
+    if u.sync.running {
+        match here_state(u) {
+            .Updating => if u.state is .Ready { .. } { return "Restarts once the others have" }
+            .Failed { why } => return why.clone()
+            _ => {}
+        }
+    }
     if u.dev is .Some(d) {
         let what = if d.pr == 0 { "Everything for the next release" } else if d.title.is_empty() { "A build to try" } else { d.title.clone() }
         return match u.state {

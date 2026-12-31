@@ -164,6 +164,7 @@ pub fn network_lines(e: proto.EngineState) -> Vec<str> {
             let st = p.stats
             out.push("      rtt ${fixed1(st.rtt_ms)} ms, jitter ${fixed1(st.jitter_ms)} ms, loss ${fixed1(st.loss_pct)}%, buffer ${fixed1(st.buffer_ms)} ms, ${st.glitches} gaps in its sound")
         }
+        if p.runs is .Some(r) { out.push("      runs ${runs_text(r)}${if r.installed { "" } else { ", not installed" }}") } else if live && p.paired { out.push("      runs Relay ${p.version}, too old for relayctl updates all") }
         for s in p.incoming { out.push("      sends ${if s.kind == .Audio { "audio" } else { "video" }} stream ${s.id} \"${s.name}\"") }
     }
     if n.peers.is_empty() { out.push("  no other devices seen") }
@@ -187,6 +188,39 @@ pub fn video_lines(e: proto.EngineState) -> Vec<str> {
 
 /// `#12`, as GitHub calls the pull request, or `main`.
 pub fn build_name(pr: u64) -> str { if pr == 0 { "main" } else { "#${pr}" } }
+
+/// What a device runs, as the engine says it (`engine.runs_text`), with its system: `main 1a2b3c4 on macOS`.
+pub fn runs_text(r: proto.Runs) -> str {
+    let what = match r.dev {
+        .Some(d) => if d.commit.len() >= 7 { "${build_name(d.pr)} ${d.commit[0..7]}" } else { "${build_name(d.pr)}, version ${r.version}" }
+        .None => "Relay ${r.version}"
+    }
+    let os = match r.platform { .Windows => " on Windows", .Macos => " on macOS", .Linux => " on Linux", .Other => "" }
+    "${what}${os}"
+}
+
+/// How a device stands in Update all.
+pub fn sync_state_text(st: proto.SyncState) -> str {
+    match st {
+        .UpToDate => "up to date"
+        .Behind => "not up to date"
+        .Updating => "updating"
+        .Restarting => "restarting"
+        .Failed { why } => "failed: ${why}"
+        .Cant { why } => "can't update from here: ${why}"
+    }
+}
+
+/// This computer and the connected ones, for `relayctl updates all`.
+pub fn sync_lines(s: proto.Sync) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..s.devices.len() {
+        let d = s.devices[i]
+        let who = if i == 0 { "this computer" } else { "\"${d.name}\"" }
+        out.push("  ${who}  ${d.runs}  ${sync_state_text(d.state)}")
+    }
+    out
+}
 
 pub fn update_state_text(u: proto.Update) -> str {
     match u.state {
@@ -215,6 +249,10 @@ pub fn update_lines(u: proto.Update) -> Vec<str> {
         out.push("Builds to try (relayctl updates switch <main|#N|released>):")
         for b in u.builds { out.push("  ${build_name(b.pr)}  \"${if b.pr == 0 { "Everything for the next release" } else { b.title }}\"  ${b.version}") }
     } else if !u.builds_note.is_empty() { out.push("Builds to try: ${u.builds_note}") }
+    if u.sync.devices.len() > 1 {
+        out.push("Connected computers${if u.sync.target.is_empty() { "" } else { ", against ${u.sync.target}" }}${if u.sync.behind() { " (relayctl updates all brings them to it)" } else { "" }}:")
+        for l in sync_lines(u.sync) { out.push(l.clone()) }
+    }
     out
 }
 

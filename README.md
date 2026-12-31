@@ -7,7 +7,7 @@ Free, open source audio and video routing for Windows and macOS. A modern replac
 - **Help with levels.** *Set up my mic* listens to the room and your voice, then sets the gain, noise suppression, gate, compressor and EQ, and plays you back to ask how it sounds. *Why is it quiet or loud?* shows every volume on the way to an output, from an app's own volume in Windows to the speakers', and fixes what is set badly.
 - **Your devices, connected.** Other computers running Relay show up under *Other computers*. Click Connect, allow it once on the other device, and they reconnect by themselves from then on.
 - **Video.** Send a screen or camera to another device. It opens in a low-latency viewer, and on Windows it's also a webcam (*Relay Camera*) for OBS, Discord and others.
-- **Updates.** Relay updates itself from the latest release here. To try changes before they are released, turn on *Offer builds that are not released yet* in Settings and pick one under *Builds*; a build to try keeps its settings apart from yours.
+- **Updates.** Relay updates itself from the latest release here. To try changes before they are released, turn on *Offer builds that are not released yet* in Settings and pick one under *Builds*; a build to try keeps its settings apart from yours. With other computers connected, *Update all* brings every one of them to the same Relay in one click.
 - **A command line.** `relayctl` changes everything the window can, from a terminal or a script ([docs/CLI.md](docs/CLI.md)).
 
 ## Install

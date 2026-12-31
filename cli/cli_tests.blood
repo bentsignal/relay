@@ -148,3 +148,14 @@ test "channels are typed as numbers or as the device names them" {
     assert channel_text(proto.Channels { first: 8 }, d.channel_names.view_of()) == "9-10 (S/PDIF 1-2)"
     assert channel_text(proto.Channels { first: 16 }, d.channel_names.view_of()) == "17-18"
 }
+
+test "Update all's computers are listed with what they run" {
+    let r = proto.Runs { version: "0.0.44", dev: .Some(proto.DevBuild { pr: 0, commit: "2222222bbbb" }), platform: .Macos, installed: true }
+    assert runs_text(r) == "main 2222222 on macOS"
+    assert runs_text(proto.Runs { version: "0.3.1", platform: .Windows }) == "Relay 0.3.1 on Windows"
+    let s = proto.Sync { target: "Relay 0.3.1", devices: [proto.SyncDevice { runs: "Relay 0.3.1" }, proto.SyncDevice { id: "ab", name: "Mac", runs: "Relay 0.3.0", state: .Failed { why: "offline" } }] }
+    let lines = sync_lines(s)
+    assert lines[0] == "  this computer  Relay 0.3.1  up to date" && lines[1] == "  \"Mac\"  Relay 0.3.0  failed: offline"
+    let u = proto.Update { current: "0.3.1", sync: s }
+    assert update_lines(u).any({ l => l.starts_with("Connected computers, against Relay 0.3.1") })
+}

@@ -107,6 +107,14 @@ A build to try has `dev.json` beside its programs (`ipc.dev_build`). Because of 
 Relay's settings and is forgotten when the released Relay switches to a build again. Builds to try share that
 folder with each other, so one must cope with what another saved.
 
+**Update all** (Settings, Updates; `relayctl updates all`) brings every connected, paired computer to what this
+one runs, at its newest: the newest release, or the newest build of its build to try. Connected Relays tell each
+other what they run (`proto.Runs`) as `Ctrl.App` messages, which the network passes on only from a paired
+device; builds to try are matched by the commit `tools/dev.py` records, as Windows and the Mac number theirs
+apart. Each downloads its own system's package; the others restart first, this one last. A computer taken onto
+a build to try turns "Offer builds that are not released yet" on as well (`engine/sync.blood`,
+`engine/syncing.blood`).
+
 ## Building and trying it out
 
 - Blood 0.0.23 and its LLVM on `PATH`. The Blood skill (`skills/blood/SKILL.md` in the Blood repository and its
