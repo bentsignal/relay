@@ -70,7 +70,7 @@ jobs:
           echo "VERSION=${version:-}" >> "$GITHUB_ENV"
           # The Blood the checked out Relay asks for.
           echo "BLOOD_VERSION=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' workspace.blood)" >> "$GITHUB_ENV"
-          sw_vers -productVersion; xcodebuild -version | head -n 1
+          sw_vers -productVersion; xcodebuild -version | sed -n 1p
 
       # Here, not in the checkout: an older tag doesn't have it.
       - name: Write the installer's check
