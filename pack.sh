@@ -54,7 +54,8 @@ cp -- "$work"/packed/*-full.nupkg "$work/packed/releases.win.json" "$out/"
 # vpk signs its own copies, so look at what the package holds.
 check="$work/check"
 mkdir -p "$check"
-unzip -q -o "$(ls "$out"/*-full.nupkg)" -d "$check"
+# GitHub's runners have no unzip.
+python -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$(ls "$out"/*-full.nupkg)" "$check"
 for f in "$out/Relay-Setup.exe" "$check"/lib/app/Relay.exe "$check"/lib/app/relay-engine.exe "$check"/lib/app/relayctl.exe "$check"/lib/app/camera/relay-camera.dll; do
   powershell -NoProfile -Command "if ((Get-AuthenticodeSignature -LiteralPath '$(cygpath -w "$f")').Status -ne 'Valid') { exit 1 }" \
     || { echo "$f is not signed." >&2; exit 1; }
