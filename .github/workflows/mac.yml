@@ -1,0 +1,238 @@
+# Builds, tests, signs, notarizes and publishes Relay for macOS. tools/dev.sh and tools/release.sh start it on
+# Windows once the Windows side is out (tools/mac.sh), and wait for it:
+#
+#   what: dev      the build to try of commit `ref` (for pull request `pr`, 0 for main): dev.osx.json on `dev`
+#   what: release  the Mac's files of release tag `ref`: Relay-Setup.pkg, the package, releases.osx.json
+#   what: try      only packs `ref`, kept as this run's artifact
+#
+# It runs from main and checks `ref` out, so it builds tags from before it too. Signing comes from the
+# repository's secrets, fed to scripts/mac/pack.sh as the git config it reads. The logs are public: nothing
+# here prints an identity, a team or a key.
+name: Mac
+run-name: Mac ${{ inputs.what }} ${{ inputs.ref }} ${{ inputs.id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      what:
+        type: choice
+        options: [dev, release, try]
+        default: dev
+      ref:
+        description: "The commit (dev, try) or the tag (release) to build"
+        type: string
+        required: true
+      pr:
+        description: "dev: the pull request it is a build of, 0 for main"
+        type: string
+        default: "0"
+      id:
+        description: "Anything, to tell this run apart (tools/mac.sh)"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: mac-${{ inputs.what }}
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  WHAT: ${{ inputs.what }}
+  REF: ${{ inputs.ref }}
+  PR: ${{ inputs.pr }}
+  VPK_VERSION: 1.2.161
+
+jobs:
+  mac:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: What to make
+        run: |
+          set -euo pipefail
+          case "$WHAT" in
+            release)
+              [[ "$REF" == v0.2.* ]] && git tag --points-at HEAD | grep -qx "$REF" || { echo "$REF isn't a release tag." >&2; exit 1; }
+              gh release view "$REF" --json tagName >/dev/null || { echo "GitHub has no release $REF." >&2; exit 1; }
+              version="${REF#v}" ;;
+            dev) [[ "$PR" =~ ^[0-9]+$ ]] || { echo "pr is a number." >&2; exit 1; } ;;
+            try) version=0.0.1 ;;
+          esac
+          echo "VERSION=${version:-}" >> "$GITHUB_ENV"
+          # The Blood the checked out Relay asks for.
+          echo "BLOOD_VERSION=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' workspace.blood)" >> "$GITHUB_ENV"
+          sw_vers -productVersion; xcodebuild -version | head -n 1
+
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install-blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - name: Install vpk
+        run: |
+          dotnet tool install -g vpk --version "$VPK_VERSION"
+          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+
+      # Opus and RNNoise, from the sources build-macos.sh pins.
+      - name: Keep the codec libraries
+        id: codec
+        uses: actions/cache@v5
+        with:
+          path: codec/out/native
+          key: codec-macos-${{ hashFiles('codec/native/build-macos.sh') }}
+      - name: Build the codec libraries
+        if: steps.codec.outputs.cache-hit != 'true'
+        run: bash codec/native/build-macos.sh
+
+      - name: Signing
+        env:
+          CERTS_P12: ${{ secrets.RELAY_MAC_CERTS_P12 }}
+          CERTS_PASSWORD: ${{ secrets.RELAY_MAC_CERTS_PASSWORD }}
+          APP_SIGN: ${{ secrets.RELAY_MAC_SIGN }}
+          INSTALLER_SIGN: ${{ secrets.RELAY_MAC_INSTALLER_SIGN }}
+          NOTARY_KEY_P8: ${{ secrets.RELAY_NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.RELAY_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.RELAY_NOTARY_ISSUER }}
+        run: |
+          set -euo pipefail
+          # Secrets are masked already; so is each part of them that could show up alone.
+          for s in "$APP_SIGN" "$INSTALLER_SIGN"; do
+            [[ -z "$s" ]] && continue
+            who="${s#*: }"
+            echo "::add-mask::$who"
+            echo "::add-mask::${who% (*}"
+            team="${who##* (}"
+            echo "::add-mask::${team%)}"
+          done
+          [[ -z "$NOTARY_KEY_ID" ]] || echo "::add-mask::$NOTARY_KEY_ID"
+          [[ -z "$NOTARY_ISSUER" ]] || echo "::add-mask::$NOTARY_ISSUER"
+          if [[ -z "$CERTS_P12" || -z "$CERTS_PASSWORD" || -z "$APP_SIGN" || -z "$INSTALLER_SIGN" || -z "$NOTARY_KEY_P8" || -z "$NOTARY_KEY_ID" || -z "$NOTARY_ISSUER" ]]; then
+            [[ "$WHAT" == try ]] || { echo "Signing needs every RELAY_MAC_* and RELAY_NOTARY_* secret." >&2; exit 1; }
+            echo "No signing secrets: signed ad hoc."
+            exit 0
+          fi
+          # A keychain of its own, unlocked and open to codesign and productbuild without asking.
+          keychain="$RUNNER_TEMP/relay-signing.keychain-db"
+          password="$(openssl rand -hex 24)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          printf '%s' "$CERTS_P12" | base64 --decode > "$RUNNER_TEMP/certs.p12"
+          security import "$RUNNER_TEMP/certs.p12" -P "$CERTS_PASSWORD" -A -f pkcs12 -k "$keychain" >/dev/null
+          rm -f "$RUNNER_TEMP/certs.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          echo "KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+          (umask 077; printf '%s\n' "$NOTARY_KEY_P8" > "$RUNNER_TEMP/notary.p8")
+          git config relay.macSign "$APP_SIGN"
+          git config relay.macInstallerSign "$INSTALLER_SIGN"
+          git config relay.notaryKey "$RUNNER_TEMP/notary.p8"
+          git config relay.notaryKeyId "$NOTARY_KEY_ID"
+          git config relay.notaryIssuer "$NOTARY_ISSUER"
+          echo "Signing with the Developer ID identities; notarizing with the API key."
+
+      - name: Test
+        run: |
+          blood pkg fetch >/dev/null
+          bash tools/test.sh
+
+      - name: Pack
+        if: inputs.what != 'dev'
+        run: |
+          bash pack.sh "$VERSION" "dist/$VERSION"
+          echo "PKG=dist/$VERSION/release/Relay-Setup.pkg" >> "$GITHUB_ENV"
+
+      - name: Pack the build to try
+        if: inputs.what == 'dev'
+        run: |
+          set -euo pipefail
+          # As tools/dev.sh does: both lists, to count on from the higher, and the next version.
+          work=dist/dev
+          mkdir -p "$work"
+          assets="$(gh release view dev --json assets --jq '.assets[].name')"
+          for name in dev.json dev.osx.json; do
+            if grep -qx "$name" <<<"$assets"; then gh release download dev --pattern "$name" --dir "$work"; fi
+          done
+          gh pr list --state open --limit 200 --json number,title > "$work/open.json"
+          version="$(RELAY_DEV_LIST=dev.osx.json python3 tools/dev.py begin "$work" "$PR")"
+          bash pack.sh "$version" "$work/build" "$work/this.json"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "PKG=$work/build/release/Relay-Setup.pkg" >> "$GITHUB_ENV"
+
+      # Only exit statuses: what these print names the identity.
+      - name: Check the installer
+        if: inputs.what != 'try' || env.KEYCHAIN != ''
+        run: |
+          set -euo pipefail
+          check() {
+            pkgutil --check-signature "$1" >/dev/null || { echo "$1: pkgutil doesn't accept its signature." >&2; exit 1; }
+            spctl -a -t install "$1" 2>/dev/null || { echo "$1: Gatekeeper doesn't accept it." >&2; exit 1; }
+            xcrun stapler validate -q "$1" || { echo "$1: no notarization ticket stapled." >&2; exit 1; }
+            echo "$1: signed, notarized and stapled."
+          }
+          check "$PKG"
+          echo "PKG_SHA=$(shasum -a 256 "$PKG" | cut -d' ' -f1)" >> "$GITHUB_ENV"
+
+      - name: Publish the build to try
+        if: inputs.what == 'dev'
+        run: |
+          set -euo pipefail
+          # The build first, then the list that names it, and only then away with what neither list names.
+          work=dist/dev
+          list=dev.osx.json
+          export RELAY_DEV_LIST="$list"
+          package="$work/build/release/Relay-$VERSION-osx-full.nupkg"
+          python3 tools/dev.py list "$work" "$PR" "$VERSION" "$package"
+          gh release upload dev "$package"
+          gh release upload dev "$work/$list" --clobber
+          gh release download dev --pattern dev.json --dir "$work" --clobber 2>/dev/null || true
+          gh release view dev --json assets --jq '.assets[].name' | { grep nupkg || true; } | while read -r name; do
+            grep -qF "\"$name\"" "$work"/dev*.json || gh release delete-asset dev "$name" --yes
+          done
+          python3 tools/dev.py say "$work"
+
+      - name: Publish the release's files
+        if: inputs.what == 'release'
+        run: |
+          set -euo pipefail
+          gh release upload "$REF" "dist/$VERSION/release"/* --clobber
+          gh release view "$REF" --json assets --jq '.assets[].name'
+
+      - name: Check the download
+        if: inputs.what == 'release'
+        run: |
+          set -euo pipefail
+          latest="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name 2>/dev/null || true)"
+          [[ "$latest" == "$REF" ]] || { echo "$REF isn't the latest release (yet): nothing to download."; exit 0; }
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/Relay-Setup.pkg" "https://github.com/$GH_REPO/releases/latest/download/Relay-Setup.pkg"
+          [[ "$(shasum -a 256 "$RUNNER_TEMP/Relay-Setup.pkg" | cut -d' ' -f1)" == "$PKG_SHA" ]] || { echo "The download isn't this build's installer." >&2; exit 1; }
+          pkgutil --check-signature "$RUNNER_TEMP/Relay-Setup.pkg" >/dev/null
+          spctl -a -t install "$RUNNER_TEMP/Relay-Setup.pkg" 2>/dev/null
+          echo "releases/latest/download/Relay-Setup.pkg: this build, signed, and accepted by Gatekeeper."
+
+      - name: Keep what was packed
+        if: inputs.what == 'try'
+        uses: actions/upload-artifact@v7
+        with:
+          name: relay-mac
+          path: dist/${{ env.VERSION }}/release
+          retention-days: 3
+
+      - name: Forget the keys
+        if: always()
+        run: |
+          [[ -z "${KEYCHAIN:-}" ]] || security delete-keychain "$KEYCHAIN"
+          rm -f "$RUNNER_TEMP/notary.p8"
