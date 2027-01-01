@@ -8,7 +8,7 @@ priv fn prof(r: f32, y: f32) -> bloodshot.Profile3D { bloodshot.profile3d(r, y) 
 
 /// What a part is made of.
 @derive(Copy, Eq)
-pub enum Mat { Graphite, Shell, Dark, Foam, Steel, Orange, Ivory, Black, Floor }
+pub enum Mat { Graphite, Shell, Dark, Foam, Steel, Orange, Ivory, Black, Floor, Face, Edge, Alloy, Chrome, Rubber, Cord }
 
 pub fn paint(m: Mat) -> bloodshot.Material3D {
     match m {
@@ -21,6 +21,13 @@ pub fn paint(m: Mat) -> bloodshot.Material3D {
         .Ivory => bloodshot.Material3D { albedo: p3(0.62, 0.61, 0.58), roughness: 0.35 }
         .Black => bloodshot.Material3D { albedo: p3(0.006, 0.006, 0.007), roughness: 0.4 }
         .Floor => bloodshot.Material3D { albedo: p3(0.030, 0.032, 0.036), roughness: 0.62 }
+        // The icon's own (assets/icon/relay.py).
+        .Face => bloodshot.Material3D { albedo: bloodshot.V3.srgb(28u8, 32u8, 35u8), roughness: 0.42, metallic: 0.6, clearcoat: 0.1, coat_roughness: 0.3 }
+        .Edge => bloodshot.Material3D { albedo: bloodshot.V3.srgb(102u8, 105u8, 102u8), roughness: 0.28, metallic: 0.92 }
+        .Alloy => bloodshot.Material3D { albedo: bloodshot.V3.srgb(179u8, 181u8, 182u8), roughness: 0.34, metallic: 0.86 }
+        .Chrome => bloodshot.Material3D { albedo: bloodshot.V3.srgb(219u8, 220u8, 222u8), roughness: 0.18, metallic: 1.0 }
+        .Cord => bloodshot.Material3D { albedo: bloodshot.V3.srgb(246u8, 72u8, 14u8), roughness: 0.36, clearcoat: 0.18, coat_roughness: 0.2 }
+        .Rubber => bloodshot.Material3D { albedo: bloodshot.V3.srgb(24u8, 25u8, 27u8), roughness: 0.52 }
     }
 }
 
@@ -147,28 +154,27 @@ pub fn laptop(mut g: bloodshot.Geometry3D) -> Thing {
 }
 pub fn laptop_face(base: bloodshot.Transform3D) -> bloodshot.Transform3D { base.compose(lid()).compose(at(0.0, 1.44, 0.05)) }
 
-/// Headphones, standing on their cups.
+/// Headphones, lying flat: both cups turned face down, the band behind them.
+pub const CUP_X: f32 = 1.12
 pub fn headphones(mut g: bloodshot.Geometry3D) -> Thing {
     let t = Thing {}
     for i in 0..2 {
         let side: f32 = if i == 0 { -1.0 } else { 1.0 }
-        let cup = bloodshot.Transform3D.align_y(p3(side * 0.98, 0.78, 0.0), p3(side, 0.0, 0.0))
+        let cup = at(side * CUP_X, 0.25, 0.0)
         t.put(mut g, turned([prof(0.0, 0.0), prof(0.66, 0.0), prof(0.72, 0.05), prof(0.72, 0.2), prof(0.64, 0.33), prof(0.5, 0.38), prof(0.0, 0.38)]), cup, .Graphite)
-        t.put(mut g, turned([prof(0.0, 0.385), prof(0.34, 0.385), prof(0.34, 0.40), prof(0.0, 0.405)]), cup, .Orange)
+        t.put(mut g, turned([prof(0.34, 0.37), prof(0.34, 0.395), prof(0.42, 0.395), prof(0.42, 0.37)]), cup, .Orange)
         t.put(mut g, turned([prof(0.34, -0.06), prof(0.38, -0.2), prof(0.5, -0.25), prof(0.64, -0.2), prof(0.69, -0.06), prof(0.66, 0.01), prof(0.34, 0.01), prof(0.34, -0.06)]), cup, .Foam)
+        // The arm the cup turns on.
+        t.put(mut g, slab(0.2, 0.1, 0.9, 0.04), at(side * (CUP_X + 0.1), 0.3, -0.98), .Steel)
     }
     let knots: Vec<bloodshot.Sweep3D> = []
-    for i in 0..13 {
-        let a = std.f32.PI * i.to_f32() / 12.0
-        knots.push(bloodshot.section3d(p3(-1.2 * std.f32.cos(a), 1.2 + 1.62 * std.f32.sin(a), 0.0), 0.2, 0.06))
+    for i in 0..17 {
+        let a = std.f32.PI * i.to_f32() / 16.0
+        knots.push(bloodshot.section3d(p3(-(CUP_X + 0.1) * std.f32.cos(a), 0.26, -1.2 - 1.5 * std.f32.sin(a)), 0.2, 0.07))
     }
     let band = bloodshot.Mesh3D {}
-    band.sweep(knots.view_of(), p3(0.0, 0.0, 1.0), 24, 6)
+    band.sweep(knots.view_of(), p3(0.0, 1.0, 0.0), 24, 6)
     t.put(mut g, move band, at(0.0, 0.0, 0.0), .Graphite)
-    for i in 0..2 {
-        let side: f32 = if i == 0 { -1.0 } else { 1.0 }
-        t.put(mut g, slab(0.07, 0.75, 0.24, 0.03), at(side * 1.2, 1.05, 0.0), .Steel)
-    }
     t
 }
 
@@ -192,16 +198,115 @@ pub fn relay_box(mut g: bloodshot.Geometry3D) -> Thing {
     t
 }
 
-/// Relay's icon, standing: a plate with four sockets, which the last cable joins corner to corner.
-pub fn plate(mut g: bloodshot.Geometry3D) -> Thing {
-    let t = Thing {}
-    let face = bloodshot.rounded_rect_pts(4.6, 4.6, 1.05, 16)
-    t.put(mut g, bloodshot.Mesh3D.extrude_polygon(face.view_of(), [], bloodshot.ExtrudeOptions { depth: 0.5, bevel: 0.09, bevel_segments: 4u32, centered: true }), at(0.0, 0.0, -0.25), .Graphite)
-    for i in 0..4 {
-        let x: f32 = if i % 2 == 0 { -1.3 } else { 1.3 }
-        let y: f32 = if i < 2 { 1.3 } else { -1.3 }
-        socket(mut t, mut g, bloodshot.Transform3D.align_y(p3(x, y, 0.0), p3(0.0, 0.0, 1.0)), 0.56)
+// --- Relay's icon, from the numbers it was drawn with (`patch` in assets/icon/relay.py): a tile 4 across,
+// +Z towards you.
+
+/// A square with the icon's corners, which ease into the sides.
+priv fn squircle(size: f32, r: f32) -> Vec<bloodshot.Point2> {
+    let out: Vec<bloodshot.Point2> = []
+    for corner in 0..4 {
+        let sx: f32 = if corner == 0 || corner == 3 { 1.0 } else { -1.0 }
+        let sy: f32 = if corner < 2 { 1.0 } else { -1.0 }
+        for j in 0..33 {
+            let a = std.f32.PI * 0.5 * (corner.to_f32() + j.to_f32() / 32.0)
+            let u = std.f32.pow(std.f32.abs(std.f32.cos(a)), 0.77)
+            let v = std.f32.pow(std.f32.abs(std.f32.sin(a)), 0.77)
+            out.push(bloodshot.Point2 { x: sx * (size * 0.5 - r + u * r), y: sy * (size * 0.5 - r + v * r) })
+        }
     }
+    out
+}
+
+priv fn sheet(mut t: Thing, mut g: bloodshot.Geometry3D, size: f32, r: f32, z: f32, depth: f32, lip: f32, mat: Mat) {
+    let shape = squircle(size, r)
+    let how = bloodshot.ExtrudeOptions { depth, bevel: lip, bevel_segments: 8u32 }
+    t.put(mut g, bloodshot.Mesh3D.extrude_polygon(shape.view_of(), [], how), at(0.0, 0.0, z), mat)
+}
+
+/// A round part `h` thick around `axis`, its middle at `mid`, its edges rolled by `lip`; a hole of `inner`.
+priv fn round(mut t: Thing, mut g: bloodshot.Geometry3D, mid: bloodshot.V3, axis: bloodshot.V3, r: f32, inner: f32, h: f32, lip: f32, mat: Mat) {
+    let path: Vec<bloodshot.Profile3D> = []
+    let half = h * 0.5
+    let ease = std.f32.min(lip, std.f32.min(half, (r - inner) * 0.5) * 0.98)
+    if inner <= 0.0 { path.push(prof(0.0, -half)) }
+    for corner in 0..4 {
+        if inner <= 0.0 && corner > 1 { continue }
+        let x = if corner < 2 { r - ease } else { inner + ease }
+        let y = if corner == 0 || corner == 3 { ease - half } else { half - ease }
+        for k in 0..7 {
+            let a = std.f32.PI * 0.5 * (corner.to_f32() - 1.0 + k.to_f32() / 6.0)
+            path.push(prof(x + ease * std.f32.cos(a), y + ease * std.f32.sin(a)))
+        }
+    }
+    path.push(if inner <= 0.0 { prof(0.0, half) } else { path[0] })
+    let mesh = bloodshot.Mesh3D.lathe_profile(path.view_of(), bloodshot.LatheOptions { segments: 96u32 })
+    t.put(mut g, move mesh, bloodshot.Transform3D.align_y(mid, axis), mat)
+}
+
+priv fn jack(mut t: Thing, mut g: bloodshot.Geometry3D, x: f32, y: f32, k: f32) {
+    let out = p3(0.0, 0.0, 1.0)
+    round(mut t, mut g, p3(x, y, 0.225), out, 0.483 * k, 0.0, 0.075, 0.028, .Black)
+    round(mut t, mut g, p3(x, y, 0.252), out, 0.47 * k, 0.32 * k, 0.08, 0.026, .Edge)
+    round(mut t, mut g, p3(x, y, 0.276), out, 0.448 * k, 0.35 * k, 0.06, 0.014, .Black)
+    round(mut t, mut g, p3(x, y, 0.313), out, 0.403 * k, 0.276 * k, 0.115, 0.019, .Alloy)
+    round(mut t, mut g, p3(x, y, 0.369), out, 0.365 * k, 0.294 * k, 0.055, 0.02, .Chrome)
+    round(mut t, mut g, p3(x, y, 0.324), out, 0.294 * k, 0.241 * k, 0.106, 0.014, .Rubber)
+    round(mut t, mut g, p3(x, y, 0.33), out, 0.247 * k, 0.211 * k, 0.08, 0.013, .Chrome)
+    round(mut t, mut g, p3(x, y, 0.288), out, 0.215 * k, 0.193 * k, 0.076, 0.008, .Edge)
+    round(mut t, mut g, p3(x, y, 0.264), out, 0.201 * k, 0.0, 0.01, 0.002, .Black)
+}
+
+/// A plug in a jack, its cable leaving along Y towards `side`.
+priv fn elbow(mut t: Thing, mut g: bloodshot.Geometry3D, x: f32, y: f32, side: f32) {
+    jack(mut t, mut g, x, y, 1.0)
+    let out = p3(0.0, 0.0, 1.0)
+    round(mut t, mut g, p3(x, y, 0.437), out, 0.32, 0.0, 0.155, 0.028, .Chrome)
+    round(mut t, mut g, p3(x, y, 0.525), out, 0.337, 0.0, 0.135, 0.035, .Rubber)
+    round(mut t, mut g, p3(x, y, 0.587), out, 0.342, 0.0, 0.054, 0.012, .Cord)
+    round(mut t, mut g, p3(x, y, 0.74), out, 0.352, 0.0, 0.288, 0.074, .Dark)
+    round(mut t, mut g, p3(x, y, 0.871), out, 0.282, 0.0, 0.052, 0.02, .Black)
+    round(mut t, mut g, p3(x, y, 0.895), out, 0.253, 0.0, 0.055, 0.025, .Cord)
+    let along = p3(0.0, side, 0.0)
+    round(mut t, mut g, p3(x, y + side * 0.381, 0.734), along, 0.226, 0.0, 0.34, 0.047, .Rubber)
+    for k in 0..4 {
+        let n = k.to_f32()
+        round(mut t, mut g, p3(x, y + side * (0.514 + 0.054 * n), 0.734), along, 0.218 - 0.005 * n, 0.0, 0.047, 0.009, .Rubber)
+    }
+    round(mut t, mut g, p3(x, y + side * 0.46, 0.734), along, 0.229, 0.0, 0.052, 0.009, .Edge)
+    for k in 0..3 {
+        let n = k.to_f32() - 1.0
+        t.put(mut g, slab(0.026, 0.208 - std.f32.abs(n) * 0.067, 0.008, 0.003), at(x + n * 0.084, y, 0.923), .Black)
+    }
+}
+
+pub fn icon(mut g: bloodshot.Geometry3D) -> Thing {
+    let t = Thing {}
+    sheet(mut t, mut g, 4.0, 1.12, -0.18, 0.46, 0.126, .Edge)
+    sheet(mut t, mut g, 3.968, 1.10, 0.028, 0.135, 0.055, .Black)
+    sheet(mut t, mut g, 3.94, 1.08, 0.112, 0.195, 0.082, .Face)
+    let (x, y): (f32, f32) = (1.035, 1.116)
+    elbow(mut t, mut g, -x, y, -1.0)
+    elbow(mut t, mut g, x, -y, 1.0)
+    jack(mut t, mut g, 1.165, 1.19, 0.97)
+    jack(mut t, mut g, -1.165, -1.19, 0.97)
+    // The cable: two curves that meet in the middle.
+    let bends: [bloodshot.V3; 7] = [
+        p3(-x, 0.615, 0.734), p3(-x, -1.116, 0.734), p3(-0.59, -0.39, 0.906), p3(0.0, 0.0, 0.906)
+        p3(0.59, 0.39, 0.906), p3(x, 0.91, 0.734), p3(x, -0.615, 0.734)
+    ]
+    let fine: Vec<bloodshot.V3> = []
+    for half in 0..2 {
+        for i in 0..400 {
+            let v = i.to_f32() / 400.0
+            let u = 1.0 - v
+            let p = bends[half * 3].mul(u * u * u).add(bends[half * 3 + 1].mul(3.0 * u * u * v))
+            fine.push(p.add(bends[half * 3 + 2].mul(3.0 * u * v * v)).add(bends[half * 3 + 3].mul(v * v * v)))
+        }
+    }
+    fine.push(bends[6])
+    let path = evenly(fine.view_of(), 0.02)
+    let length = (path.len() - 1).to_f32() * 0.02
+    t.put(mut g, tube(path.view_of(), length, 0.186, 0.02, 48), at(0.0, 0.0, 0.0), .Cord)
     t
 }
 
@@ -224,6 +329,24 @@ priv const GAP: f32 = 0.06
 
 pub fn Cable.point(c: Cable, d: f32) -> bloodshot.V3 { along(c.path.view_of(), d, GAP) }
 
+/// The line through `fine`, cut into pieces `gap` long.
+priv fn evenly(fine: [bloodshot.V3], gap: f32) -> Vec<bloodshot.V3> {
+    let path: Vec<bloodshot.V3> = [fine[0]]
+    let left = gap
+    for i in 1..fine.len {
+        let from = fine[i - 1]
+        let span = from.distance(fine[i])
+        let done: f32 = 0.0
+        while span - done >= left && span > 0.0 {
+            done += left
+            path.push(from.lerp(fine[i], done / span))
+            left = gap
+        }
+        left -= span - done
+    }
+    path
+}
+
 /// Through `knots`, smoothly, then cut into pieces of one length.
 pub fn Cable.new(mut g: bloodshot.Geometry3D, knots: [bloodshot.V3], r: f32) -> Cable {
     let fine: Vec<bloodshot.V3> = []
@@ -242,40 +365,27 @@ pub fn Cable.new(mut g: bloodshot.Geometry3D, knots: [bloodshot.V3], r: f32) -> 
         }
     }
     fine.push(knots[knots.len - 1])
-    let path: Vec<bloodshot.V3> = [fine[0]]
-    let left = GAP
-    for i in 1..fine.len() {
-        let from = fine[i - 1]
-        let span = from.distance(fine[i])
-        let done: f32 = 0.0
-        while span - done >= left && span > 0.0 {
-            done += left
-            path.push(from.lerp(fine[i], done / span))
-            left = GAP
-        }
-        left -= span - done
-    }
+    let path = evenly(fine.view_of(), GAP)
     let length = (path.len() - 1).to_f32() * GAP
     let steps: Vec<bloodshot.MeshId> = []
     for f in 1..LAY_FRAMES + 1 {
         let u = bloodshot.ease_at(bloodshot.Ease.CubicInOut, f.to_f32() / LAY_FRAMES.to_f32())
-        steps.push(g.add(tube(path.view_of(), std.f32.max(0.03, length * u), r)))
+        steps.push(g.add(tube(path.view_of(), std.f32.max(0.03, length * u), r, GAP, 20)))
     }
     Cable { path: move path, steps: move steps, length }
 }
 
 /// The first `d` of the path as a tube with a round end.
-priv fn tube(path: [bloodshot.V3], d: f32, r: f32) -> bloodshot.Mesh3D {
+priv fn tube(path: [bloodshot.V3], d: f32, r: f32, gap: f32, sides: u64) -> bloodshot.Mesh3D {
     let m = bloodshot.Mesh3D {}
-    let sides: u64 = 20
-    let whole = (d / GAP).to_u64()
+    let whole = (d / gap).to_u64()
     let rings = whole + 2
     let axis = p3(0.0, 0.0, 1.0)
     let across = p3(0.0, 1.0, 0.0)
     for i in 0..rings + 4 {
-        let s = if i <= whole { i.to_f32() * GAP } else { d }
-        let c = along(path, s, GAP)
-        let ahead = along(path, s + GAP, GAP).sub(along(path, std.f32.max(0.0, s - GAP), GAP))
+        let s = if i <= whole { i.to_f32() * gap } else { d }
+        let c = along(path, s, gap)
+        let ahead = along(path, s + gap, gap).sub(along(path, std.f32.max(0.0, s - gap), gap))
         if ahead.length() > 0.00001 { axis = ahead.unit() }
         let level = across.sub(axis.mul(axis.dot(across)))
         across = if level.length() > 0.1 { level.unit() } else { axis.cross(p3(1.0, 0.3, 0.1)).unit() }

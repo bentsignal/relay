@@ -1,12 +1,16 @@
 # The pictures and fonts the film reads, made from the site's own: the mixer with every meter lit and one
 # fader taken off (the film moves them), a landscape for the other computer's screen, a timeline for the
-# laptop's, and Geist as TrueType.
+# laptop's, Geist as TrueType, and the first and last words, which are the website's page with other words.
 #
 #   python tools/film/assets.py OUT
 import math
 import os
+import pathlib
 import random
+import shutil
+import subprocess
 import sys
+import tempfile
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 from fontTools.ttLib import TTFont
@@ -22,22 +26,49 @@ def save(image, name):
     image.save(os.path.join(out, name), optimize=False, compress_level=3)
 
 
-# --- Fonts
-for weight, name in ((500, 'Medium'), (600, 'SemiBold')):
-    font = TTFont(os.path.join(site, 'public', 'geist.woff2'))
-    font.flavor = None
-    font = instantiateVariableFont(font, {'wght': weight})
-    for record in font['name'].names:
-        if record.nameID in (1, 16):
-            record.string = f'Geist Film {name}'
-        elif record.nameID in (2, 17):
-            record.string = 'Regular'
-        elif record.nameID == 4:
-            record.string = f'Geist Film {name}'
-        elif record.nameID == 6:
-            record.string = f'GeistFilm-{name}'
-    font['OS/2'].usWeightClass = 400
-    font.save(os.path.join(out, f'geist-{name.lower()}.ttf'))
+# --- The font
+font = TTFont(os.path.join(site, 'public', 'geist.woff2'))
+font.flavor = None
+font = instantiateVariableFont(font, {'wght': 500})
+for record in font['name'].names:
+    if record.nameID in (1, 4, 16):
+        record.string = 'Geist Film Medium'
+    elif record.nameID in (2, 17):
+        record.string = 'Regular'
+    elif record.nameID == 6:
+        record.string = 'GeistFilm-Medium'
+font['OS/2'].usWeightClass = 400
+font.save(os.path.join(out, 'geist-medium.ttf'))
+
+# --- The first and the last words
+public = pathlib.Path(site).resolve() / 'public'
+style = (public / 'style.css').read_text(encoding='utf-8').replace("url('/", f"url('{public.as_uri()}/")
+PAGE = """<!doctype html><meta charset="utf-8"><style>%s
+:root, main { background: none }
+main::before { content: none }
+main { --u: 1.5px; height: 810px; min-height: 0 }
+p { font-size: 37px }
+%s</style><main><section>%s</section></main>"""
+ICON = f'<img class="icon" src="{(public / "icon.png").as_uri()}">'
+TITLE = (f'<div class="brand">{ICON}<h1>Relay</h1></div><p>An audio mixer<br>for Windows and Mac</p>', '')
+END = ('<div class="brand"><h1>Relay</h1></div><p>Free and open source</p>'
+       '<div class="get"><a class="button">Download it at relay.bentsignal.com</a></div>',
+       'section { margin-left: 766px } .brand { margin-left: 0 } .button { width: 21.5em }')
+browser = os.environ.get('BROWSER') or next(
+    path for path in (shutil.which('chrome'), shutil.which('msedge'), shutil.which('chromium'),
+                      'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+                      'C:/Program Files/Google/Chrome/Application/chrome.exe',
+                      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome') if path and os.path.exists(path))
+with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+    for name, (words, more) in (('title', TITLE), ('end', END)):
+        page = pathlib.Path(folder, f'{name}.html')
+        page.write_text(PAGE % (style, more, words), encoding='utf-8')
+        shot = pathlib.Path(folder, f'{name}.png')
+        subprocess.run([browser, '--headless=new', '--disable-gpu', '--hide-scrollbars', f'--user-data-dir={folder}/profile',
+                        '--default-background-color=00000000', '--force-device-scale-factor=2', '--window-size=1440,810',
+                        '--virtual-time-budget=3000', f'--screenshot={shot}', page.as_uri()],
+                       check=True, capture_output=True, timeout=60)
+        save(Image.open(shot).convert('RGBA').resize((1920, 1080), Image.Resampling.LANCZOS), f'{name}.png')
 
 # --- The mixer
 mixer = Image.open(os.path.join(site, 'art', 'screenshot.png')).convert('RGB')

@@ -5,7 +5,7 @@
 #   BLOODSHOT=path/to/bloodshot bash tools/film/make.sh --build     only builds target/relay_film
 #
 # Bloodshot's own setup (docs/setup.md there) comes first. Needs Python with Pillow, fontTools and brotli,
-# and Windows' Segoe UI for the mixer's numbers.
+# Chrome or Edge (BROWSER, or where they install), and Windows' Segoe UI for the mixer's numbers.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 studio="${BLOODSHOT:?the folder of a Bloodshot checkout}"
