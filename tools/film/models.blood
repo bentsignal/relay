@@ -1,0 +1,300 @@
+/// The things on the table, built from simple shapes: microphones, a keyboard, computers, headphones and
+/// Relay's own box, with the cables between them. One unit is 100 mm; everything stands on y = 0.
+namespace bloodshot.relay_film
+
+pub fn p3(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+pub fn at(x: f32, y: f32, z: f32) -> bloodshot.Transform3D { bloodshot.Transform3D.at(p3(x, y, z)) }
+priv fn prof(r: f32, y: f32) -> bloodshot.Profile3D { bloodshot.profile3d(r, y) }
+
+/// What a part is made of.
+@derive(Copy, Eq)
+pub enum Mat { Graphite, Shell, Dark, Foam, Steel, Orange, Ivory, Black, Floor }
+
+pub fn paint(m: Mat) -> bloodshot.Material3D {
+    match m {
+        .Graphite => bloodshot.Material3D { albedo: p3(0.045, 0.049, 0.056), roughness: 0.42, clearcoat: 0.25, coat_roughness: 0.3 }
+        .Shell => bloodshot.Material3D { albedo: p3(0.33, 0.34, 0.36), roughness: 0.36, metallic: 0.85 }
+        .Dark => bloodshot.Material3D { albedo: p3(0.018, 0.019, 0.022), roughness: 0.5 }
+        .Foam => bloodshot.Material3D { albedo: p3(0.022, 0.023, 0.026), roughness: 0.95 }
+        .Steel => bloodshot.Material3D { albedo: p3(0.62, 0.63, 0.65), roughness: 0.26, metallic: 1.0 }
+        .Orange => bloodshot.Material3D { albedo: bloodshot.V3.srgb(242u8, 92u8, 44u8), roughness: 0.42, clearcoat: 0.3, coat_roughness: 0.25 }
+        .Ivory => bloodshot.Material3D { albedo: p3(0.62, 0.61, 0.58), roughness: 0.35 }
+        .Black => bloodshot.Material3D { albedo: p3(0.006, 0.006, 0.007), roughness: 0.4 }
+        .Floor => bloodshot.Material3D { albedo: p3(0.030, 0.032, 0.036), roughness: 0.62 }
+    }
+}
+
+/// Light of its own, the same from everywhere: screens, beads and labels.
+pub fn glow(c: bloodshot.V3) -> bloodshot.Material3D {
+    bloodshot.Material3D { albedo: p3(0.0, 0.0, 0.0), base_ior: 1.0, emission: c }
+}
+
+@derive(Copy)
+pub struct Part { pub mesh: bloodshot.MeshId, pub place: bloodshot.Transform3D, pub mat: Mat }
+
+/// One object: its parts around its own middle on the floor.
+pub struct Thing { pub parts: Vec<Part> = [] }
+
+pub fn Thing.put(mut t: Thing, mut g: bloodshot.Geometry3D, move mesh: bloodshot.Mesh3D, place: bloodshot.Transform3D, mat: Mat) {
+    let id = g.add(move mesh)
+    t.parts.push(Part { mesh: id, place, mat })
+}
+
+pub fn Thing.show(t: Thing, mut s: bloodshot.Scene3D, base: bloodshot.Transform3D) {
+    for i in 0..t.parts.len() {
+        let p = t.parts[i]
+        s.instance(p.mesh, base.compose(p.place), paint(p.mat))
+    }
+}
+
+priv fn slab(x: f32, y: f32, z: f32, r: f32) -> bloodshot.Mesh3D { bloodshot.Mesh3D.slab_segs(p3(x, y, z), r, 4) }
+priv fn turned(path: [bloodshot.Profile3D]) -> bloodshot.Mesh3D {
+    bloodshot.Mesh3D.lathe_profile(path, bloodshot.LatheOptions { segments: 64u32 })
+}
+
+/// A round foot and a pole, as both microphones stand on.
+priv fn stand(mut t: Thing, mut g: bloodshot.Geometry3D, r: f32, h: f32) {
+    t.put(mut g, turned([prof(0.0, 0.0), prof(r, 0.0), prof(r, 0.09), prof(r - 0.04, 0.13), prof(0.0, 0.14)]), at(0.0, 0.0, 0.0), .Graphite)
+    t.put(mut g, bloodshot.Mesh3D.cylinder(0.07, h, 24, true), at(0.0, 0.1 + h * 0.5, 0.0), .Steel)
+}
+
+/// A broadcast microphone, lying across its stand.
+pub fn broadcast_mic(mut g: bloodshot.Geometry3D) -> Thing {
+    let t = Thing {}
+    stand(mut t, mut g, 0.78, 1.5)
+    let lie = bloodshot.Transform3D.align_y(p3(0.0, 1.9, 0.0), p3(0.62, 0.24, 0.74))
+    t.put(mut g, turned([
+        prof(0.0, -1.15), prof(0.24, -1.15), prof(0.33, -1.08), prof(0.37, -0.95), prof(0.37, 0.1), prof(0.34, 0.14), prof(0.0, 0.14)
+    ]), lie, .Graphite)
+    t.put(mut g, turned([prof(0.0, -0.72), prof(0.385, -0.72), prof(0.385, -0.64), prof(0.0, -0.64)]), lie, .Steel)
+    t.put(mut g, turned([
+        prof(0.0, 0.1), prof(0.40, 0.1), prof(0.45, 0.16), prof(0.47, 0.35), prof(0.47, 0.85), prof(0.44, 1.02), prof(0.36, 1.14)
+        prof(0.22, 1.21), prof(0.0, 1.23)
+    ]), lie, .Foam)
+    t
+}
+
+/// A studio microphone, upright, with a steel grille.
+pub fn studio_mic(mut g: bloodshot.Geometry3D) -> Thing {
+    let t = Thing {}
+    stand(mut t, mut g, 0.72, 0.8)
+    let up = at(0.0, 0.0, 0.0)
+    t.put(mut g, turned([prof(0.0, 0.82), prof(0.2, 0.82), prof(0.34, 0.95), prof(0.38, 1.05), prof(0.38, 1.85), prof(0.0, 1.85)]), up, .Graphite)
+    t.put(mut g, turned([prof(0.0, 1.85), prof(0.42, 1.85), prof(0.42, 1.95), prof(0.0, 1.95)]), up, .Steel)
+    t.put(mut g, turned([
+        prof(0.0, 1.95), prof(0.39, 1.95), prof(0.39, 2.45), prof(0.37, 2.6), prof(0.30, 2.73), prof(0.18, 2.81), prof(0.0, 2.84)
+    ]), up, .Shell)
+    t.put(mut g, turned([prof(0.0, 2.22), prof(0.405, 2.22), prof(0.405, 2.27), prof(0.0, 2.27)]), up, .Steel)
+    t
+}
+
+/// A small synthesizer: two octaves and three knobs.
+pub fn keyboard(mut g: bloodshot.Geometry3D) -> Thing {
+    let t = Thing {}
+    t.put(mut g, slab(3.5, 0.3, 1.7, 0.07), at(0.0, 0.19, 0.0), .Graphite)
+    let white = bloodshot.Mesh3D {}
+    let black = bloodshot.Mesh3D {}
+    for i in 0..14 {
+        let x = -1.56 + 0.24 * i.to_f32()
+        white.push_beveled_aabb(p3(x - 0.112, 0.3, -0.18), p3(x + 0.112, 0.4, 0.78), 0.02, 2)
+        let note = i % 7
+        if note != 2 && note != 6 {
+            black.push_beveled_aabb(p3(x + 0.05, 0.36, -0.18), p3(x + 0.19, 0.49, 0.38), 0.02, 2)
+        }
+    }
+    t.put(mut g, move white, at(0.0, 0.0, 0.0), .Ivory)
+    t.put(mut g, move black, at(0.0, 0.0, 0.0), .Black)
+    for i in 0..3 {
+        let x = -1.3 + 0.45 * i.to_f32()
+        t.put(mut g, turned([prof(0.0, 0.0), prof(0.12, 0.0), prof(0.11, 0.14), prof(0.0, 0.15)]), at(x, 0.34, -0.5), .Steel)
+    }
+    t
+}
+
+/// A monitor; its screen is `SCREEN_W` by `SCREEN_H`, its middle `SCREEN_Y` up.
+pub const SCREEN_W: f32 = 6.0
+pub const SCREEN_H: f32 = 3.488
+pub const SCREEN_Y: f32 = 2.72
+pub fn monitor(mut g: bloodshot.Geometry3D) -> Thing {
+    let t = Thing {}
+    t.put(mut g, slab(SCREEN_W + 0.16, SCREEN_H + 0.16, 0.16, 0.05), at(0.0, SCREEN_Y, 0.0), .Dark)
+    t.put(mut g, slab(0.5, 2.0, 0.14, 0.05), at(0.0, 1.05, -0.2), .Graphite)
+    t.put(mut g, slab(2.1, 0.1, 1.5, 0.05), at(0.0, 0.05, -0.1), .Graphite)
+    t
+}
+/// Where the monitor's picture goes.
+pub fn monitor_face(base: bloodshot.Transform3D) -> bloodshot.Transform3D { base.compose(at(0.0, SCREEN_Y, 0.083)) }
+
+/// A laptop, open. Its screen is `LID_W` by `LID_H`.
+pub const LID_W: f32 = 4.2
+pub const LID_H: f32 = 2.625
+priv fn lid() -> bloodshot.Transform3D { at(0.0, 0.16, -1.42).pitch(-0.3) }
+pub fn laptop(mut g: bloodshot.Geometry3D) -> Thing {
+    let t = Thing {}
+    t.put(mut g, slab(4.4, 0.13, 2.9, 0.06), at(0.0, 0.075, 0.0), .Shell)
+    let keys = bloodshot.Mesh3D {}
+    for row in 0..5 {
+        for i in 0..13 {
+            let x = -1.74 + 0.29 * i.to_f32()
+            let z = -1.0 + 0.27 * row.to_f32()
+            keys.push_beveled_aabb(p3(x - 0.125, 0.13, z - 0.115), p3(x + 0.125, 0.16, z + 0.115), 0.012, 1)
+        }
+    }
+    t.put(mut g, move keys, at(0.0, 0.0, 0.0), .Black)
+    t.put(mut g, slab(4.4, 2.84, 0.08, 0.04), lid().compose(at(0.0, 1.42, 0.0)), .Shell)
+    t.put(mut g, slab(4.32, 2.76, 0.02, 0.01), lid().compose(at(0.0, 1.42, 0.037)), .Black)
+    t
+}
+pub fn laptop_face(base: bloodshot.Transform3D) -> bloodshot.Transform3D { base.compose(lid()).compose(at(0.0, 1.44, 0.05)) }
+
+/// Headphones, standing on their cups.
+pub fn headphones(mut g: bloodshot.Geometry3D) -> Thing {
+    let t = Thing {}
+    for i in 0..2 {
+        let side: f32 = if i == 0 { -1.0 } else { 1.0 }
+        let cup = bloodshot.Transform3D.align_y(p3(side * 0.98, 0.78, 0.0), p3(side, 0.0, 0.0))
+        t.put(mut g, turned([prof(0.0, 0.0), prof(0.66, 0.0), prof(0.72, 0.05), prof(0.72, 0.2), prof(0.64, 0.33), prof(0.5, 0.38), prof(0.0, 0.38)]), cup, .Graphite)
+        t.put(mut g, turned([prof(0.0, 0.385), prof(0.34, 0.385), prof(0.34, 0.40), prof(0.0, 0.405)]), cup, .Orange)
+        t.put(mut g, turned([prof(0.34, -0.06), prof(0.38, -0.2), prof(0.5, -0.25), prof(0.64, -0.2), prof(0.69, -0.06), prof(0.66, 0.01), prof(0.34, 0.01), prof(0.34, -0.06)]), cup, .Foam)
+    }
+    let knots: Vec<bloodshot.Sweep3D> = []
+    for i in 0..13 {
+        let a = std.f32.PI * i.to_f32() / 12.0
+        knots.push(bloodshot.section3d(p3(-1.2 * std.f32.cos(a), 1.2 + 1.62 * std.f32.sin(a), 0.0), 0.2, 0.06))
+    }
+    let band = bloodshot.Mesh3D {}
+    band.sweep(knots.view_of(), p3(0.0, 0.0, 1.0), 24, 6)
+    t.put(mut g, move band, at(0.0, 0.0, 0.0), .Graphite)
+    for i in 0..2 {
+        let side: f32 = if i == 0 { -1.0 } else { 1.0 }
+        t.put(mut g, slab(0.07, 0.75, 0.24, 0.03), at(side * 1.2, 1.05, 0.0), .Steel)
+    }
+    t
+}
+
+/// A socket, facing +Y.
+pub fn socket(mut t: Thing, mut g: bloodshot.Geometry3D, place: bloodshot.Transform3D, r: f32) {
+    t.put(mut g, turned([prof(r * 0.52, 0.0), prof(r, 0.0), prof(r, r * 0.16), prof(r * 0.9, r * 0.3), prof(r * 0.62, r * 0.3), prof(r * 0.52, r * 0.2), prof(r * 0.52, 0.0)]), place, .Steel)
+    t.put(mut g, bloodshot.Mesh3D.disc(r * 0.54, 48), place.compose(at(0.0, 0.012, 0.0)), .Black)
+}
+
+/// Relay's box: three sockets in on its left, one out on its right.
+pub const BOX_X: f32 = 1.5
+pub const BOX_Y: f32 = 0.62
+pub fn relay_box(mut g: bloodshot.Geometry3D) -> Thing {
+    let t = Thing {}
+    t.put(mut g, slab(BOX_X * 2.0, 1.2, 3.4, 0.16), at(0.0, BOX_Y, 0.0), .Graphite)
+    for i in 0..3 {
+        let side = bloodshot.Transform3D.align_y(p3(-BOX_X, BOX_Y, -1.0 + i.to_f32()), p3(-1.0, 0.0, 0.0))
+        socket(mut t, mut g, side, 0.26)
+    }
+    socket(mut t, mut g, bloodshot.Transform3D.align_y(p3(BOX_X, BOX_Y, 0.0), p3(1.0, 0.0, 0.0)), 0.26)
+    t
+}
+
+/// Relay's icon, standing: a plate with four sockets, which the last cable joins corner to corner.
+pub fn plate(mut g: bloodshot.Geometry3D) -> Thing {
+    let t = Thing {}
+    let face = bloodshot.rounded_rect_pts(4.6, 4.6, 1.05, 16)
+    t.put(mut g, bloodshot.Mesh3D.extrude_polygon(face.view_of(), [], bloodshot.ExtrudeOptions { depth: 0.5, bevel: 0.09, bevel_segments: 4u32, centered: true }), at(0.0, 0.0, -0.25), .Graphite)
+    for i in 0..4 {
+        let x: f32 = if i % 2 == 0 { -1.3 } else { 1.3 }
+        let y: f32 = if i < 2 { 1.3 } else { -1.3 }
+        socket(mut t, mut g, bloodshot.Transform3D.align_y(p3(x, y, 0.0), p3(0.0, 0.0, 1.0)), 0.56)
+    }
+    t
+}
+
+/// A cable that is laid from one end to the other: one mesh for each frame of it being laid.
+pub struct Cable {
+    pub path: Vec<bloodshot.V3> = []
+    pub steps: Vec<bloodshot.MeshId> = []
+    pub length: f32 = 0.0
+}
+
+pub const LAY_FRAMES: u64 = 44
+
+priv fn along(path: [bloodshot.V3], d: f32, gap: f32) -> bloodshot.V3 {
+    let f = std.f32.clamp(d / gap, 0.0, (path.len - 1).to_f32() - 0.001)
+    let i = f.to_u64()
+    path[i].lerp(path[i + 1], f - i.to_f32())
+}
+
+priv const GAP: f32 = 0.06
+
+pub fn Cable.point(c: Cable, d: f32) -> bloodshot.V3 { along(c.path.view_of(), d, GAP) }
+
+/// Through `knots`, smoothly, then cut into pieces of one length.
+pub fn Cable.new(mut g: bloodshot.Geometry3D, knots: [bloodshot.V3], r: f32) -> Cable {
+    let fine: Vec<bloodshot.V3> = []
+    for k in 0..knots.len - 1 {
+        let a = knots[if k == 0 { k } else { k - 1 }]
+        let b = knots[k]
+        let c = knots[k + 1]
+        let d = knots[if k + 2 < knots.len { k + 2 } else { k + 1 }]
+        let tb = c.sub(a).mul(0.5)
+        let tc = d.sub(b).mul(0.5)
+        for i in 0..64 {
+            let t = i.to_f32() / 64.0
+            let t2 = t * t
+            let t3 = t2 * t
+            fine.push(b.mul(2.0 * t3 - 3.0 * t2 + 1.0).add(tb.mul(t3 - 2.0 * t2 + t)).add(c.mul(3.0 * t2 - 2.0 * t3)).add(tc.mul(t3 - t2)))
+        }
+    }
+    fine.push(knots[knots.len - 1])
+    let path: Vec<bloodshot.V3> = [fine[0]]
+    let left = GAP
+    for i in 1..fine.len() {
+        let from = fine[i - 1]
+        let span = from.distance(fine[i])
+        let done: f32 = 0.0
+        while span - done >= left && span > 0.0 {
+            done += left
+            path.push(from.lerp(fine[i], done / span))
+            left = GAP
+        }
+        left -= span - done
+    }
+    let length = (path.len() - 1).to_f32() * GAP
+    let steps: Vec<bloodshot.MeshId> = []
+    for f in 1..LAY_FRAMES + 1 {
+        let u = bloodshot.ease_at(bloodshot.Ease.CubicInOut, f.to_f32() / LAY_FRAMES.to_f32())
+        steps.push(g.add(tube(path.view_of(), std.f32.max(0.03, length * u), r)))
+    }
+    Cable { path: move path, steps: move steps, length }
+}
+
+/// The first `d` of the path as a tube with a round end.
+priv fn tube(path: [bloodshot.V3], d: f32, r: f32) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let sides: u64 = 20
+    let whole = (d / GAP).to_u64()
+    let rings = whole + 2
+    let axis = p3(0.0, 0.0, 1.0)
+    let across = p3(0.0, 1.0, 0.0)
+    for i in 0..rings + 4 {
+        let s = if i <= whole { i.to_f32() * GAP } else { d }
+        let c = along(path, s, GAP)
+        let ahead = along(path, s + GAP, GAP).sub(along(path, std.f32.max(0.0, s - GAP), GAP))
+        if ahead.length() > 0.00001 { axis = ahead.unit() }
+        let level = across.sub(axis.mul(axis.dot(across)))
+        across = if level.length() > 0.1 { level.unit() } else { axis.cross(p3(1.0, 0.3, 0.1)).unit() }
+        let up = axis.cross(across).unit()
+        // The last four rings close the end as half a ball.
+        let bend = if i < rings { 0.0f32 } else { (i - rings + 1).to_f32() / 4.0 * std.f32.PI * 0.5 }
+        let out = std.f32.cos(bend)
+        let fwd = std.f32.sin(bend)
+        for h in 0..sides + 1 {
+            let a = std.f32.TAU * h.to_f32() / sides.to_f32()
+            let n = across.mul(std.f32.cos(a)).add(up.mul(std.f32.sin(a)))
+            m.vertex(c.add(n.mul(r * std.f32.max(out, 0.001))).add(axis.mul(r * fwd)), n.mul(out).add(axis.mul(fwd)).unit(), h.to_f32() / sides.to_f32(), s)
+            if i > 0 && h < sides {
+                let b = i * (sides + 1) + h
+                let p = b - (sides + 1)
+                m.triangle(p, p + 1, b + 1)
+                m.triangle(p, b + 1, b)
+            }
+        }
+    }
+    m
+}
