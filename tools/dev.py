@@ -6,7 +6,8 @@
 
 Builds to try are versions 0.0.N, counted up across all of them; engine/builds.blood reads the list.
 Windows' builds are on dev.json, the Mac's on dev.osx.json (RELAY_DEV_LIST names the one to change); both
-count from the higher of the two, so a version is one build on either. Each build also names the commit it was
+count from the higher of the two, so a version is one build on either; tools/dev.sh gives both systems' builds of
+a commit the same one. Each build also names the commit it was
 made from, which is how Update all tells that a Windows build and a Mac build are the same.
 """
 import hashlib, json, os, subprocess, sys, time

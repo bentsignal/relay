@@ -36,10 +36,10 @@ and its own build only for an either/or the owner should compare side by side, o
 
 ## Handing it over
 
-1. On an up-to-date `main` with everything merged and pushed: `bash tools/dev.sh`. It tests, builds, signs and
-   publishes `main` as the build **main** to try, and takes the place of the one before: Windows' here, then the
-   Mac's on GitHub's Mac (`tools/mac.sh`), which it waits for. If only the Mac's fails, fix it and
-   `bash tools/mac.sh dev COMMIT` publishes the Mac's alone.
+1. On an up-to-date `main` with everything merged and pushed: `bash tools/dev.sh`. It has GitHub's Windows and
+   Mac runners test, build, sign and publish `main` at once as the build **main** to try, in place of the one
+   before, and waits for them (about 20 minutes; nothing heavy runs here). If one system's fails, fix it, and
+   the command it prints (`bash tools/ci.sh SYSTEM dev COMMIT 0 VERSION`) publishes that one alone.
 2. Tell the owner, in a few lines: "Pick **main** under Builds" (or that Relay shows "New build"), what to try,
    and anything that is not finished. Not what you did.
 

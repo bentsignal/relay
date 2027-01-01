@@ -1,7 +1,7 @@
-# Builds, tests, signs, notarizes and publishes Relay for macOS. tools/dev.sh and tools/release.sh start it on
-# Windows once the Windows side is out (tools/mac.sh), and wait for it:
+# Builds, tests, signs, notarizes and publishes Relay for macOS. tools/dev.sh and tools/release.sh start it beside
+# windows.yml (tools/ci.sh), and wait for both:
 #
-#   what: dev      the build to try of commit `ref` (for pull request `pr`, 0 for main): dev.osx.json on `dev`
+#   what: dev      the build to try of commit `ref` (for pull request `pr`, 0 for main) as `version`: dev.osx.json on `dev`
 #   what: release  the Mac's files of release tag `ref`: Relay-Setup.pkg, the package, releases.osx.json
 #   what: try      only packs `ref`, kept as this run's artifact
 #
@@ -26,8 +26,12 @@ on:
         description: "dev: the pull request it is a build of, 0 for main"
         type: string
         default: "0"
+      version:
+        description: "dev: its version, 0.0.N (tools/dev.sh); empty for the next"
+        type: string
+        default: ""
       id:
-        description: "Anything, to tell this run apart (tools/mac.sh)"
+        description: "Anything, to tell this run apart (tools/ci.sh)"
         type: string
         default: ""
 
@@ -57,6 +61,8 @@ jobs:
           ref: ${{ inputs.ref }}
 
       - name: What to make
+        env:
+          VERSION_IN: ${{ inputs.version }}
         run: |
           set -euo pipefail
           case "$WHAT" in
@@ -64,7 +70,9 @@ jobs:
               [[ "$REF" == v0.2.* ]] && git tag --points-at HEAD | grep -qx "$REF" || { echo "$REF isn't a release tag." >&2; exit 1; }
               gh release view "$REF" --json tagName >/dev/null || { echo "GitHub has no release $REF." >&2; exit 1; }
               version="${REF#v}" ;;
-            dev) [[ "$PR" =~ ^[0-9]+$ ]] || { echo "pr is a number." >&2; exit 1; } ;;
+            dev)
+              [[ "$PR" =~ ^[0-9]+$ ]] || { echo "pr is a number." >&2; exit 1; }
+              [[ -z "$VERSION_IN" || "$VERSION_IN" =~ ^0\.0\.[0-9]+$ ]] || { echo "version is 0.0.N." >&2; exit 1; } ;;
             try) version=0.0.1 ;;
           esac
           echo "VERSION=${version:-}" >> "$GITHUB_ENV"
@@ -177,9 +185,11 @@ jobs:
 
       - name: Pack the build to try
         if: inputs.what == 'dev'
+        env:
+          VERSION_IN: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          # As tools/dev.sh does: both lists, to count on from the higher, and the next version.
+          # As tools/dev.sh did: both lists, to count on from the higher, unless tools/dev.sh says the version.
           work=dist/dev
           mkdir -p "$work"
           assets="$(gh release view dev --json assets --jq '.assets[].name')"
@@ -188,6 +198,7 @@ jobs:
           done
           gh pr list --state open --limit 200 --json number,title > "$work/open.json"
           version="$(RELAY_DEV_LIST=dev.osx.json python3 tools/dev.py begin "$work" "$PR")"
+          version="${VERSION_IN:-$version}"
           bash pack.sh "$version" "$work/build" "$work/this.json"
           echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "PKG=$work/build/release/Relay-Setup.pkg" >> "$GITHUB_ENV"
@@ -204,17 +215,17 @@ jobs:
         if: inputs.what == 'dev'
         run: |
           set -euo pipefail
-          # The build first, then the list that names it, and only then away with what neither list names.
+          # The build first, then the list that names it, and only then away with Mac builds it doesn't name.
+          # Windows' run keeps dev.json and its own builds, so the two can publish at once.
           work=dist/dev
           list=dev.osx.json
           export RELAY_DEV_LIST="$list"
           package="$work/build/release/Relay-$VERSION-osx-full.nupkg"
           python3 tools/dev.py list "$work" "$PR" "$VERSION" "$package"
-          gh release upload dev "$package"
+          gh release upload dev "$package" --clobber
           gh release upload dev "$work/$list" --clobber
-          gh release download dev --pattern dev.json --dir "$work" --clobber 2>/dev/null || true
-          gh release view dev --json assets --jq '.assets[].name' | { grep nupkg || true; } | while read -r name; do
-            grep -qF "\"$name\"" "$work"/dev*.json || gh release delete-asset dev "$name" --yes
+          gh release view dev --json assets --jq '.assets[].name' | { grep -- '-osx-full\.nupkg$' || true; } | while read -r name; do
+            grep -qF "\"$name\"" "$work/$list" || gh release delete-asset dev "$name" --yes
           done
           python3 tools/dev.py say "$work"
 

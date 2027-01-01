@@ -6,12 +6,12 @@ network. A modern replacement for VoiceMeeter, light and quiet: two small progra
 
 The owner comes with ideas and tries what comes of them on another computer; this one is only for agents. While
 Relay is still taking shape and shipped to nobody, work goes straight onto `main` in small, tested commits, and
-`bash tools/dev.sh` on `main` publishes the one build the owner tries, **main**, inside Relay. A branch and pull
+`bash tools/dev.sh` on `main` has GitHub publish the one build the owner tries, **main**, inside Relay. A branch and pull
 request only for an either/or the owner should compare, or when they ask. Do all of that without being asked, and
 never tell them to run a file from here.
 
 **Windows and macOS have the same features, always.** Every change lands on both in the same piece of work: built,
-tested and published as **main** on each (`tools/dev.sh` does both: the Mac's on GitHub's Mac, see macOS below).
+tested and published as **main** on each (`tools/dev.sh` has GitHub's Windows and Mac runners do both at once).
 Something that can't work the same way on one of them gets that system's nearest equivalent, not a gap; if there is
 none, say so to the owner rather than leave it out quietly.
 
@@ -91,17 +91,24 @@ one or two words; a sentence on screen needs a reason to be there.
 - **The engine starts with Windows** through the `Run` key, set when Velopack installs or updates Relay and
   removed when it uninstalls. The first start after an install also puts the install folder on the user's
   `PATH`, once, for `relayctl`.
-- **Signing**: every program and the installer are signed by the script `git config relay.sign` names. That works
-  only on the owner's build computer. Never print, copy or commit anything it uses. The Mac's are signed and
-  notarized by GitHub's Mac, from the repository's secrets.
+- **Publishing** is GitHub's: `.github/workflows/windows.yml` and `mac.yml` test, build, sign, pack and publish,
+  each on its system's runner, started and waited for by `tools/dev.sh` and `tools/release.sh` through
+  `tools/ci.sh` from any computer with `gh`, so nothing needs this one. `bash tools/release.sh --try` packs and
+  signs on both without publishing; `pack.sh` still packs on one computer by hand.
+- **Signing**: Windows' programs, scripts and installer are signed with Azure Artifact Signing
+  (`scripts/windows/sign.ps1`, through SignTool), the Mac's with the Developer ID and notarized, all from the
+  repository's secrets (`RELAY_AZURE_*`, `RELAY_SIGNING_*`, `RELAY_MAC_*`, `RELAY_NOTARY_*`). `pack.sh` runs the
+  script `git config relay.sign` names. The logs and the repository are public: never print, copy or commit
+  anything signing uses, nor an account, an ID or a name it carries.
 
 ## Builds to try
 
 With "Offer builds that are not released yet" on (Settings, Updates), Settings gets "Pick a build", and the page
 Builds: the released Relay, one build for each open pull request under its title, and `main`. Picking one swaps
 it in with Velopack's `Update.exe`, older or newer, and restarts Relay. `bash tools/dev.sh` publishes the branch
-that is checked out: the files are in one GitHub prerelease, `dev`, with the list `dev.json`; copies that look
-for updates never see it, as it is never the latest release.
+that is checked out: the files are in one GitHub prerelease, `dev`, with the lists `dev.json` and `dev.osx.json`;
+copies that look for updates never see it, as it is never the latest release. Both systems' builds of a commit
+get one version, and one publish runs at a time, from whatever computer, behind the ref `refs/locks/dev`.
 
 A build to try has `dev.json` beside its programs (`ipc.dev_build`). Because of it, the engine, the window and
 `relayctl` all keep their data in `%APPDATA%\Relay Dev` (`ipc.dev_env`), which starts with a copy of the released
@@ -133,7 +140,8 @@ a build to try turns "Offer builds that are not released yet" on as well (`engin
   `%APPDATA%\Relay Dev`. Take it away afterwards.
 - Screenshots: `powershell -File tools/screenshot.ps1 -ProcId <pid> -Out shot.png` takes one of a window even
   behind others. Look at every page you changed.
-- `bash pack.sh VERSION FOLDER` packs and signs; the scripts in `tools` run it.
+- `bash pack.sh VERSION FOLDER` packs and signs; GitHub's runners run it. On Windows it needs the codec
+  libraries, the Relay Camera (`scripts/windows/build-camera.ps1`), vpk, binary-refinery and a signer.
 
 ## Things Blood does differently
 
@@ -204,12 +212,10 @@ packages. The Rust version, the reference for the port, is in history (`git show
   `dev.osx.json` for builds to try, the packages in `~/Library/Caches/Relay/packages`, and Velopack's `UpdateMac`
   in `Contents/MacOS` swapping the bundle (`mac/http.blood` fetches through `NSURLSession`). The window is
   signed with the app's identifier too, so everything is the one Relay there.
-- **Publishing** is GitHub's: `.github/workflows/mac.yml`, on a macOS runner, tests, builds, signs with the
-  Developer ID identities, notarizes, packs and publishes, from the repository's secrets (`RELAY_MAC_*`,
-  `RELAY_NOTARY_*`). `tools/dev.sh` and `tools/release.sh` on Windows start it through `tools/mac.sh` once
-  Windows' side is up, and wait for it; a release is published only when the Mac's files are in it.
-  `bash tools/mac.sh try COMMIT` only packs, to try a change to packing. The logs are public: keep identities,
-  the team and keys out of them.
+- **Publishing** is GitHub's, as Windows' is: `.github/workflows/mac.yml`, on a macOS runner, tests, builds,
+  signs with the Developer ID identities, notarizes, packs and publishes, beside `windows.yml`; a release is
+  published only when both systems' files are in it. `bash tools/ci.sh mac try COMMIT` only packs, to try a
+  change to packing. The logs are public: keep identities, the team and keys out of them.
 - **Packing on a Mac** still works: `pack.sh` hands over to `scripts/mac/pack.sh` there, which signs with what
   `git config relay.macSign` names (a Developer ID Application identity in the keychain; `relay.macInstallerSign`,
   and `relay.notaryProfile` or `relay.notaryKey` beside it), and otherwise ad hoc, which runs only on that Mac

@@ -4,13 +4,14 @@
 # What to publish ends up in FOLDER/release: Relay-Setup.exe, the Velopack package and its feed,
 # releases.win.json. With DEV_JSON, which says what build it is, it is a build to try: it goes beside
 # the programs as dev.json (ipc.dev_env), and tools/dev.sh publishes only its package.
-# tools/release.sh and tools/dev.sh run this; run it alone only to try packing. On a Mac it hands over to
+# GitHub's runners run this (.github/workflows); run it alone only to try packing. On a Mac it hands over to
 # scripts/mac/pack.sh, which packs for macOS.
 #
-# Needs what build.sh needs, vpk (dotnet tool install -g vpk), python with binary-refinery (for the
-# usbip-win2 files), the Relay Camera DLL (scripts/windows/build-camera.ps1), and the script that
-# signs files, named once per checkout:
-#   git config relay.sign C:/path/to/sign-files.ps1
+# Needs what build.sh needs, the codec libraries (codec/native/build.sh), vpk (dotnet tool install -g vpk),
+# python with binary-refinery (for the usbip-win2 files), the Relay Camera DLL
+# (scripts/windows/build-camera.ps1), and the script that signs files, named once per checkout, such as
+# scripts/windows/sign.ps1 with what it reads in the environment:
+#   git config relay.sign C:/path/to/sign.ps1
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 [[ "$(uname)" != Darwin ]] || exec bash scripts/mac/pack.sh "$@"
