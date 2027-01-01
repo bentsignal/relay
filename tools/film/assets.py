@@ -52,8 +52,9 @@ p { font-size: 37px }
 ICON = f'<img class="icon" src="{(public / "icon.png").as_uri()}">'
 TITLE = (f'<div class="brand">{ICON}<h1>Relay</h1></div><p>An audio mixer<br>for Windows and Mac</p>', '')
 END = ('<div class="brand"><h1>Relay</h1></div><p>Free and open source</p>'
-       '<div class="get"><a class="button">Download it at relay.bentsignal.com</a></div>',
-       'section { margin-left: 766px } .brand { margin-left: 0 } .button { width: 21.5em }')
+       '<p>Download it at <b>relay.bentsignal.com</b></p>',
+       'section { margin-left: 730px } .brand { margin-left: -6px } p { margin: 15px 0 0 }'
+       'b { font-weight: 700; color: #f9784c }')
 browser = os.environ.get('BROWSER') or next(
     path for path in (shutil.which('chrome'), shutil.which('msedge'), shutil.which('chromium'),
                       'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
