@@ -222,8 +222,16 @@ jobs:
           export RELAY_DEV_LIST="$list"
           package="$work/build/release/Relay-$VERSION-osx-full.nupkg"
           python3 tools/dev.py list "$work" "$PR" "$VERSION" "$package"
-          gh release upload dev "$package" --clobber
-          gh release upload dev "$work/$list" --clobber
+          gh release upload dev "$package" --clobber || { sleep 20; gh release upload dev "$package" --clobber; }
+          # --clobber deletes the old list before it uploads the new, and GitHub sometimes fails in between:
+          # again until dev has this list, so that it is never left without one.
+          for try in 1 2 3 4 5 6; do
+            gh release upload dev "$work/$list" --clobber || true
+            gh release download dev --pattern "$list" --output "$RUNNER_TEMP/$list" --clobber 2>/dev/null &&
+              cmp -s "$RUNNER_TEMP/$list" "$work/$list" && break
+            [[ "$try" != 6 ]] || { echo "::error::GitHub would not take $list: dev may be without it." >&2; exit 1; }
+            sleep $((try * 10))
+          done
           gh release view dev --json assets --jq '.assets[].name' | { grep -- '-osx-full\.nupkg$' || true; } | while read -r name; do
             grep -qF "\"$name\"" "$work/$list" || gh release delete-asset dev "$name" --yes
           done
