@@ -83,6 +83,9 @@ codesign --verify --strict --deep "$check/Relay.app" || { echo "The packed Relay
 # The engine is the app's program (Local Network covers only that), and everything is signed as Relay.
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$check/Relay.app/Contents/Info.plist")" == relay-engine ]] \
   || { echo "The app's program isn't the engine." >&2; exit 1; }
+# Without this the engine would exec itself and lose its menu bar item on macOS 27.
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :LSEnvironment:BLOOD_THREADS' "$check/Relay.app/Contents/Info.plist")" =~ ^[1-9][0-9]*$ ]] \
+  || { echo "The package lost the engine's worker count." >&2; exit 1; }
 for f in Relay relay-engine; do
   id="$(codesign -dv "$check/Relay.app/Contents/MacOS/$f" 2>&1 | sed -n 's/^Identifier=//p')"
   [[ "$id" == io.github.bentsignal.relay ]] || { echo "$f is signed as $id." >&2; exit 1; }

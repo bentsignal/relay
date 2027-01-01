@@ -18,6 +18,11 @@ out=out/mac
 app="$out/Relay.app"
 version="${RELAY_VERSION:-$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' engine/main.blood)}"
 
+# Give Blood its worker count at launch. Restarting with exec changes the process version
+# LaunchServices registered, and macOS 27 then refuses the engine's menu bar item.
+slots="$(sed -n 's/^priv const TASK_SLOTS: u32 = \([0-9]*\)$/\1/p' engine/main.blood)"
+[[ "$slots" =~ ^[1-9][0-9]*$ ]] || { echo "Couldn't read TASK_SLOTS from engine/main.blood." >&2; exit 1; }
+
 [[ -f codec/out/native/libopus.a ]] || bash codec/native/build-macos.sh
 blood pkg fetch >/dev/null
 mkdir -p "$out"
@@ -77,6 +82,11 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <string>public.app-category.music</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>LSEnvironment</key>
+    <dict>
+        <key>BLOOD_THREADS</key>
+        <string>$slots</string>
+    </dict>
     <key>LSUIElement</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
