@@ -24,9 +24,20 @@ for _ in $(seq 60); do
 done
 [[ -n "$run" ]] || { echo "The Mac's run didn't start." >&2; exit 1; }
 echo "The Mac: $(gh run view "$run" --json url --jq .url | tr -d '\r')"
-# gh run watch can give up on a network error; the run's own conclusion is what counts.
-until [[ "$(gh run view "$run" --json status --jq .status | tr -d '\r')" == completed ]]; do
-  gh run watch "$run" --interval 30 >/dev/null 2>&1 || sleep 30
+wait_run() {
+  # gh run watch can give up on a network error; the run's own conclusion is what counts.
+  until [[ "$(gh run view "$run" --json status --jq .status | tr -d '\r')" == completed ]]; do
+    gh run watch "$run" --interval 30 >/dev/null 2>&1 || sleep 30
+  done
+}
+wait_run
+# GitHub's Macs are sometimes all busy, and a job no runner took within 15 minutes is cancelled unstarted.
+for _ in 1 2; do
+  [[ "$(gh run view "$run" --json jobs --jq '[.jobs[].steps | length] | add // 0' | tr -d '\r')" == 0 ]] || break
+  echo "No Mac was free. Again."
+  gh run rerun "$run" >/dev/null
+  sleep 5
+  wait_run
 done
 [[ "$(gh run view "$run" --json conclusion --jq .conclusion | tr -d '\r')" == success ]] || {
   gh run view "$run" --log-failed 2>/dev/null | tail -n 40 >&2 || true
