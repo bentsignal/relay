@@ -14,8 +14,12 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 branch="$(git branch --show-current)"
 git fetch --quiet origin
 commit="$(git rev-parse HEAD)"
-[[ "$commit" == "$(git rev-parse --verify --quiet "origin/$branch")" ]] || { echo "Push $branch first, so that the build is of what is on GitHub." >&2; exit 1; }
-if [[ "$branch" == main ]]; then pr=0; else
+# What is on GitHub's main is main's build, whichever branch a worktree has it on.
+if [[ "$branch" == main || "$commit" == "$(git rev-parse origin/main)" ]]; then
+  [[ "$commit" == "$(git rev-parse origin/main)" ]] || { echo "Push main first, so that the build is of what is on GitHub." >&2; exit 1; }
+  pr=0
+else
+  [[ "$commit" == "$(git rev-parse --verify --quiet "origin/$branch")" ]] || { echo "Push $branch first, so that the build is of what is on GitHub." >&2; exit 1; }
   pr="$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty' | tr -d '\r')"
   [[ -n "$pr" ]] || { echo "$branch has no open pull request. Its title is the name the build gets." >&2; exit 1; }
 fi
