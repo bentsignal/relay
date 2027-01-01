@@ -7,6 +7,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 out=out/relay
 mkdir -p "$out" out/res
+# A fresh checkout builds the codec libraries first (a few minutes, once).
+[[ -f codec/out/native/opus.lib ]] || bash codec/native/build.sh
 version="${RELAY_VERSION:-$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' engine/main.blood)}"
 numbers="$(echo "$version" | sed 's/[^0-9.].*//')"
 IFS=. read -r a b c <<<"$numbers"
