@@ -17,12 +17,6 @@ if [[ "${1:-}" == --pack ]]; then
   exec bash pack.sh "$version" "dist/$version"
 fi
 
-[[ -z "$(git status --porcelain)" ]] || { echo "Commit everything first." >&2; exit 1; }
-[[ "$(git branch --show-current)" == main ]] || { echo "Releases come from main." >&2; exit 1; }
-git fetch --quiet --tags --force origin
-commit="$(git rev-parse HEAD)"
-[[ "$commit" == "$(git rev-parse origin/main)" ]] || { echo "Push or pull first: a release is of what is on GitHub's main." >&2; exit 1; }
-
 both() {
   bash tools/ci.sh windows "$@" & local windows=$!
   bash tools/ci.sh mac "$@" & local mac=$!
@@ -32,11 +26,16 @@ both() {
   return "$failed"
 }
 
+git fetch --quiet --tags --force origin
 if [[ "${1:-}" == --try ]]; then
-  both try "$commit" || { echo "Packing failed: see the runs above." >&2; exit 1; }
+  both try "$(git rev-parse origin/main)" || { echo "Packing failed: see the runs above." >&2; exit 1; }
   echo "Both packed and signed. What they made stays with each run for three days."
   exit 0
 fi
+
+[[ -z "$(git status --porcelain)" ]] || { echo "Commit everything first." >&2; exit 1; }
+[[ "$(git branch --show-current)" == main ]] || { echo "Releases come from main." >&2; exit 1; }
+[[ "$(git rev-parse HEAD)" == "$(git rev-parse origin/main)" ]] || { echo "Push or pull first: a release is of what is on GitHub's main." >&2; exit 1; }
 
 # Versions are 0.2.N, the first of them 0.2.0; builds to try are 0.0.N.
 last="$(git tag --list 'v0.2.*' --sort=-v:refname | head -n 1)"
