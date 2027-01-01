@@ -34,7 +34,8 @@ cp scripts/windows/install-driver.ps1 scripts/windows/install-camera.ps1 "$app/u
 cp "$camera" native/windows/virtual-camera/LICENSE-Windows-Camera-sample.txt "$app/camera/"
 cp LICENSE THIRD-PARTY-NOTICES.md "$app/"
 # Blood programs need Microsoft's C runtime, which a fresh Windows does not have.
-runtime=("/c/Program Files (x86)/Microsoft Visual Studio/"*/*/VC/Redist/MSVC/*/x64/*CRT/vcruntime140.dll)
+# Build Tools install under Program Files (x86), Visual Studio itself (as on GitHub's runners) under Program Files.
+runtime=("/c/Program Files"*"/Microsoft Visual Studio/"*/*/VC/Redist/MSVC/*/x64/*CRT/vcruntime140.dll)
 cp -- "${runtime[-1]}" "$app/"
 # What Windows runs elevated, and what Frame Server loads, are signed before they are packed.
 sign "$app/usbip/install-driver.ps1" "$app/usbip/install-camera.ps1" "$app/camera/relay-camera.dll"

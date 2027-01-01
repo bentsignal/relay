@@ -1,0 +1,277 @@
+# Builds, tests, signs and publishes Relay for Windows. tools/dev.sh and tools/release.sh start it beside
+# mac.yml (tools/ci.sh), and wait for both:
+#
+#   what: dev      the build to try of commit `ref` (for pull request `pr`, 0 for main) as `version`: dev.json on `dev`
+#   what: release  the Windows files of release tag `ref`: Relay-Setup.exe, the package, releases.win.json
+#   what: try      only packs and signs `ref`, kept as this run's artifact
+#
+# It runs from main and checks `ref` out, so it builds tags from before it too; the signer is main's. Signing is
+# Azure Artifact Signing, from the repository's secrets (RELAY_AZURE_*, RELAY_SIGNING_*). The logs are public:
+# nothing here prints an account, an ID or a key.
+name: Windows
+run-name: Windows ${{ inputs.what }} ${{ inputs.ref }} ${{ inputs.id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      what:
+        type: choice
+        options: [dev, release, try]
+        default: dev
+      ref:
+        description: "The commit (dev, try) or the tag (release) to build"
+        type: string
+        required: true
+      pr:
+        description: "dev: the pull request it is a build of, 0 for main"
+        type: string
+        default: "0"
+      version:
+        description: "dev: its version, 0.0.N (tools/dev.sh); empty for the next"
+        type: string
+        default: ""
+      id:
+        description: "Anything, to tell this run apart (tools/ci.sh)"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: windows-${{ inputs.what }}
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  WHAT: ${{ inputs.what }}
+  REF: ${{ inputs.ref }}
+  PR: ${{ inputs.pr }}
+  VPK_VERSION: 1.2.161
+  # The LLVM Blood links with on Windows.
+  LLVM_VERSION: 23.1.6
+  LLVM_SHA256: 81f7eb520ca698eb2d5cd8bc4b8f24f7add9ed66ed40a6f722a6e6f060737c00
+  # Microsoft's Dlib for SignTool, as NuGet has it.
+  DLIB_VERSION: 1.0.146
+  DLIB_SHA256: 7761e5d8f31e54b764da21d33cd8b0a2940e1b05526c7dfcb5e94b0431426f70
+  REFINERY_VERSION: 0.11.3
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: What to make
+        env:
+          VERSION_IN: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          case "$WHAT" in
+            release)
+              [[ "$REF" == v0.2.* ]] && git tag --points-at HEAD | grep -qx "$REF" || { echo "$REF isn't a release tag." >&2; exit 1; }
+              gh release view "$REF" --json tagName >/dev/null || { echo "GitHub has no release $REF." >&2; exit 1; }
+              version="${REF#v}" ;;
+            dev)
+              [[ "$PR" =~ ^[0-9]+$ ]] || { echo "pr is a number." >&2; exit 1; }
+              [[ -z "$VERSION_IN" || "$VERSION_IN" =~ ^0\.0\.[0-9]+$ ]] || { echo "version is 0.0.N." >&2; exit 1; } ;;
+            try) version=0.0.1 ;;
+          esac
+          echo "VERSION=${version:-}" >> "$GITHUB_ENV"
+          # The Blood the checked out Relay asks for.
+          echo "BLOOD_VERSION=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' workspace.blood)" >> "$GITHUB_ENV"
+          # main's signer, as an older tag doesn't have it.
+          git fetch --quiet --depth 1 origin "$GITHUB_SHA"
+          git show "$GITHUB_SHA:scripts/windows/sign.ps1" > "$RUNNER_TEMP/sign.ps1"
+
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          $script = Join-Path $env:RUNNER_TEMP 'install-blood.ps1'
+          curl.exe -fsSL --retry 5 --retry-all-errors -o $script "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1"
+          if ($LASTEXITCODE) { throw 'could not download the installer' }
+          & $script -Version $env:BLOOD_VERSION -InstallRoot "$env:RUNNER_TEMP\blood" -NoPathUpdate
+          "$env:RUNNER_TEMP\blood\bin" >> $env:GITHUB_PATH
+
+      # The runner's own LLVM is older than its Visual Studio asks for.
+      - name: Keep LLVM
+        id: llvm
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/llvm
+          key: blood-llvm-${{ env.LLVM_VERSION }}
+      - name: Unpack LLVM
+        if: steps.llvm.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $msi = Join-Path $env:RUNNER_TEMP 'llvm.msi'
+          curl.exe -fsSL --retry 5 --retry-all-errors -o $msi "https://github.com/llvm/llvm-project/releases/download/llvmorg-$env:LLVM_VERSION/LLVM-$env:LLVM_VERSION-win64.msi"
+          if ((Get-FileHash $msi).Hash -ne $env:LLVM_SHA256) { throw 'LLVM is not the file expected' }
+          $all = Join-Path $env:RUNNER_TEMP 'llvm-all'
+          $done = Start-Process msiexec -ArgumentList '/a', $msi, '/qn', "TARGETDIR=$all" -Wait -PassThru
+          if ($done.ExitCode) { throw "msiexec ended with $($done.ExitCode)" }
+          $from = (Get-ChildItem $all -Recurse -Filter clang.exe | Select-Object -First 1).Directory.Parent.FullName
+          $to = Join-Path $env:RUNNER_TEMP 'llvm'
+          New-Item -ItemType Directory -Force "$to\bin", "$to\lib" | Out-Null
+          foreach ($file in 'clang.exe', 'lld-link.exe', 'llvm-mt.exe', 'llvm-rc.exe', 'LLVM-C.dll') { Copy-Item "$from\bin\$file" "$to\bin" }
+          Copy-Item -Recurse "$from\lib\clang" "$to\lib"
+      - name: Use that LLVM
+        run: |
+          echo "$RUNNER_TEMP\\llvm\\bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/llvm/bin/clang.exe" --version | head -n 1
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - name: Install vpk and binary-refinery
+        run: |
+          dotnet tool install -g vpk --version "$VPK_VERSION"
+          echo "$USERPROFILE\\.dotnet\\tools" >> "$GITHUB_PATH"
+          python -m pip install --quiet --disable-pip-version-check "binary-refinery==$REFINERY_VERSION"
+
+      # Opus and RNNoise, from the sources build.sh pins.
+      - name: Keep the codec libraries
+        id: codec
+        uses: actions/cache@v5
+        with:
+          path: codec/out/native
+          key: codec-windows-${{ env.LLVM_VERSION }}-${{ hashFiles('codec/native/build.sh') }}
+      - name: Build the codec libraries
+        if: steps.codec.outputs.cache-hit != 'true'
+        run: bash codec/native/build.sh
+
+      - name: Build the Relay Camera
+        shell: pwsh
+        run: ./scripts/windows/build-camera.ps1
+
+      - name: Signing
+        env:
+          TENANT: ${{ secrets.RELAY_AZURE_TENANT_ID }}
+          CLIENT: ${{ secrets.RELAY_AZURE_CLIENT_ID }}
+          SECRET: ${{ secrets.RELAY_AZURE_CLIENT_SECRET }}
+          ENDPOINT: ${{ secrets.RELAY_SIGNING_ENDPOINT }}
+          ACCOUNT: ${{ secrets.RELAY_SIGNING_ACCOUNT }}
+          PROFILE_NAME: ${{ secrets.RELAY_SIGNING_PROFILE }}
+        run: |
+          set -euo pipefail
+          for v in "$TENANT" "$CLIENT" "$SECRET" "$ENDPOINT" "$ACCOUNT" "$PROFILE_NAME"; do
+            [[ -n "$v" ]] || { echo "Signing needs every RELAY_AZURE_* and RELAY_SIGNING_* secret." >&2; exit 1; }
+            echo "::add-mask::$v"
+          done
+          # The endpoint's host alone, too.
+          host="${ENDPOINT#https://}"; echo "::add-mask::${host%/}"
+          nupkg="$RUNNER_TEMP/dlib.nupkg"
+          curl -fsSL --retry 5 --retry-all-errors -o "$nupkg" "https://api.nuget.org/v3-flatcontainer/microsoft.artifactsigning.client/$DLIB_VERSION/microsoft.artifactsigning.client.$DLIB_VERSION.nupkg"
+          echo "$DLIB_SHA256  $nupkg" | sha256sum -c --quiet -
+          mkdir -p "$RUNNER_TEMP/dlib"
+          "$SYSTEMROOT/System32/tar.exe" -xf "$nupkg" -C "$RUNNER_TEMP/dlib"
+          echo "RELAY_SIGNING_DLIB=$RUNNER_TEMP\\dlib\\bin\\x64\\Azure.CodeSigning.Dlib.dll" >> "$GITHUB_ENV"
+          git config relay.sign "$(cygpath -m "$RUNNER_TEMP/sign.ps1")"
+
+      - name: Test
+        run: |
+          blood pkg fetch >/dev/null
+          bash tools/test.sh
+
+      - name: Pack
+        env:
+          AZURE_TENANT_ID: ${{ secrets.RELAY_AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.RELAY_AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.RELAY_AZURE_CLIENT_SECRET }}
+          RELAY_SIGNING_ENDPOINT: ${{ secrets.RELAY_SIGNING_ENDPOINT }}
+          RELAY_SIGNING_ACCOUNT: ${{ secrets.RELAY_SIGNING_ACCOUNT }}
+          RELAY_SIGNING_PROFILE: ${{ secrets.RELAY_SIGNING_PROFILE }}
+          VERSION_IN: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "$WHAT" != dev ]]; then
+            bash pack.sh "$VERSION" "dist/$VERSION"
+            echo "OUT=dist/$VERSION/release" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          # As tools/dev.sh did: both lists, to count on from the higher, unless tools/dev.sh says the version.
+          work=dist/dev
+          mkdir -p "$work"
+          assets="$(gh release view dev --json assets --jq '.assets[].name' | tr -d '\r')"
+          for name in dev.json dev.osx.json; do
+            if grep -qx "$name" <<<"$assets"; then gh release download dev --pattern "$name" --dir "$work"; fi
+          done
+          gh pr list --state open --limit 200 --json number,title > "$work/open.json"
+          version="$(RELAY_DEV_LIST=dev.json python tools/dev.py begin "$work" "$PR" | tr -d '\r')"
+          version="${VERSION_IN:-$version}"
+          bash pack.sh "$version" "$work/build" "$work/this.json"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "OUT=$work/build/release" >> "$GITHUB_ENV"
+
+      # Relay-Setup.exe and everything the package puts on a computer. Only the status: the signer is named elsewhere.
+      - name: Check the signatures
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = $env:OUT
+          $inside = Join-Path $env:RUNNER_TEMP 'package'
+          Remove-Item -Recurse -Force $inside -ErrorAction SilentlyContinue
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [IO.Compression.ZipFile]::ExtractToDirectory((Get-ChildItem "$out\*-full.nupkg").FullName, $inside)
+          $files = @{ 'Relay-Setup.exe' = (Get-Item "$out\Relay-Setup.exe").FullName }
+          Get-ChildItem "$inside\lib\app" -Recurse -File -Include *.exe, *.dll, *.ps1 | ForEach-Object { $files[$_.FullName.Substring($inside.Length + 1)] = $_.FullName }
+          $bad = 0
+          foreach ($name in $files.Keys | Sort-Object) {
+            $status = (Get-AuthenticodeSignature -LiteralPath $files[$name]).Status
+            "${name}: $status"
+            if ($status -ne 'Valid') { $bad++ }
+          }
+          if ($bad) { throw "$bad files aren't validly signed." }
+          "SETUP_SHA=$((Get-FileHash "$out\Relay-Setup.exe").Hash.ToLower())" >> $env:GITHUB_ENV
+
+      - name: Publish the build to try
+        if: inputs.what == 'dev'
+        run: |
+          set -euo pipefail
+          # The build first, then the list that names it, and only then away with Windows builds it doesn't name.
+          # The Mac's run keeps dev.osx.json and its own builds, so the two can publish at once.
+          work=dist/dev
+          list=dev.json
+          export RELAY_DEV_LIST="$list"
+          package="$OUT/Relay-$VERSION-full.nupkg"
+          python tools/dev.py list "$work" "$PR" "$VERSION" "$package"
+          gh release upload dev "$package" --clobber
+          gh release upload dev "$work/$list" --clobber
+          gh release view dev --json assets --jq '.assets[].name' | tr -d '\r' | { grep -- '-full\.nupkg$' | grep -v -- '-osx-full\.nupkg$' || true; } | while read -r name; do
+            grep -qF "\"$name\"" "$work/$list" || gh release delete-asset dev "$name" --yes
+          done
+          python tools/dev.py say "$work"
+
+      - name: Publish the release's files
+        if: inputs.what == 'release'
+        run: |
+          set -euo pipefail
+          gh release upload "$REF" "$OUT"/* --clobber
+          gh release view "$REF" --json assets --jq '.assets[].name'
+
+      - name: Check the download
+        if: inputs.what == 'release'
+        run: |
+          set -euo pipefail
+          latest="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name 2>/dev/null || true)"
+          [[ "$latest" == "$REF" ]] || { echo "$REF isn't the latest release (yet): nothing to download."; exit 0; }
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/Relay-Setup.exe" "https://github.com/$GH_REPO/releases/latest/download/Relay-Setup.exe"
+          [[ "$(sha256sum "$RUNNER_TEMP/Relay-Setup.exe" | cut -d' ' -f1)" == "$SETUP_SHA" ]] || { echo "The download isn't this build's installer." >&2; exit 1; }
+          echo "The latest Relay-Setup.exe is this build's."
+
+      - name: Keep what was packed
+        if: inputs.what == 'try'
+        uses: actions/upload-artifact@v7
+        with:
+          name: relay-windows
+          path: ${{ env.OUT }}
+          retention-days: 3
