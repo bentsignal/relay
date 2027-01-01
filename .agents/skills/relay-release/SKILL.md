@@ -13,22 +13,22 @@ each release; shipped changes wait on `main` until then. Builds for the owner to
    changes that are not yours, ask whose they are; do not commit or stash them.
 2. See what goes out: `git log --oneline $(git describe --tags --abbrev=0 --match 'v0.2.*')..HEAD`.
 3. `bash tools/release.sh`. It tests, builds, signs, packs with Velopack, tags the next `v0.2.N` (the first is
-   `v0.2.0`), pushes and publishes. It takes a few minutes and ends with the release's address.
+   `v0.2.0`), pushes, makes a draft release, has GitHub's Mac add the Mac's files (`tools/mac.sh`, signed and
+   notarized there), and publishes. It takes about half an hour, most of it the Mac's.
    - The files are signed by the script that `git config relay.sign` names. That works only on the owner's
      build computer. Never print, copy or commit anything it uses.
    - `bash tools/release.sh --pack 0.2.9` only packs, into `dist/0.2.9`.
    - If it stops half way, look at `git tag` and `gh release list` before running it again: a tag without a
-     release has to go first, and so does `dist/VERSION`.
+     release has to go first, and so does `dist/VERSION`. If only the Mac's run failed, the release is a draft
+     with Windows' files: fix the cause, `bash tools/mac.sh release vVERSION`, then
+     `gh release edit vVERSION --draft=false --latest`.
 4. Try the update as users get it, unless Relay is installed for real on this computer: install the version
    before from `dist/OLD/release/Relay-Setup.exe --silent`, then `relayctl updates check` and
    `relayctl updates apply`, and see that `%LOCALAPPDATA%\Relay\current\sq.version` names the new one. GitHub
    takes up to half a minute to call it the latest.
 5. Clean up: `%LOCALAPPDATA%\Relay\Update.exe --silent uninstall`, and the settings the test made
    (`%APPDATA%\Relay`).
-6. If the owner has a Mac that packs (`vpk`, and `git config relay.macSign` for other Macs to open it), they
-   or an agent there run `git checkout vVERSION && bash tools/release.sh`: it adds `Relay-Setup.pkg`,
-   `Relay-0.2.N-osx-full.nupkg` and `releases.osx.json` to the same release. Until then Macs find no update.
-7. Tell the owner the version number, so that they can see they have it (Settings, Updates), and what is new in
+6. Tell the owner the version number, so that they can see they have it (Settings, Updates), and what is new in
    it, in their words. No installer and no link to one: their Relay offers the update.
 
 Every release has the same three files: `Relay-Setup.exe`, for people who get Relay for the first time,

@@ -11,9 +11,9 @@ request only for an either/or the owner should compare, or when they ask. Do all
 never tell them to run a file from here.
 
 **Windows and macOS have the same features, always.** Every change lands on both in the same piece of work: built,
-tested and published as **main** on each (the Mac's from the Mac, silently, see macOS below). Something that can't
-work the same way on one of them gets that system's nearest equivalent, not a gap; if there is none, say so to the
-owner rather than leave it out quietly.
+tested and published as **main** on each (`tools/dev.sh` does both: the Mac's on GitHub's Mac, see macOS below).
+Something that can't work the same way on one of them gets that system's nearest equivalent, not a gap; if there is
+none, say so to the owner rather than leave it out quietly.
 
 - Making a change: [.agents/skills/relay-change](.agents/skills/relay-change/SKILL.md)
 - Releasing: [.agents/skills/relay-release](.agents/skills/relay-release/SKILL.md). Only when the owner asks.
@@ -92,7 +92,8 @@ one or two words; a sentence on screen needs a reason to be there.
   removed when it uninstalls. The first start after an install also puts the install folder on the user's
   `PATH`, once, for `relayctl`.
 - **Signing**: every program and the installer are signed by the script `git config relay.sign` names. That works
-  only on the owner's build computer. Never print, copy or commit anything it uses.
+  only on the owner's build computer. Never print, copy or commit anything it uses. The Mac's are signed and
+  notarized by GitHub's Mac, from the repository's secrets.
 
 ## Builds to try
 
@@ -201,12 +202,18 @@ packages. The Rust version, the reference for the port, is in history (`git show
   running.
 - **Updates** work as on Windows, from Velopack's `osx` channel: `releases.osx.json` in the latest release,
   `dev.osx.json` for builds to try, the packages in `~/Library/Caches/Relay/packages`, and Velopack's `UpdateMac`
-  in `Contents/MacOS` swapping the bundle (`mac/http.blood` fetches through `NSURLSession`). `pack.sh` hands over
-  to `scripts/mac/pack.sh` on a Mac, so `tools/dev.sh` publishes the Mac's build to try and `tools/release.sh`,
-  at a release's tag, adds the Mac's files to the release Windows made. Without `git config relay.macSign` (a
-  Developer ID Application identity in the keychain; `relay.macInstallerSign` and `relay.notaryProfile` beside
-  it) everything is signed ad hoc and runs only on the Mac that built it, and each build is a new app to macOS's
-  permissions. The window is signed with the app's identifier too, so everything is the one Relay there.
+  in `Contents/MacOS` swapping the bundle (`mac/http.blood` fetches through `NSURLSession`). The window is
+  signed with the app's identifier too, so everything is the one Relay there.
+- **Publishing** is GitHub's: `.github/workflows/mac.yml`, on a macOS runner, tests, builds, signs with the
+  Developer ID identities, notarizes, packs and publishes, from the repository's secrets (`RELAY_MAC_*`,
+  `RELAY_NOTARY_*`). `tools/dev.sh` and `tools/release.sh` on Windows start it through `tools/mac.sh` once
+  Windows' side is up, and wait for it; a release is published only when the Mac's files are in it.
+  `bash tools/mac.sh try COMMIT` only packs, to try a change to packing. The logs are public: keep identities,
+  the team and keys out of them.
+- **Packing on a Mac** still works: `pack.sh` hands over to `scripts/mac/pack.sh` there, which signs with what
+  `git config relay.macSign` names (a Developer ID Application identity in the keychain; `relay.macInstallerSign`,
+  and `relay.notaryProfile` or `relay.notaryKey` beside it), and otherwise ad hoc, which runs only on that Mac
+  and is a new app to macOS's permissions each build.
 - **Building**: `bash scripts/mac/build-app.sh` makes `out/mac/Relay.app` (window, engine, driver, signed ad hoc,
   or with the identity `RELAY_SIGN` names); `bash scripts/mac/build-driver.sh` only the driver, and
   `bash scripts/mac/install-driver.sh` installs it, which needs an administrator's password.

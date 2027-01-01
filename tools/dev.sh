@@ -4,8 +4,9 @@
 # Relay lists it under Settings, Builds, by the title of the branch's pull request, in place of the one
 # before. On `main` it is the build of everything that is shipped and not released. All of them are files of
 # one prerelease on GitHub called `dev`, with the list, `dev.json`; copies that look for updates never see it.
-# Builds of pull requests that are no longer open are taken off the list. On a Mac it publishes the Mac's
-# build, on the list `dev.osx.json`; each computer publishes its own.
+# Builds of pull requests that are no longer open are taken off the list. On Windows it publishes Windows'
+# build, then has GitHub's Mac build and publish the Mac's, on the list `dev.osx.json` (tools/mac.sh), and
+# waits for it. On a Mac it publishes only the Mac's, as the Mac did before.
 #
 # Needs gh, python, and what pack.sh needs.
 set -euo pipefail
@@ -63,3 +64,4 @@ gh release view dev --json assets --jq '.assets[].name' | tr -d '\r' | { grep nu
   grep -qF "\"$name\"" "$work"/dev*.json || gh release delete-asset dev "$name" --yes
 done
 "$py" tools/dev.py say "$work"
+[[ "$(uname)" == Darwin ]] || bash tools/mac.sh dev "$(git rev-parse HEAD)" "$pr"

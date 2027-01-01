@@ -5,8 +5,9 @@
 #   bash tools/release.sh                    the next version, published on GitHub
 #   bash tools/release.sh --pack VERSION     only packs into dist/VERSION, for trying out
 #
-# A release is made on Windows. Then, on a Mac with the release's tag checked out (git checkout vVERSION),
-# the same command packs the Mac's files and adds them to it; until then Macs find no update in it.
+# A release is made on Windows, and GitHub's Mac adds the Mac's files to it (tools/mac.sh) before it is
+# published. On a Mac with the release's tag checked out (git checkout vVERSION), the same command packs
+# the Mac's files there and adds them, as before.
 #
 # Needs gh, and what pack.sh needs.
 set -euo pipefail
@@ -44,4 +45,5 @@ git push --quiet origin main "v$version"
 notes=(--generate-notes)
 [[ -z "$last" ]] || notes+=(--notes-start-tag "$last")
 gh release create "v$version" "dist/$version/release"/* --draft --verify-tag --title "Relay $version" "${notes[@]}"
+bash tools/mac.sh release "v$version"
 gh release edit "v$version" --draft=false --latest
