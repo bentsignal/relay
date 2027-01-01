@@ -72,6 +72,26 @@ jobs:
           echo "BLOOD_VERSION=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' workspace.blood)" >> "$GITHUB_ENV"
           sw_vers -productVersion; xcodebuild -version | head -n 1
 
+      # Here, not in the checkout: an older tag doesn't have it.
+      - name: Write the installer's check
+        run: |
+          cat > "$RUNNER_TEMP/check-pkg.sh" <<'CHECK'
+          # Checks that an installer is signed with Developer ID, notarized and stapled: bash "$RUNNER_TEMP/check-pkg.sh" PKG
+          # Prints only the lines that name no one, as the logs are public.
+          set -euo pipefail
+          pkg="${1:?which installer?}"
+          signature="$(pkgutil --check-signature "$pkg" || true)"
+          grep -E '^ *(Status|Notarization):' <<<"$signature" || true
+          grep -q 'Status: signed by a developer certificate issued by Apple for distribution' <<<"$signature" \
+            || { echo "$pkg isn't signed for distribution." >&2; exit 1; }
+          # With Gatekeeper switched off spctl accepts anything, so what counts is where it says the trust comes from.
+          trust="$(spctl -a -vv -t install "$pkg" 2>&1 | grep '^source=' || true)"
+          echo "$trust"
+          [[ "$trust" == "source=Notarized Developer ID" ]] || { echo "Gatekeeper doesn't take $pkg as notarized." >&2; exit 1; }
+          xcrun stapler validate "$pkg" || { echo "$pkg has no notarization ticket stapled." >&2; exit 1; }
+          echo "$pkg: signed, notarized and stapled."
+          CHECK
+
       - name: Install Blood
         run: |
           curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install-blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
@@ -172,18 +192,12 @@ jobs:
           echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "PKG=$work/build/release/Relay-Setup.pkg" >> "$GITHUB_ENV"
 
-      # Only exit statuses: what these print names the identity.
+      # Only lines that name no one: the rest of what these print names the identity.
       - name: Check the installer
         if: inputs.what != 'try' || env.KEYCHAIN != ''
         run: |
           set -euo pipefail
-          check() {
-            pkgutil --check-signature "$1" >/dev/null || { echo "$1: pkgutil doesn't accept its signature." >&2; exit 1; }
-            spctl -a -t install "$1" 2>/dev/null || { echo "$1: Gatekeeper doesn't accept it." >&2; exit 1; }
-            xcrun stapler validate -q "$1" || { echo "$1: no notarization ticket stapled." >&2; exit 1; }
-            echo "$1: signed, notarized and stapled."
-          }
-          check "$PKG"
+          bash "$RUNNER_TEMP/check-pkg.sh" "$PKG"
           echo "PKG_SHA=$(shasum -a 256 "$PKG" | cut -d' ' -f1)" >> "$GITHUB_ENV"
 
       - name: Publish the build to try
@@ -219,9 +233,7 @@ jobs:
           [[ "$latest" == "$REF" ]] || { echo "$REF isn't the latest release (yet): nothing to download."; exit 0; }
           curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/Relay-Setup.pkg" "https://github.com/$GH_REPO/releases/latest/download/Relay-Setup.pkg"
           [[ "$(shasum -a 256 "$RUNNER_TEMP/Relay-Setup.pkg" | cut -d' ' -f1)" == "$PKG_SHA" ]] || { echo "The download isn't this build's installer." >&2; exit 1; }
-          pkgutil --check-signature "$RUNNER_TEMP/Relay-Setup.pkg" >/dev/null
-          spctl -a -t install "$RUNNER_TEMP/Relay-Setup.pkg" 2>/dev/null
-          echo "releases/latest/download/Relay-Setup.pkg: this build, signed, and accepted by Gatekeeper."
+          bash "$RUNNER_TEMP/check-pkg.sh" "$RUNNER_TEMP/Relay-Setup.pkg"
 
       - name: Keep what was packed
         if: inputs.what == 'try'
