@@ -123,3 +123,31 @@ test "Update all is offered while a device is behind" {
     s.devices[1].state = .Behind
     assert s.behind()
 }
+
+test "video quality is kept per source, and a new window takes the last window's" {
+    let list: Vec<SourceQuality> = []
+    let full = VideoQuality { size: .Full, fps: 120 }
+    remember_quality(mut list, "screen:0:0", full)
+    remember_quality(mut list, "window:42", VideoQuality { size: .P1440, fps: 30 })
+    assert quality_for(list, "screen:0:0") == full
+    assert quality_for(list, "window:77").size == .P1440
+    assert quality_for(list, "camera:usb") == VideoQuality {}
+    remember_quality(mut list, "screen:0:0", VideoQuality {})
+    assert list.len() == 2 && list[0].source == "screen:0:0" && list[0].quality == VideoQuality {}
+    for i in 0..40 { remember_quality(mut list, "window:${i}", VideoQuality {}) }
+    assert list.len() == KEPT_QUALITIES && list[0].source == "window:39"
+}
+
+test "video quality reads and says its parts" {
+    assert parse_video_size("4K") == .Some(VideoSize.P2160) && parse_video_size("1440") == .Some(VideoSize.P1440) && parse_video_size("native") == .Some(VideoSize.Full)
+    assert parse_video_size("8k").is_none()
+    assert VideoQuality { size: .P2160, fps: 60, kbps: 40_000 }.text() == "4K · 60 fps · 40 Mb/s"
+    assert VideoQuality {}.text() == "1080p · 60 fps"
+    assert VideoQuality { fps: 1000, kbps: 5 }.settled() == VideoQuality { fps: MAX_VIDEO_FPS, kbps: MIN_VIDEO_KBPS }
+    assert VideoQuality { fps: 0 }.settled().fps == MIN_VIDEO_FPS
+    let c = ClientMsg.Command { command: .SetVideoQuality { source: "screen:1", quality: VideoQuality { size: .Full, fps: 120, kbps: 80_000 } } }
+    assert std.json.decode<ClientMsg>(std.json.encode(c))? == c
+    // A state from before there was a quality still reads.
+    let old = std.json.decode<VideoSend>("{\"id\":1,\"source\":\"screen:1\",\"peer\":\"ab\"}")?
+    assert old.quality == VideoQuality {}
+}

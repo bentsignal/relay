@@ -110,16 +110,28 @@ priv fn mac_grab(source: MacSource, settings: Settings) -> u64 needs { Os } fail
     }
 }
 
-/// Captures until `c.stop()`, as `capture` does.
+/// Captures until `c.stop()`, as `capture` does, starting over when `c.change` asks.
 pub fn mac_capture(source: str, settings: Settings, c: Capture, out: std.sync.Channel<EncodedVideo>) needs { Os, std.Unsafe } fails { win.Error } {
     let key = mac_parse(source)
     if key is .Unknown { fail mac_failed(c, win.Error { what: "find video source ${source}", hr: 0x8007_0002u32 }) }
-    let opened = try { Result<u64, win.Error>.Ok(mac_grab(key, settings)?) } catch { win.Error { what, hr } => .Err(win.Error { what, hr }) }
-    let g = match move opened { .Ok(g) => g, .Err(e) => fail mac_failed(c, e) }
     let pattern = key is .Test
-    let r = try { mac_run(g, pattern, settings, c, out)?; Option<win.Error>.None } catch { win.Error { what, hr } => .Some(win.Error { what, hr }) }
-    if g != 0 { mac.Api.grab_stop(g) }
-    if move r is .Some(e) { fail mac_failed(c, e) }
+    let settings = settings
+    let good = settings
+    while !c.stopping() && !out.is_closed() {
+        let next = c.settings(settings)
+        if next != settings { good = settings; settings = next }
+        let r = try {
+            let g = mac_grab(key, settings)?
+            let ran = try { mac_run(g, pattern, settings, c, out)?; Option<win.Error>.None } catch { win.Error { what, hr } => .Some(win.Error { what, hr }) }
+            if g != 0 { mac.Api.grab_stop(g) }
+            if move ran is .Some(e) { fail e }
+            Option<win.Error>.None
+        } catch { win.Error { what, hr } => .Some(win.Error { what, hr }) }
+        if move r is .Some(e) {
+            if c.fall_back(settings, good) { c.text.with { mut t => t.error = e.text() }; settings = good; continue }
+            fail mac_failed(c, e)
+        }
+    }
     c.state.store(STOPPED, .Release)
 }
 
@@ -140,12 +152,11 @@ priv fn mac_run(g: u64, pattern: bool, settings: Settings, c: Capture, out: std.
     let last_pts: u64 = 0
     let n: u64 = 0
     let enc: Option<MacEncoder> = .None
-    let seq: u32 = 0
     let window_at = now_us()
     let window_frames: u64 = 0
     let window_bytes: u64 = 0
     let result = try {
-        while !c.stopping() && !out.is_closed() {
+        while !c.breaking() && !out.is_closed() {
             let fresh = if pattern {
                 mac.sleep_ms(wait_ms.to_u32())
                 n += 1
@@ -169,7 +180,7 @@ priv fn mac_run(g: u64, pattern: bool, settings: Settings, c: Capture, out: std.
             let same = if enc is .Some(e) { e.width == w && e.height == h } else { false }
             if !same {
                 if std.mem.take(mut enc) is .Some(e) { e.close() }
-                let e = MacEncoder.open(w, h, fps, settings.bitrate_kbps)?
+                let e = MacEncoder.open(w, h, fps, settings.kbps_for(w, h))?
                 c.text.with { mut t => t.encoder = if e.hw { "VideoToolbox H.264 (hardware)" } else { "VideoToolbox H.264" } }
                 c.hw.store(e.hw, .Relaxed)
                 c.width.store(w, .Relaxed)
@@ -186,8 +197,7 @@ priv fn mac_run(g: u64, pattern: bool, settings: Settings, c: Capture, out: std.
                 let (data, key) = move frame
                 window_frames += 1
                 window_bytes += data.len()
-                let f = EncodedVideo { seq, pts_us: pts, key, width: w.to_u16(), height: h.to_u16(), data }
-                seq = seq.wrapping_add(1)
+                let f = EncodedVideo { seq: c.next_seq(), pts_us: pts, key, width: w.to_u16(), height: h.to_u16(), data }
                 if out.try_send(move f).is_ok() { let _ = c.frames.fetch_add(1, .Relaxed) } else { let _ = c.dropped.fetch_add(1, .Relaxed) }
             }
             let dt = now - window_at

@@ -159,3 +159,14 @@ test "Update all's computers are listed with what they run" {
     let u = proto.Update { current: "0.3.1", sync: s }
     assert update_lines(u).any({ l => l.starts_with("Connected computers, against Relay 0.3.1") })
 }
+
+test "a video's quality is read from the words and options" {
+    let now = proto.VideoQuality {}
+    let q = quality_from(Args.parse(["video", "quality", "screen:1", "4k", "--fps", "120", "--mbps=80"]), now, 3)? ?? now
+    assert q == proto.VideoQuality { size: .P2160, fps: 120, kbps: 80_000 }
+    let q = quality_from(Args.parse(["video", "send", "s", "d", "--size", "full", "--mbps", "auto"]), proto.VideoQuality { kbps: 5000 }, 99)? ?? now
+    assert q == proto.VideoQuality { size: .Full, kbps: 0 }
+    assert quality_from(Args.parse(["video", "quality", "screen:1"]), now, 3)?.is_none()
+    let bad = try { quality_from(Args.parse(["video", "quality", "s", "8k"]), now, 3)?; false } catch { Failed { .. } => true }
+    assert bad
+}

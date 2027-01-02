@@ -12,11 +12,31 @@ test "fitting sizes" {
     assert fit(2560, 1440, 1920, 1080) == (1920, 1080)
     assert fit(1280, 720, 1920, 1080) == (1280, 720)
     assert fit(1001, 701, 1920, 1080) == (1000, 700)
-    assert fit(1080, 1920, 1920, 1080) == (606, 1080)
+    // A tall picture fits the box stood on end.
+    assert fit(1080, 1920, 1920, 1080) == (1080, 1920)
+    assert fit(1440, 2560, 1920, 1080) == (1080, 1920)
+    // Full keeps a Retina screen's own size, and brings a 5K one to what H.264 holds.
+    let full = settings_of(proto.VideoQuality { size: .Full })
+    assert fit(3024, 1964, full.max_width, full.max_height) == (3024, 1964)
+    let (w, h) = fit(5120, 2880, full.max_width, full.max_height)
+    assert (w + 15) / 16 * ((h + 15) / 16) <= MOST_BLOCKS.to_u32() && w > 4000 && w <= MOST_SIDE
+    assert fit(3840, 2160, 2560, 1440) == (2560, 1440)
+    let s4k = settings_of(proto.VideoQuality { size: .P2160, fps: 120 })
+    assert fit(3840, 2160, s4k.max_width, s4k.max_height) == (3840, 2160) && s4k.fps == 120
     let r = fit_even(1280, 1024, 1920, 1080)
     assert r[1] == 0 && r[3] == 1080
     assert r[0] % 2 == 0 && r[2] % 2 == 0
     assert r[0] == 1920 - r[2]
     assert fit_even(1920, 1080, 1280, 720) == [0, 0, 1280, 720]
     assert fit_rect(1920, 1080, 1280, 1024) == [0, 152, 1280, 872]
+}
+
+test "the bitrate grows with the picture and the frame rate, unless one was picked" {
+    let auto = Settings {}
+    assert auto.kbps_for(1920, 1080) == 20_000
+    assert auto.kbps_for(3840, 2160) == 80_000
+    assert Settings { fps: 120 }.kbps_for(1920, 1080) > 20_000 && Settings { fps: 120 }.kbps_for(1920, 1080) < 40_000
+    assert Settings { fps: 30 }.kbps_for(1920, 1080) < 20_000
+    assert Settings { bitrate_kbps: 12_000 }.kbps_for(3840, 2160) == 12_000
+    assert Settings { fps: 240 }.kbps_for(4096, 2304) <= proto.MAX_VIDEO_KBPS
 }

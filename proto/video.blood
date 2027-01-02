@@ -1,0 +1,100 @@
+/// How good the video this computer sends is: the picture's size, its frame rate and its bitrate.
+/// Picked for each screen, window and camera, and kept.
+namespace proto
+
+/// The largest picture a share sends. The first three fit it in 1920×1080, 2560×1440 or 3840×2160,
+/// either way round; Full keeps the source's own size, as far as H.264 goes.
+@derive(Copy, Eq, std.Json)
+pub enum VideoSize { P1080, P1440, P2160, Full }
+
+@derive(Copy, Eq, std.Json)
+pub struct VideoQuality {
+    pub size: VideoSize = .P1080
+    pub fps: u32 = 60
+    /// Kilobits a second; 0 picks one from the picture's size and the frame rate.
+    pub kbps: u32 = 0
+}
+
+/// The quality picked for one source, by its key (`VideoSource.key`).
+@derive(Eq, std.Json)
+pub struct SourceQuality {
+    pub source: str
+    pub quality: VideoQuality = VideoQuality {}
+}
+
+pub const MIN_VIDEO_FPS: u32 = 5
+pub const MAX_VIDEO_FPS: u32 = 240
+pub const MIN_VIDEO_KBPS: u32 = 1_000
+pub const MAX_VIDEO_KBPS: u32 = 200_000
+/// How many sources' qualities are kept; the one used longest ago goes first. Windows get a new
+/// key each time they open, so the list would otherwise only grow.
+pub const KEPT_QUALITIES: u64 = 24
+
+/// What the window offers; `relayctl` takes any frame rate and bitrate in the limits above.
+pub fn video_sizes() -> Vec<VideoSize> { [.P1080, .P1440, .P2160, .Full] }
+pub fn video_frame_rates() -> Vec<u32> { [30, 60, 120] }
+/// 0 is Auto.
+pub fn video_bitrates() -> Vec<u32> { [0, 10_000, 25_000, 50_000, 100_000] }
+
+pub fn VideoSize.text(s: VideoSize) -> str {
+    match s { .P1080 => "1080p", .P1440 => "1440p", .P2160 => "4K", .Full => "Full" }
+}
+
+/// The box the picture fits in, the long side first; (0, 0) for Full.
+pub fn VideoSize.box_size(s: VideoSize) -> (u32, u32) {
+    match s { .P1080 => (1920, 1080), .P1440 => (2560, 1440), .P2160 => (3840, 2160), .Full => (0, 0) }
+}
+
+/// "1080p", "1440", "4k", "2160p", "full", "native", as people type them.
+pub fn parse_video_size(typed: str) -> Option<VideoSize> {
+    let t = std.text.ascii_lower_str(typed)
+    if t == "1080p" || t == "1080" || t == "hd" { return .Some(.P1080) }
+    if t == "1440p" || t == "1440" || t == "2k" || t == "qhd" { return .Some(.P1440) }
+    if t == "4k" || t == "2160p" || t == "2160" || t == "uhd" { return .Some(.P2160) }
+    if t == "full" || t == "native" || t == "max" { return .Some(.Full) }
+    .None
+}
+
+/// "40 Mb/s", or "Auto" for 0.
+pub fn bitrate_text(kbps: u32) -> str {
+    if kbps == 0 { return "Auto" }
+    if kbps % 1000 == 0 { "${kbps / 1000} Mb/s" } else { "${kbps.to_f64() / 1000.0} Mb/s" }
+}
+
+/// "4K · 60 fps", and the bitrate when one was picked.
+pub fn VideoQuality.text(q: VideoQuality) -> str {
+    let out = "${q.size.text()} · ${q.fps} fps"
+    if q.kbps > 0 { "${out} · ${bitrate_text(q.kbps)}" } else { out }
+}
+
+/// "4K · 60", where there is little room.
+pub fn VideoQuality.short(q: VideoQuality) -> str { "${q.size.text()} · ${q.fps}" }
+
+/// Within the limits: a frame rate Relay can keep, and a bitrate of 0 (Auto) or one an encoder takes.
+pub fn VideoQuality.settled(q: VideoQuality) -> VideoQuality {
+    let fps = std.num.min(std.num.max(q.fps, MIN_VIDEO_FPS), MAX_VIDEO_FPS)
+    let kbps = if q.kbps == 0 { 0 } else { std.num.min(std.num.max(q.kbps, MIN_VIDEO_KBPS), MAX_VIDEO_KBPS) }
+    VideoQuality { size: q.size, fps, kbps }
+}
+
+/// "screen" of "screen:0:1": what kind of source a key is.
+priv fn source_kind(key: str) -> str {
+    for i in 0..key.len() { if key.byte(i) == 0x3a { return key[0..i].clone() } }
+    key.clone()
+}
+
+/// The quality for `source`: the one picked for it, or else the one picked last for a source of its
+/// kind (a window opened again has a new key), or else 1080p at 60 fps.
+pub fn quality_for(list: [SourceQuality], source: str) -> VideoQuality {
+    for q in list { if q.source == source { return q.quality } }
+    let kind = source_kind(source)
+    for q in list { if source_kind(q.source) == kind { return q.quality } }
+    VideoQuality {}
+}
+
+/// Keeps `q` for `source`, first in the list, which holds at most `KEPT_QUALITIES`.
+pub fn remember_quality(mut list: Vec<SourceQuality>, source: str, q: VideoQuality) {
+    list.retain { x => x.source != source }
+    let _ = try list.insert(0, SourceQuality { source: source.clone(), quality: q })
+    while list.len() > KEPT_QUALITIES { let _ = try list.pop() }
+}

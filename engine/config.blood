@@ -27,6 +27,8 @@ pub struct Config {
     pub virtual_devices: Option<Vec<proto.VirtualDevice>> = .None
     /// The user's own effect presets.
     pub presets: Vec<proto.Preset> = []
+    /// How good the video of each screen, window and camera is, the one used last first.
+    pub video_quality: Vec<proto.SourceQuality> = []
 }
 
 pub fn config_file(data: str) -> str { std.path.join(data, "config.json") }

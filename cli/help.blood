@@ -100,7 +100,10 @@ priv const NETWORK: str = "Other computers (Relay on the same network):
   relayctl network fix-firewall       asks Windows to let Relay through (someone must allow it)
 Video:
   relayctl video                      screens, windows and cameras, and what is sent and received
-  relayctl video send <source> <device> [--audio]     relayctl video stop <id>
+  relayctl video send <source> <device> [--audio] [--size S] [--fps N] [--mbps N|auto]
+  relayctl video stop <id>
+  relayctl video quality <source> [1080p|1440p|4k|full] [--fps N] [--mbps N|auto]
+                                      what a source is sent at, kept for it; a running video changes at once
   relayctl video watch <device> <stream>              relayctl video camera <device> <stream> on|off
 "
 

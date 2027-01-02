@@ -19,7 +19,7 @@ pub fn main() -> u8 {
 pub struct Args { pub words: Vec<str> = [], pub options: Vec<(str, str)> = [] }
 
 /// Options that take a value; others are switches.
-priv fn valued(w: str) -> bool { w == "--seconds" || w == "--name" || w == "--to" }
+priv fn valued(w: str) -> bool { w == "--seconds" || w == "--name" || w == "--to" || w == "--size" || w == "--fps" || w == "--mbps" }
 
 pub fn Args.parse(raw: [str]) -> Args {
     let a = Args {}

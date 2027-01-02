@@ -257,8 +257,11 @@ pub fn menu_items(s: State, kind: MenuKind) -> Vec<Item> {
             let what = match src.kind { .Screen => "Screen", .Window => "Window", .Camera => "Camera" }
             // Screens and windows are sent with their sound; cameras without.
             let command = proto.Command.StartVideo { source: src.key.clone(), peer: peer.clone(), with_audio: src.kind != .Camera }
-            items.push(Item { label: "${what}: ${src.name}", msg: .Cmd { command } })
+            let q = proto.quality_for(s.engine.video.qualities, src.key)
+            // Only what differs from the usual.
+            items.push(Item { label: "${what}: ${src.name}", detail: if q == (proto.VideoQuality {}) { "" } else { q.short() }, msg: .Cmd { command } })
         }
+        .VideoQuality { id } => for x in s.engine.video.sending { if x.id == id { quality_items(mut items, x) } }
         .Channels { strip } => if multichannel(s, strip) is .Some(d) {
             let now = if s.strip_at(strip) is .Some(i) { s.engine.mixer.strips[i].channels } else { proto.Channels {} }
             items.push(heading("Pairs"))
@@ -272,6 +275,30 @@ pub fn menu_items(s: State, kind: MenuKind) -> Vec<Item> {
         .Apps { .. } => {}
     }
     items
+}
+
+priv fn set_quality(source: str, q: proto.VideoQuality) -> Msg { .Cmd { command: .SetVideoQuality { source: source.clone(), quality: q } } }
+
+/// The size, frame rate and bitrate a video can be sent at, the one it has marked.
+priv fn quality_items(mut items: Vec<Item>, x: proto.VideoSend) {
+    let q = x.quality
+    items.push(heading("Size"))
+    for z in proto.video_sizes() {
+        let tip = if z == .Full { "As large as the source, up to 4096 wide" } else { "Fits in ${z.box_size().0}×${z.box_size().1}" }
+        items.push(Item { label: z.text(), tip, on: q.size == z, msg: set_quality(x.source, proto.VideoQuality { size: z, ..q }) })
+    }
+    items.push(heading("Frame rate"))
+    let rates = proto.video_frame_rates()
+    if !rates.contains(q.fps) { rates.push(q.fps) }
+    for f in rates { items.push(Item { label: "${f} fps", on: q.fps == f, msg: set_quality(x.source, proto.VideoQuality { fps: f, ..q }) }) }
+    items.push(heading("Bitrate"))
+    let rates = proto.video_bitrates()
+    if !rates.contains(q.kbps) { rates.push(q.kbps) }
+    for k in rates {
+        let detail = if k == 0 && x.kbps > 0.0 { "now ${fixed(x.kbps / 1000.0, 0)} Mb/s" } else { "" }
+        let tip = if k == 0 { "Picked from the size and the frame rate" } else { "" }
+        items.push(Item { label: proto.bitrate_text(k), detail, tip, on: q.kbps == k, msg: set_quality(x.source, proto.VideoQuality { kbps: k, ..q }) })
+    }
 }
 
 /// The device strip `id` records, when it has more than two channels to pick from.

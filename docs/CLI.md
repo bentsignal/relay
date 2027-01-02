@@ -215,8 +215,9 @@ relayctl network share <device> [on|off] # this computer's sound there, and its 
 relayctl network fix-firewall            # asks Windows to let Relay through (someone must allow it)
 
 relayctl video                           # screens, windows and cameras; what is sent and received
-relayctl video send <source> <device> [--audio]
+relayctl video send <source> <device> [--audio] [--size S] [--fps N] [--mbps N|auto]
 relayctl video stop <id>
+relayctl video quality <source> [1080p|1440p|4k|full] [--fps N] [--mbps N|auto]
 relayctl video watch <device> <stream>   # opens the viewer of a stream
 relayctl video camera <device> <stream> on|off   # whether it is the Relay Camera
 ```
@@ -225,6 +226,12 @@ relayctl video camera <device> <stream> on|off   # whether it is the Relay Camer
 computer and plays what it sends on the output this computer's sound is heard on. Doing it on both computers
 lets headphones on either one hear both. Sound that came from a computer is never sent back to it. `off` (or
 `network unshare`) stops sending and mutes what that computer sends.
+
+`video quality` says what a screen, window or camera is sent at, or changes it: the size it fits in (`full` is
+the source's own size, up to what H.264 takes, about 4096×2304), the frame rate, and the bitrate in Mb/s
+(`auto` picks one from the size and frame rate: about 20 Mb/s for 1080p at 60 fps, 80 for 4K). It is kept for
+that source, a window opened later takes the last window's, and a video of it that is running changes at once.
+The same options on `video send` set it first. New settings the computer can't encode are undone, with a notice.
 
 Sending a screen needs the two computers connected. The newest stream that is opened becomes the Relay Camera
 by itself; `video camera` changes that.

@@ -30,14 +30,50 @@ pub struct Capture {
     pub frames: Atomic<u64> = Atomic.new(0)
     pub dropped: Atomic<u64> = Atomic.new(0)
     priv text: std.sync.Mutex<CaptureText> = std.sync.Mutex.new(CaptureText {})
+    /// New settings to start over with, set by `Capture.change`.
+    priv wanted: std.sync.Mutex<Option<Settings>> = std.sync.Mutex.new(.None)
+    priv restart: Atomic<bool> = Atomic.new(false)
+    /// New settings didn't start, so the capture went back to the ones before.
+    priv fell_back: Atomic<bool> = Atomic.new(false)
+    /// The next frame's number, kept across restarts so the receiver never sees it go back.
+    priv seq: Atomic<u32> = Atomic.new(0)
 }
 
 pub fn Capture.new() -> Capture { Capture {} }
 
 pub fn Capture.close(move c: Capture) {
-    let Capture { text, .. } = move c
+    let Capture { text, wanted, .. } = move c
     let _ = text.into_inner()
+    let _ = wanted.into_inner()
 }
+
+/// Has the capture start over with `s`, soon, as the same stream.
+pub fn Capture.change(c: Capture, s: Settings) {
+    c.wanted.with { mut w => w = .Some(s) }
+    c.restart.store(true, .Release)
+}
+/// Whether the capture should stop or start over: what its loops run until.
+pub fn Capture.breaking(c: Capture) -> bool { c.stop_flag.load(.Relaxed) || c.restart.load(.Acquire) }
+/// The settings to run with next: new ones from `change`, or `now`. New ones start as a capture
+/// does, so that if they fail it can go back (`Capture.fall_back`).
+pub fn Capture.settings(c: Capture, now: Settings) -> Settings {
+    if !c.restart.swap(false, .Acquire) { return now }
+    c.key.store(true, .Relaxed)
+    let taken: Option<Settings> = c.wanted.with { mut w => std.mem.take(mut w) }
+    let next = match taken { .Some(s) => s, .None => now }
+    if next != now { c.state.store(STARTING, .Release) }
+    next
+}
+/// After a run failed with `settings`: whether to go back to `good`, as when new settings didn't start.
+pub fn Capture.fall_back(c: Capture, settings: Settings, good: Settings) -> bool {
+    if c.state() != STARTING || settings == good { return false }
+    c.fell_back.store(true, .Relaxed)
+    true
+}
+/// Whether the capture went back to its settings before, since this was last asked.
+pub fn Capture.took_fall_back(c: Capture) -> bool { c.fell_back.swap(false, .Relaxed) }
+/// Numbers the next frame.
+pub fn Capture.next_seq(c: Capture) -> u32 { c.seq.fetch_add(1, .Relaxed) }
 
 /// Asks the encoder for an IDR frame as soon as possible.
 pub fn Capture.request_keyframe(c: Capture) { c.key.store(true, .Relaxed) }
@@ -81,7 +117,11 @@ pub fn capture(source: str, settings: Settings, c: Capture, out: std.sync.Channe
     let high = win.Api.priority_class_of(win.Api.current_process()) == 0x80
     let _ = win.Api.thread_priority(win.Api.current_thread(), if high { -2 } else { 2 })
     let key = parse_source(source)
+    let settings = settings
+    let good = settings
     while !c.stopping() && !out.is_closed() {
+        let next = c.settings(settings)
+        if next != settings { good = settings; settings = next }
         let r = try {
             match key {
                 .Screen { adapter, output } => run_screen(adapter, output, settings, c, out)?
@@ -93,6 +133,7 @@ pub fn capture(source: str, settings: Settings, c: Capture, out: std.sync.Channe
         } catch { win.Error { what, hr } => .Some(win.Error { what, hr }) }
         if move r is .Some(e) {
             c.set_error(e.text())
+            if c.fall_back(settings, good) { settings = good; continue }
             let gone = key is .Window { .. } && e.hr == WINDOW_GONE
             if c.state() == STARTING || gone || key is .Unknown {
                 c.state.store(FAILED, .Release)
@@ -148,7 +189,8 @@ pub struct Pipe {
     pub next: u64 = 0
     /// The surface waiting for the encoder, and its capture time.
     pub pending: Option<(u64, i64)> = .None
-    pub seq: u32 = 0
+    /// Frames the encoder has finished.
+    pub made: u64 = 0
     pub width: u32
     pub height: u32
     priv outs: Vec<Packet> = []
@@ -158,7 +200,7 @@ pub struct Pipe {
 }
 
 pub fn Pipe.open(gpu: win.Gpu, w: u32, h: u32, settings: Settings, c: Capture) -> Pipe needs { Os, std.Unsafe } fails { win.Error } {
-    let enc = Encoder.open(gpu, w, h, settings.fps, settings.bitrate_kbps)?
+    let enc = Encoder.open(gpu, w, h, settings.fps, settings.kbps_for(w, h))?
     let p = Pipe { enc, width: w, height: h, window_at: win.now() }
     for _ in 0..RING {
         let t = try { Result<u64, win.Error>.Ok(new_texture(gpu, w, h, FORMAT_NV12, BIND_RENDER_TARGET, false)?) } catch { win.Error { what, hr } => .Err(win.Error { what, hr }) }
@@ -189,9 +231,9 @@ pub fn Pipe.pump(mut p: Pipe, c: Capture, out: std.sync.Channel<EncodedVideo>) n
     }
     for o in move std.mem.take(mut p.outs) {
         p.window_frames += 1
+        p.made += 1
         p.window_bytes += o.data.len()
-        let f = EncodedVideo { seq: p.seq, pts_us: (o.time_100ns / 10).to_u64(), key: o.key, width: p.width.to_u16(), height: p.height.to_u16(), data: o.data }
-        p.seq = p.seq.wrapping_add(1)
+        let f = EncodedVideo { seq: c.next_seq(), pts_us: (o.time_100ns / 10).to_u64(), key: o.key, width: p.width.to_u16(), height: p.height.to_u16(), data: o.data }
         if out.try_send(move f).is_ok() { let _ = c.frames.fetch_add(1, .Relaxed) } else { let _ = c.dropped.fetch_add(1, .Relaxed) }
     }
     let now = win.now()
@@ -227,7 +269,7 @@ priv fn run_graphics(target: win.Target, hwnd: u64, settings: Settings, c: Captu
     let next = win.now()
     let checked = next
     let result = try {
-        while !c.stopping() && !out.is_closed() {
+        while !c.breaking() && !out.is_closed() {
             next += period
             let now = win.now()
             if next < now { next = now }

@@ -313,6 +313,8 @@ pub struct VideoSend {
     pub fps: f32 = 0.0
     pub kbps: f32 = 0.0
     pub encoder: str = ""
+    /// What was picked for its source (`Command.SetVideoQuality`).
+    pub quality: VideoQuality = VideoQuality {}
 }
 
 @derive(Eq, std.Json)
@@ -335,6 +337,8 @@ pub struct Video {
     pub sending: Vec<VideoSend> = []
     pub receiving: Vec<VideoReceive> = []
     pub camera_supported: bool = false
+    /// The quality picked for each source, the one used last first.
+    pub qualities: Vec<SourceQuality> = []
 }
 
 // ------------------------------------------------------------------ Updates
@@ -627,6 +631,9 @@ pub enum Command {
     /// Brings this computer and every connected, paired device to the same Relay: the newest release, or
     /// the newest of the build to try this one runs. The others restart first, this one last.
     UpdateAll
+    /// How good the video of a screen, window or camera is, kept for it. A share of it that is running
+    /// changes at once.
+    SetVideoQuality { source: str, quality: VideoQuality }
 }
 
 /// What the window sends.

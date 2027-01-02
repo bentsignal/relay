@@ -199,3 +199,21 @@ test "a picture's window size comes from RELAY_DEMO_SIZE, and anything else open
         assert s.w == 1120.0 && s.h == 700.0
     }
 }
+
+test "a video being sent offers its size, frame rate and bitrate, and sources show what they are sent at" {
+    let s = State {}
+    let q = proto.VideoQuality { size: .P2160, fps: 120 }
+    s.take_state(proto.EngineState { video: proto.Video {
+        sources: [proto.VideoSource { key: "screen:1", name: "Screen", kind: .Screen }, proto.VideoSource { key: "camera:c", name: "Camera", kind: .Camera }]
+        sending: [proto.VideoSend { id: 7, source: "screen:1", peer: "ab", quality: q, kbps: 95_000.0 }]
+        qualities: [proto.SourceQuality { source: "screen:1", quality: q }]
+    } })
+    let items = menu_items(s, .VideoQuality { id: 7 })
+    assert items.any({ it => it.on && it.label == "4K" }) && items.any({ it => it.on && it.label == "120 fps" })
+    assert items.any({ it => it.on && it.label == "Auto" && it.detail == "now 95 Mb/s" })
+    let full = proto.VideoQuality { size: .Full, fps: 120 }
+    assert items.any({ it => it.label == "Full" && match it.msg { .Cmd { command: .SetVideoQuality { source, quality } } => source == "screen:1" && quality == full, _ => false } })
+    let share = menu_items(s, .ShareVideo { peer: "ab" })
+    assert share.any({ it => it.label == "Screen: Screen" && it.detail == "4K · 120" })
+    assert share.any({ it => it.label == "Camera: Camera" && it.detail.is_empty() })
+}

@@ -107,7 +107,7 @@ priv fn run_camera(link: str, settings: Settings, c: Capture, out: std.sync.Chan
     let pipe = Pipe.open(gpu, dw, dh, settings, c)?
     let pacer = Pacer.open()
     let result = try {
-        while !c.stopping() && !out.is_closed() {
+        while !c.breaking() && !out.is_closed() {
             // Waits for the camera's next picture.
             for i in 0..4u64 { win.wr64(v, i * 8, 0) }
             win.ok(win.Call.i6(win.method(reader, IMFSourceReader_ReadSample), reader, stream, 0, v, v + 8, v + 16, v + 24), "read a camera picture")?
@@ -120,9 +120,9 @@ priv fn run_camera(link: str, settings: Settings, c: Capture, out: std.sync.Chan
                 // The encoder finishes a frame within a few milliseconds; send it before the next.
                 let waited: i64 = 0
                 while waited < 200_000 {
-                    let before = pipe.seq
+                    let before = pipe.made
                     pipe.pump(c, out)?
-                    if pipe.pending.is_none() && pipe.seq != before { break }
+                    if pipe.pending.is_none() && pipe.made != before { break }
                     pacer.sleep(5000)
                     waited += 5000
                 }

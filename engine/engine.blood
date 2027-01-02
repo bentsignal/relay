@@ -619,6 +619,7 @@ pub fn Engine.handle(mut e: Engine, cmd: proto.Command) needs { video.Os, win.Op
         }
         .StartVideo { source, peer, with_audio } => e.start_video(source, peer, with_audio)
         .StopVideo { id } => e.stop_video(id)
+        .SetVideoQuality { source, quality } => e.set_video_quality(source, quality)
         .WatchVideo { peer, stream } => {
             let name = ""
             for p in e.network.peers {

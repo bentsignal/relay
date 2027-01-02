@@ -13,6 +13,41 @@ priv fn stream_number(typed: str) -> u32 fails { Failed } {
     n.to_u32()
 }
 
+/// `now` with what `a` asks for: a size as the word at `at` or `--size`, `--fps` and `--mbps` (or
+/// `auto`). `.None` when it asks for nothing.
+pub fn quality_from(a: Args, now: proto.VideoQuality, at: u64) -> Option<proto.VideoQuality> fails { Failed } {
+    let q = now
+    let asked = false
+    let typed = if a.word(at).is_empty() { a.option("--size") ?? "" } else { a.word(at) }
+    if !typed.is_empty() {
+        let .Some(z) = proto.parse_video_size(typed) else { fail Failed { why: "Say the size as 1080p, 1440p, 4k or full, not \"${typed}\".", code: 2 } }
+        q.size = z
+        asked = true
+    }
+    if a.option("--fps") is .Some(f) {
+        let n = number_in(f) ?? 0
+        if n < proto.MIN_VIDEO_FPS.to_u64() || n > proto.MAX_VIDEO_FPS.to_u64() { fail Failed { why: "Say a frame rate from ${proto.MIN_VIDEO_FPS} to ${proto.MAX_VIDEO_FPS}, not \"${f}\".", code: 2 } }
+        q.fps = n.to_u32()
+        asked = true
+    }
+    if a.option("--mbps") is .Some(m) {
+        if std.text.ascii_lower_str(m) == "auto" { q.kbps = 0 } else {
+            let n = number_in(m) ?? 0
+            let most = (proto.MAX_VIDEO_KBPS / 1000).to_u64()
+            if n < 1 || n > most { fail Failed { why: "Say the bitrate in Mb/s, from 1 to ${most}, or auto, not \"${m}\".", code: 2 } }
+            q.kbps = (n * 1000).to_u32()
+        }
+        asked = true
+    }
+    if asked { .Some(q) } else { .None }
+}
+
+/// Keeps `q` for `src`, and waits until the engine has it.
+priv fn set_quality(mut s: Session, src: proto.VideoSource, q: proto.VideoQuality) needs { std.sys.Net, std.sys.Clock } fails { Failed } {
+    let key = src.key.clone()
+    s.change(.SetVideoQuality { source: key.clone(), quality: q }, "the quality changed", { n => proto.quality_for(n.video.qualities, key) == q })?
+}
+
 pub fn video(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { Failed } {
     let what = std.text.ascii_lower_str(a.word(1))
     let e = s.state
@@ -24,9 +59,27 @@ pub fn video(a: Args, mut s: Session) needs { std.sys.Net, std.sys.Clock, std.sy
         let p = find_peer(e, need_word(a, 3, "to which device")?)?
         let with_audio = a.has("--audio")
         let before = sending(e)
+        let wanted = quality_from(a, proto.quality_for(e.video.qualities, src.key), 99)?
+        if wanted is .Some(q) { set_quality(mut s, src, q.settled())? }
         s.change(.StartVideo { source: src.key.clone(), peer: p.id.clone(), with_audio }, "the video started", { n => sending(n).any({ id => !before.contains(id) }) })?
         let id = sending(s.state).find({ id => !before.contains(id) }) ?? 0
-        out_line("Sending \"${src.name}\" to \"${p.name}\" as video ${id}. Stop it with relayctl video stop ${id}.")
+        let q = proto.quality_for(s.state.video.qualities, src.key)
+        out_line("Sending \"${src.name}\" to \"${p.name}\" as video ${id}, at ${q.text()}. Stop it with relayctl video stop ${id}.")
+        return
+    }
+    if what == "quality" {
+        let keys: Vec<str> = [v.key.clone() for v in e.video.sources]
+        let names: Vec<str> = [v.name.clone() for v in e.video.sources]
+        let src = e.video.sources[pick(need_word(a, 2, "which screen, window or camera")?, [], keys, names, "video source")?].clone()
+        let now = proto.quality_for(e.video.qualities, src.key)
+        match quality_from(a, now, 3)? {
+            .Some(q) => {
+                let q = q.settled()
+                if q != now { set_quality(mut s, src, q)? }
+                out_line("\"${src.name}\" is sent at ${q.text()}${if q.kbps == 0 { ", bitrate Auto" } else { "" }}.")
+            }
+            .None => out_line("\"${src.name}\" is sent at ${now.text()}${if now.kbps == 0 { ", bitrate Auto" } else { "" }}.")
+        }
         return
     }
     if what == "stop" {

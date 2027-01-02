@@ -22,13 +22,37 @@ pub struct EncodedVideo {
     pub data: Vec<u8> = []
 }
 
-/// How a capture encodes.
+/// How a capture encodes. The picture fits in `max_width` by `max_height`, either way round.
 @derive(Copy, Eq)
 pub struct Settings {
     pub fps: u32 = 60
-    pub bitrate_kbps: u32 = 20_000
+    /// 0 picks one from the picture's size and the frame rate (`Settings.kbps_for`).
+    pub bitrate_kbps: u32 = 0
     pub max_width: u32 = 1920
     pub max_height: u32 = 1080
+}
+
+/// The largest picture H.264 level 5.2 holds, in 16×16 blocks, and the widest side hardware
+/// encoders take.
+pub const MOST_BLOCKS: u64 = 36_864
+pub const MOST_SIDE: u32 = 4096
+
+/// What a capture does for the quality the user picked.
+pub fn settings_of(q: proto.VideoQuality) -> Settings {
+    let q = q.settled()
+    let (w, h) = q.size.box_size()
+    let (w, h) = if w == 0 { (MOST_SIDE, MOST_SIDE) } else { (w, h) }
+    Settings { fps: q.fps, bitrate_kbps: q.kbps, max_width: w, max_height: h }
+}
+
+/// The bitrate for a `w` by `h` picture: the one picked, or about 20 Mb/s for 1080p at 60 fps,
+/// growing with the size and, more slowly, with the frame rate.
+pub fn Settings.kbps_for(s: Settings, w: u32, h: u32) -> u32 {
+    if s.bitrate_kbps > 0 { return s.bitrate_kbps }
+    let rate = std.f64.sqrt(std.num.max(s.fps, 1).to_f64() * 60.0)
+    let kbps = w.to_f64() * h.to_f64() * rate * 0.16 / 1000.0
+    let rounded = ((kbps / 1000.0 + 0.5).to_u32()) * 1000
+    std.num.min(std.num.max(rounded, proto.MIN_VIDEO_KBPS), proto.MAX_VIDEO_KBPS)
 }
 
 /// A running capture, as the window shows it.
@@ -55,15 +79,28 @@ pub struct ViewerStats {
     pub decoder_hw: bool = false
 }
 
-/// The largest even size of `w` by `h` that fits in `max_w` by `max_h`, never larger.
+/// The largest even size of `w` by `h` that fits in `max_w` by `max_h` turned the way the picture
+/// is, and that H.264 can encode; never larger.
 pub fn fit(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     let sw = std.num.max(w, 1).to_u64()
     let sh = std.num.max(h, 1).to_u64()
-    // Scale = min(max_w / w, max_h / h, 1), in integers.
+    // A tall picture fits in the box stood on end.
+    let long = std.num.min(std.num.max(max_w, max_h), MOST_SIDE).to_u64()
+    let short = std.num.min(std.num.min(max_w, max_h), MOST_SIDE).to_u64()
+    let (bw, bh) = if sh > sw { (short, long) } else { (long, short) }
+    // Scale = min(bw / w, bh / h, 1), in integers.
     let ow = sw
     let oh = sh
-    if ow > max_w.to_u64() { oh = oh * max_w.to_u64() / ow; ow = max_w.to_u64() }
-    if oh > max_h.to_u64() { ow = ow * max_h.to_u64() / oh; oh = max_h.to_u64() }
+    if ow > bw { oh = oh * bw / ow; ow = bw }
+    if oh > bh { ow = ow * bh / oh; oh = bh }
+    // Then to as many blocks as H.264 holds.
+    let blocks = (ow + 15) / 16 * ((oh + 15) / 16)
+    if blocks > MOST_BLOCKS {
+        let k = std.f64.sqrt(MOST_BLOCKS.to_f64() / blocks.to_f64())
+        ow = (ow.to_f64() * k).to_u64()
+        oh = (oh.to_f64() * k).to_u64()
+        while (ow + 15) / 16 * ((oh + 15) / 16) > MOST_BLOCKS { ow -= 16; oh = oh * ow / (ow + 16) }
+    }
     let ew = std.num.max(ow.to_u32() & 0xffff_fffe, 2)
     let eh = std.num.max(oh.to_u32() & 0xffff_fffe, 2)
     (ew, eh)

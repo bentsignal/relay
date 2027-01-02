@@ -18,7 +18,7 @@ pub fn Target.id(t: Target) -> u32 { match t { .Strip { id } | .Bus { id } => id
 @derive(Copy, Eq) pub enum FxSwitch { Eq, Denoise, Gate, Compressor, Limiter, Pitch, Distortion, Reverb }
 
 /// `AddTo` is a group's `+`; `Apps` the programs playing on what a strip records.
-@derive(Eq) pub enum MenuKind { StripSource { id: u32 }, BusSink { id: u32 }, AddTo { group: Group }, ShareVideo { peer: str }, Apps { strip: u32 }, Channels { strip: u32 } }
+@derive(Eq) pub enum MenuKind { StripSource { id: u32 }, BusSink { id: u32 }, AddTo { group: Group }, ShareVideo { peer: str }, Apps { strip: u32 }, Channels { strip: u32 }, VideoQuality { id: u32 } }
 
 /// A menu, open below the point `x`, `y`.
 pub struct Menu { pub kind: MenuKind, pub x: f32, pub y: f32 }

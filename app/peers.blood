@@ -242,6 +242,23 @@ priv fn video_menu(mut v: ui.View<Msg>, a: Action, peer: str, t: Theme) {
     })
 }
 
+/// "4K · 60" with a chevron: what a video is sent at, and the menu to change it.
+priv fn quality_menu(mut v: ui.View<Msg>, x: proto.VideoSend, t: Theme) {
+    let label = x.quality.short()
+    let w = v.measure_text(label, font(T_SMALL, ui.FACE_MEDIUM)) + 34.0
+    let id = x.id
+    v.row("quality", ui.Box { w: .Fixed(w), h: .Fixed(CHIP_H), align: .Center, justify: .Center, gap: 5.0, style: v.style(ui.Style { radius: 6.0, ..opener_style(t) }) }) { mut v =>
+        say(mut v, "text", label, T_SMALL, ui.FACE_MEDIUM, t.muted)
+        icon(mut v, "more", .Down, 9.0, t.faint)
+    }
+    v.on_input({ move e =>
+        match e.kind {
+            .Down { .. } => .Send(.OpenMenu { kind: .VideoQuality { id }, x: e.rect.x, y: e.rect.y + e.rect.h + 4.0 })
+            _ => .Pass
+        }
+    })
+}
+
 /// Which way sound goes between this computer and `p`, or nothing when it goes neither way.
 pub fn sound_text(m: proto.MixerConfig, p: proto.Peer) -> str {
     let sending = proto.shares_sound(m, p.id)
@@ -284,7 +301,10 @@ priv fn media(s: State, p: proto.Peer, mut v: ui.View<Msg>) {
             let what = "Video"
             for src in video.sources { if src.key == x.source { what = src.name.clone() } }
             v.col_at("out", i, ui.Box {}) { mut v =>
-                media_line(mut v, "line", .Computer, sending_short(x, what), if x.status is .Error { .. } { t.bad } else { t.muted }, t) { mut v => }
+                media_line(mut v, "line", .Computer, sending_short(x, what), if x.status is .Error { .. } { t.bad } else { t.muted }, t) { mut v =>
+                    quality_menu(mut v, x, t)
+                    hover_tip(mut v, "How good the video is: its size, frame rate and bitrate")
+                }
             }
             hover_tip(mut v, sending_text(x, what))
         }

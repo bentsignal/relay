@@ -177,7 +177,7 @@ pub fn video_lines(e: proto.EngineState) -> Vec<str> {
     out.push("Video sources:")
     for s in v.sources { out.push("  ${s.key}  \"${s.name}\"") }
     out.push("Sending:")
-    for s in v.sending { out.push("  ${s.id}  ${s.source} to ${peer_name(e, s.peer)}${if s.with_audio { " with sound" } else { "" }}, ${s.width}x${s.height} ${fixed1(s.fps)} fps, ${status_text(s.status)}") }
+    for s in v.sending { out.push("  ${s.id}  ${s.source} to ${peer_name(e, s.peer)}${if s.with_audio { " with sound" } else { "" }}, at ${s.quality.text()}: ${s.width}x${s.height} ${fixed1(s.fps)} fps ${fixed1(s.kbps / 1000.0)} Mb/s, ${status_text(s.status)}") }
     if v.sending.is_empty() { out.push("  nothing") }
     out.push("Receiving:")
     for r in v.receiving { out.push("  ${peer_name(e, r.peer)} stream ${r.stream} \"${r.name}\", ${r.width}x${r.height} ${fixed1(r.fps)} fps${if r.as_camera { ", as Relay Camera" } else { "" }}") }

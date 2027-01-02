@@ -15,6 +15,20 @@ pub struct SendCtl {
     pub frames: std.sync.Channel<video.EncodedVideo>
     /// Set once the network stream has ended, as when the capture failed.
     pub ended: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    /// The quality it sends at, and the one before it changed (`pack_quality`).
+    pub quality: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    pub before: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+}
+
+/// A quality in one word, for the atomics above.
+pub fn pack_quality(q: proto.VideoQuality) -> u64 {
+    let size: u64 = match q.size { .P1080 => 0, .P1440 => 1, .P2160 => 2, .Full => 3 }
+    size | (q.fps.to_u64() & 0xffff) << 8 | q.kbps.to_u64() << 32
+}
+
+pub fn unpack_quality(w: u64) -> proto.VideoQuality {
+    let size: proto.VideoSize = match w & 0xff { 1 => .P1440, 2 => .P2160, 3 => .Full, _ => .P1080 }
+    proto.VideoQuality { size, fps: ((w >> 8) & 0xffff).to_u32(), kbps: (w >> 32).to_u32() }
 }
 
 pub struct ViewCtl {
@@ -113,9 +127,14 @@ pub fn Engine.start_video(mut e: Engine, source: str, peer: str, with_audio: boo
     e.next_video_stream += 1
     let name = ""
     for s in e.video.sources { if s.key == source { name = s.name.clone() } }
+    let quality = proto.quality_for(e.cfg.video_quality, source)
+    // Used last, so a window opened next takes it.
+    proto.remember_quality(mut e.cfg.video_quality, source, quality)
+    e.save_due = true
     let ctl = new_send()
+    std.sync.Shared.with(ctl) { c => { c.quality.store(pack_quality(quality), .Relaxed); c.before.store(pack_quality(quality), .Relaxed) } }
     e.net_send(.SendVideo { peer: peer.clone(), stream: id, name, ctl: ctl.share() })
-    match move e.video_jobs.send(.Capture { ctl: ctl.share(), key: source.clone(), settings: video.Settings {} }) {
+    match move e.video_jobs.send(.Capture { ctl: ctl.share(), key: source.clone(), settings: video.settings_of(quality) }) {
         .Ok(()) => {}
         .Err(err) => {
             let job = match move err { .Full { item } => item, .Closed { item } => item }
@@ -137,6 +156,25 @@ pub fn Engine.start_video(mut e: Engine, source: str, peer: str, with_audio: boo
         }
     }
     e.dirty = true
+}
+
+/// Keeps `quality` for `source`, and has every share of it change to it.
+pub fn Engine.set_video_quality(mut e: Engine, source: str, quality: proto.VideoQuality) {
+    let q = quality.settled()
+    proto.remember_quality(mut e.cfg.video_quality, source, q)
+    for s in e.sending.view_linear() {
+        if s.source != source { continue }
+        std.sync.Shared.with(s.ctl) { c =>
+            let now = c.quality.load(.Relaxed)
+            if now != pack_quality(q) {
+                c.before.store(now, .Relaxed)
+                c.quality.store(pack_quality(q), .Relaxed)
+                c.capture.change(video.settings_of(q))
+            }
+        }
+    }
+    e.dirty = true
+    e.save_due = true
 }
 
 pub fn Engine.stop_video(mut e: Engine, id: u32) needs { video.Os } {
@@ -219,6 +257,24 @@ pub fn Engine.tick_video(mut e: Engine, now: u64) needs { video.Os, std.Unsafe }
         if end { failed.push((s.peer.clone(), s.id)) }
     }
     for (peer, stream) in failed { e.net_send(.StopVideo { peer: peer.clone(), stream }) }
+    // New settings that didn't start: the capture went back to the ones before.
+    let back: Vec<(str, proto.VideoQuality, proto.VideoQuality)> = []
+    for s in e.sending.view_linear() {
+        let gone = std.sync.Shared.with(s.ctl) { c =>
+            if !c.capture.took_fall_back() { Option<(proto.VideoQuality, proto.VideoQuality)>.None } else {
+                let (wanted, kept) = (c.quality.load(.Relaxed), c.before.load(.Relaxed))
+                c.quality.store(kept, .Relaxed)
+                Option<(proto.VideoQuality, proto.VideoQuality)>.Some((unpack_quality(wanted), unpack_quality(kept)))
+            }
+        }
+        if gone is .Some((wanted, kept)) { back.push((s.source.clone(), wanted, kept)) }
+    }
+    for (source, wanted, kept) in back {
+        proto.remember_quality(mut e.cfg.video_quality, source, kept)
+        e.save_due = true
+        e.dirty = true
+        e.notice("This computer couldn't send video at ${wanted.text()}, so it stays at ${kept.text()}", true)
+    }
     if e.windows > 0 && now >= e.next_sources {
         e.next_sources = now + 5_000_000_000
         let sources = video.sources()
@@ -251,7 +307,7 @@ pub fn Engine.end_video(mut e: Engine) needs { video.Os } {
 
 /// What the window shows of video.
 pub fn Engine.video_state(e: Engine) -> proto.Video {
-    let v = proto.Video { sources: e.video.sources.clone(), camera_supported: e.camera_ok }
+    let v = proto.Video { sources: e.video.sources.clone(), camera_supported: e.camera_ok, qualities: e.cfg.video_quality.clone() }
     for s in e.sending.view_linear() {
         let (st, state, error, encoder) = std.sync.Shared.with(s.ctl) { c => (c.capture.stats(), c.capture.state(), c.capture.error(), c.capture.encoder()) }
         let live = false
@@ -261,6 +317,7 @@ pub fn Engine.video_state(e: Engine) -> proto.Video {
             id: s.id, source: s.source.clone(), peer: s.peer.clone(), with_audio: s.with_audio, status
             width: st.width, height: st.height, fps: st.fps, kbps: st.kbps
             encoder: if encoder.is_empty() { if st.encoder_hw { "Hardware H.264" } else { "H.264" } } else { encoder }
+            quality: std.sync.Shared.with(s.ctl, { c => unpack_quality(c.quality.load(.Relaxed)) })
         })
     }
     for r in e.receiving.view_linear() {
