@@ -13,6 +13,8 @@ pub struct SendCtl {
     pub capture: video.Capture
     /// Encoded frames, from the capture to the media task.
     pub frames: std.sync.Channel<video.EncodedVideo>
+    /// Set once the network stream has ended, as when the capture failed.
+    pub ended: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
 }
 
 pub struct ViewCtl {
@@ -61,7 +63,7 @@ pub fn new_view() -> std.sync.Shared<ViewCtl> needs { video.Os } {
 /// Lets go of a capture; the last one out frees it.
 pub fn release_send(move ctl: std.sync.Shared<SendCtl>) {
     std.sync.Shared.release_with(move ctl) { move c =>
-        let SendCtl { capture, frames } = c
+        let SendCtl { capture, frames, .. } = c
         capture.close()
         let rest: Vec<video.EncodedVideo> = []
         let _ = frames.drain(mut rest)
@@ -153,8 +155,8 @@ pub fn Engine.stop_video(mut e: Engine, id: u32) needs { video.Os } {
 
 priv fn Engine.end_send(mut e: Engine, move s: VideoOut) needs { video.Os } {
     let VideoOut { peer, id, ctl, .. } = s
-    std.sync.Shared.with(ctl) { c => c.capture.stop() }
-    e.net_send(.StopVideo { peer, stream: id })
+    let ended = std.sync.Shared.with(ctl) { c => { c.capture.stop(); c.ended.swap(true, .Relaxed) } }
+    if !ended { e.net_send(.StopVideo { peer, stream: id }) }
     release_send(move ctl)
 }
 
@@ -209,6 +211,14 @@ pub fn Engine.tick_video(mut e: Engine, now: u64) needs { video.Os, std.Unsafe }
         if !std.sync.Shared.with(r.ctl, { c => c.viewer.is_open() }) { closed.push((r.peer.clone(), r.stream)) }
     }
     for (peer, stream) in closed { e.drop_viewer(peer, stream) }
+    // A capture that failed ends its stream, which closes the other side's viewer; the error stays
+    // here until the user stops it.
+    let failed: Vec<(str, u32)> = []
+    for s in e.sending.view_linear() {
+        let end = std.sync.Shared.with(s.ctl) { c => c.capture.state() == video.FAILED && !c.ended.swap(true, .Relaxed) }
+        if end { failed.push((s.peer.clone(), s.id)) }
+    }
+    for (peer, stream) in failed { e.net_send(.StopVideo { peer: peer.clone(), stream }) }
     if e.windows > 0 && now >= e.next_sources {
         e.next_sources = now + 5_000_000_000
         let sources = video.sources()

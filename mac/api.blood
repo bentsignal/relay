@@ -130,7 +130,7 @@ pub shareable extern service Api {
     fn grab_failed(g: u64) -> i32 = "relay_grab_failed";
     fn grab_stop(g: u64) = "relay_grab_stop";
     fn camera_access() -> i32 = "relay_camera_access";
-    fn camera_request() = "relay_camera_request";
+    fn camera_request(wait_s: i32) -> i32 = "relay_camera_request";
     fn cameras(@ptr mut buf: [u8], size: i32) -> i32 = "relay_cameras";
     fn view_open(@ptr title: [u8], width: u32, height: u32) -> u64 = "relay_view_open";
     fn view_show(v: u64, sample: u64) -> i32 = "relay_view_show";

@@ -10,6 +10,8 @@ namespace video
 /// What the window says when macOS hasn't let Relay record the screen, or use the camera.
 pub const MAC_SCREEN_PERMISSION: str = "Allow Relay to record the screen in System Settings > Privacy & Security > Screen & System Audio Recording, then try again"
 pub const MAC_CAMERA_PERMISSION: str = "Allow Relay to use the camera in System Settings > Privacy & Security > Camera, then try again"
+/// How long to wait for the answer when macOS asks to use the camera.
+priv const MAC_ASK_S: i32 = 120
 /// SCStreamErrorUserDeclined.
 priv const MAC_DECLINED: i32 = -3801
 /// A picture that hasn't changed is sent again this often, so a viewer that joins late or lost a
@@ -82,24 +84,24 @@ priv fn mac_grab(source: MacSource, settings: Settings) -> u64 needs { Os } fail
     let status: i32 = 0
     match source {
         .Screen(id) => {
-            if mac.Api.screen_access() == 0 {
-                let _ = mac.Api.screen_request()
-                fail win.Error { what: MAC_SCREEN_PERMISSION, hr: 0 }
-            }
+            // Asks when macOS says no, but tries all the same: that answer is kept from when the
+            // engine started, so it stays no after the user allows Relay. ScreenCaptureKit asks afresh.
+            let asked = mac.Api.screen_access() == 0
+            if asked { let _ = mac.Api.screen_request() }
             let (pw, ph) = mac_display_size(id)
             if pw == 0 { fail win.Error { what: "find that screen, which is no longer connected", hr: 0x8007_048fu32 } }
             let (w, h) = fit(pw.to_u32(), ph.to_u32(), settings.max_width, settings.max_height)
             let g = mac.Api.grab_screen(id, w, h, settings.fps, mut status)
             if g == 0 {
-                if status == MAC_DECLINED { fail win.Error { what: MAC_SCREEN_PERMISSION, hr: 0 } }
+                if status == MAC_DECLINED || asked { fail win.Error { what: MAC_SCREEN_PERMISSION, hr: 0 } }
                 fail win.Error { what: "start capturing the screen", hr: status.to_u32() }
             }
             g
         }
         .Camera(uid) => {
-            let access = mac.Api.camera_access()
-            if access == 0 { mac.Api.camera_request() }
-            if access != 3 { fail win.Error { what: MAC_CAMERA_PERMISSION, hr: 0 } }
+            // Not asked yet: wait for the user's answer to macOS's question.
+            let allowed = match mac.Api.camera_access() { 0 => mac.Api.camera_request(MAC_ASK_S) == 1, 3 => true, _ => false }
+            if !allowed { fail win.Error { what: MAC_CAMERA_PERMISSION, hr: 0 } }
             let g = mac.Api.grab_camera(mac.cstr(uid).view_of(), mut status)
             if g == 0 { fail win.Error { what: "start the camera", hr: status.to_u32() } }
             g

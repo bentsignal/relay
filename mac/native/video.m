@@ -115,7 +115,17 @@ void *relay_grab_screen(uint32_t display, uint32_t width, uint32_t height, uint3
 
 // Whether this program may use the camera, as relay_mic_access says for the microphone.
 int32_t relay_camera_access(void) { return (int32_t)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo]; }
-void relay_camera_request(void) { [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL granted) { (void)granted; }]; }
+// Asks, and waits up to `wait_s` seconds for the answer: 1 when allowed.
+int32_t relay_camera_request(int32_t wait_s) {
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block atomic_int allowed = 0;
+    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL granted) {
+        atomic_store(&allowed, granted ? 1 : 0);
+        dispatch_semaphore_signal(done);
+    }];
+    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)wait_s * NSEC_PER_SEC));
+    return atomic_load(&allowed);
+}
 
 static NSArray<AVCaptureDevice *> *cameras(void) {
     NSArray *types = @[ AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureDeviceTypeExternal, AVCaptureDeviceTypeContinuityCamera ];
