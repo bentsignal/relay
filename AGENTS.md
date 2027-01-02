@@ -139,8 +139,9 @@ a build to try turns "Offer builds that are not released yet" on as well (`engin
 - A file `dev.json` with `{}` in `out/relay` makes what you build there a build to try, with its data in
   `%APPDATA%\Relay Dev`. Take it away afterwards.
 - The film that shows what Relay does is code in `tools/film`, made by `bash tools/film/make.sh OUT.mp4` with
-  [Bloodshot](https://github.com/anomalyco/bloodshot), which brings a newer Blood of its own. Its captions, times
-  and cameras are at the top of `main.blood` and in `camera`; `--build`, then `--stills` on the program tries them.
+  [Bloodshot](https://github.com/anomalyco/bloodshot), which brings a newer Blood of its own. The captions are in
+  `assets.py`, the timing and cameras in `main.blood`, and the sounds and waveforms in `effects.py`.
+  Use `--build`, then `--stills` on the program to try them.
 - Screenshots: `powershell -File tools/screenshot.ps1 -ProcId <pid> -Out shot.png` takes one of a window even
   behind others. Look at every page you changed.
 - `bash pack.sh VERSION FOLDER` packs and signs; GitHub's runners run it. On Windows it needs the codec

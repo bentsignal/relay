@@ -1,426 +1,197 @@
-/// What Relay does, in half a minute: several inputs into one microphone of its own, and sound and video
-/// between computers. Made with `bash tools/film/make.sh`.
+/// Two microphones into one OBS input, then a Mac's sound and screen on Windows.
 namespace bloodshot.relay_film
 
-/// Where each shot starts, in seconds; the last is the end.
-priv const INPUTS: f32 = 1.8
-priv const COMPUTERS: f32 = 10.2
-priv const VIDEO: f32 = 18.6
-priv const CLOSE: f32 = 23.4
-priv const END: f32 = 31.0
-/// Things that happen inside a shot.
-priv const APPS: f32 = 6.0
-priv const PHONES: f32 = 15.2
-priv const WINDOW: f32 = 19.1
-/// The end goes to black, picture and sound.
-priv const FADE: f32 = 28.9
-priv const BLACK: f32 = 30.9
-/// How long a cable takes to be laid.
-priv const LAY: f32 = 0.5
+priv const OBS: f32 = 5.0
+priv const DESK: f32 = 11.5
+priv const SHARE: f32 = 13.65
+priv const VIDEO: f32 = 18.8
+priv const CAMERA: f32 = 23.1
+priv const FADE: f32 = 28.7
+priv const END: f32 = 30.8
+priv const DIR: str = "target/relay-film"
 
 priv fn ns(s: f32) -> u64 { bloodshot.ms((s * 1000.0 + 0.5).to_u64()) }
-
-priv const MEDIUM: u8 = 16u8
-priv const DIR: str = "target/relay-film"
-priv const INK: ui.Color = ui.Color.srgb(241u8, 237u8, 232u8, 1.0)
-
-/// A caption: one line, or two with the first on top.
-priv struct Line { from: f32, to: f32, top: str = "", text: str }
-
-priv fn captions() -> [Line; 5] {
-    [
-        Line { from: INPUTS, to: APPS, top: "Relay adds a new mic called Relay Mic.", text: "It mixes your mics and instruments together." }
-        Line { from: APPS, to: COMPUTERS, top: "Any app that uses a mic can pick Relay Mic", text: "and hear everything you mixed into it." }
-        Line { from: COMPUTERS, to: PHONES, top: "Computers running Relay on your network", text: "can send each other their sound." }
-        Line { from: PHONES, to: VIDEO, text: "Hear every computer in one pair of headphones." }
-        Line { from: VIDEO, to: CLOSE, text: "They can send a screen or a camera too." }
-    ]
-}
-
-/// Words as a picture, for the things in the scene.
-@derive(Copy)
-priv struct Words { map: bloodshot.Map3D, aspect: f32 }
-
-priv fn words(mut g: bloodshot.Geometry3D, text: str) -> Words needs { bloodshot.TextHost } fails { bloodshot.Error } {
-    let w = bloodshot.exact_advance(text, 96.0, MEDIUM) + 24.0
-    let img = bloodshot.rasterize_text(w.to_u32(), 128u32, text, bloodshot.TextRasterOptions {
-        size_px: 96.0, face: MEDIUM, x_px: 12.0, y_px: 4.0
-        color: bloodshot.Rgba2D { r: 1.0, g: 1.0, b: 1.0 }, background: bloodshot.Rgba2D {}
-    })?
-    let map = img.upload_linear(mut g)?
-    Words { map: map.clamp(), aspect: w / 128.0 }
-}
-
-@derive(Copy)
-priv struct Pictures {
-    mixer: bloodshot.Map3D, cap: bloodshot.Map3D, labels: bloodshot.Map3D
-    far: bloodshot.Map3D, near: bloodshot.Map3D, timeline: bloodshot.Map3D
+priv fn smooth(t: f32, a: f32, b: f32) -> f32 {
+    let u = ui.clamp01((t - a) / (b - a))
+    u * u * (3.0 - 2.0 * u)
 }
 
 @derive(Copy)
 pub struct Look { pub eye: bloodshot.V3, pub aim: bloodshot.V3 }
 
+@derive(Copy)
+priv struct Pictures {
+    far: bloodshot.Map3D, train: bloodshot.Map3D, mask: bloodshot.Map3D, near: bloodshot.Map3D
+    arrow: bloodshot.Map3D, arrow_mask: bloodshot.Map3D
+    desktop: bloodshot.Map3D, bar: bloodshot.Map3D, mixer: bloodshot.Map3D, obs: bloodshot.Map3D
+}
+
 pub struct Film {
     priv look: Look
     priv panel: bloodshot.MeshId
     priv floor: bloodshot.MeshId
-    priv bead: bloodshot.MeshId
-    priv plug: bloodshot.MeshId
-    priv tile: bloodshot.MeshId
-    priv numbers: Vec<bloodshot.MeshId>
     priv far: Vec<bloodshot.MeshId>
     priv near: Vec<bloodshot.MeshId>
     priv pics: Pictures
     priv broadcast: Thing
     priv studio: Thing
-    priv keys: Thing
-    priv relay: Thing
     priv monitor: Thing
     priv laptop: Thing
-    priv tower: Thing
-    priv phones: Thing
-    priv icon: Thing
-    priv ins: Vec<Cable>
-    priv outs: Vec<Cable>
-    priv net: Vec<Cable>
-    priv lead: Cable
-    priv names: Vec<Words>
+    priv levels: Vec<u8>
 }
 
-// Which of `names` is which.
-priv const N_MIC1: u64 = 0
-priv const N_MIC2: u64 = 1
-priv const N_KEYS: u64 = 2
-priv const N_RELAY: u64 = 3
-priv const N_DISCORD: u64 = 4
-priv const N_OBS: u64 = 5
-priv const N_ZOOM: u64 = 6
-priv const N_GAMING: u64 = 7
-priv const N_YOURS: u64 = 8
-priv const N_LAPTOP: u64 = 9
-
-priv fn smooth(t: f32, from: f32, to: f32) -> f32 {
-    bloodshot.ease_at(bloodshot.Ease.CubicInOut, ui.clamp01((t - from) / (to - from)))
+priv fn level(r: Film, t: f32, mac: bool) -> f32 {
+    let frames = r.levels.len() / 2
+    let f = std.num.min<u64>((t * 60.0).to_u64(), frames - 1)
+    r.levels[if mac { f + frames } else { f }].to_f32() / 255.0
 }
 
-/// How loud input `i` is at `t`, 0 to 1: a level of its own.
-priv fn level(i: u64, t: f32) -> f32 {
-    let n = i.to_f32()
-    let u = t * 2.0 * (if i % 3 == 0 { 2.0f32 } else { 1.0f32 }) + n * 0.37
-    let hit = std.f32.exp(-3.2 * (u - std.f32.floor(u)))
-    let drift = std.f32.sin(t * (1.1 + n * 0.17) + n * 2.1)
-    ui.clamp01(0.54 + 0.17 * hit + 0.07 * drift - 0.04 * (n - 2.0 * std.f32.floor(n / 2.0)))
+priv fn shown(map: bloodshot.Map3D) -> bloodshot.Material3D {
+    bloodshot.Material3D { emissive_map: map.clamp(), ..glow(p3(1.12, 1.12, 1.12)) }
 }
 
-// --- What is on the screens
-
-/// A piece of the mixer's picture, in its pixels, on the screen `face`.
-priv fn piece(face: bloodshot.Transform3D, x0: f32, y0: f32, x1: f32, y1: f32, lift: f32) -> bloodshot.Transform3D {
-    let k = SCREEN_W / 3440.0
-    face.compose(at(((x0 + x1) * 0.5 - 1720.0) * k, (1000.0 - (y0 + y1) * 0.5) * k, lift)).scaled((x1 - x0) * k, (y1 - y0) * k, 1.0)
-}
-
-priv fn shown(map: bloodshot.Map3D, bright: f32) -> bloodshot.Material3D {
-    bloodshot.Material3D { emissive_map: map.clamp(), ..glow(p3(bright, bright, bright)) }
-}
-
-priv const BRIGHT: f32 = 1.15
-
-/// Relay's mixer, its meters moving. Every meter is lit in the picture; a dark piece covers what is above
-/// the level, in whole segments.
-priv fn show_mixer(r: Film, mut s: bloodshot.Scene3D, face: bloodshot.Transform3D, t: f32) {
-    s.instance(r.panel, face.scaled(SCREEN_W, SCREEN_H, 1.0), shown(r.pics.mixer, BRIGHT))
-    let up = smooth(t, 0.2, 1.5)
-    let bars: [f32; 8] = [131.0, 543.0, 875.0, 1207.0, 1563.0, 2023.0, 2435.0, 2767.0]
-    for i in 0..8 {
-        let end: f32 = if i < 5 { 1512.0 } else { 1824.0 }
-        let base = if i == 2 { level(i, t) - 0.16 * (1.0 - up) } else { level(i, t) }
-        for side in 0..2 {
-            let x = bars[i] + 16.0 * side.to_f32()
-            let l = ui.clamp01(base - 0.02 * side.to_f32())
-            let top = end - std.f32.floor((end - 474.0) * l / 6.0) * 6.0 - 1.0
-            s.instance(r.panel, piece(face, x - 1.0, 473.0, x + 13.0, top, 0.003), glow(p3(0.0015, 0.0017, 0.002)))
-        }
-    }
-    // The Music fader goes from -14 to -5 dB.
-    let db = -14.0 + 9.0 * up
-    let y = 939.5 - (db + 14.0) * 17.27
-    s.instance(r.panel, piece(face, 952.5, 475.0, 965.5, y, 0.003), glow(p3(0.0015, 0.0017, 0.002)))
-    s.instance(r.panel, piece(face, 933.0, y - 17.5, 985.0, y + 17.5, 0.006), shown(r.pics.cap, BRIGHT))
-    let row = std.f32.floor((db + 14.0) * 2.0 + 0.5).to_u64()
-    s.instance(r.numbers[row], piece(face, 880.0, 1535.0, 1040.0, 1582.0, 0.003), shown(r.pics.labels, BRIGHT))
-}
-
-/// The gaming PC's picture, `w` by `h`, 30 a second: a mesh for each, as the bank holds 2,048.
-priv fn show_game(r: Film, mut s: bloodshot.Scene3D, face: bloodshot.Transform3D, w: f32, h: f32, t: f32) {
-    let f = std.num.min<u64>((std.f32.max(0.0, t - COMPUTERS) * 30.0 + 0.5).to_u64(), r.far.len() - 1)
-    s.instance(r.far[f], face.scaled(w, h, 1.0), shown(r.pics.far.repeat(), BRIGHT))
-    let trees = bloodshot.Material3D { alpha_map: r.pics.near.repeat(), ..glow(bloodshot.V3.srgb(24u8, 20u8, 36u8)) }
-    s.instance(r.near[f], face.compose(at(0.0, 0.0, 0.004)).scaled(w, h, 1.0), trees)
-}
-
-priv fn show_laptop(r: Film, mut s: bloodshot.Scene3D, base: bloodshot.Transform3D, t: f32) {
-    let face = laptop_face(base)
-    s.instance(r.panel, face.scaled(LID_W, LID_H, 1.0), shown(r.pics.timeline, BRIGHT))
-    let x = LID_W * (-0.34 + 0.055 * (t - COMPUTERS))
-    s.instance(r.panel, face.compose(at(x, -0.06, 0.004)).scaled(0.022, LID_H * 0.9, 1.0), glow(p3(1.1, 1.1, 1.1)))
-}
-
-/// The gaming PC's screen, in a window on yours.
-priv fn show_window(r: Film, mut s: bloodshot.Scene3D, face: bloodshot.Transform3D, t: f32) {
-    if t < WINDOW { return }
-    let k = 0.9 + 0.1 * bloodshot.ease_at(bloodshot.Ease.CubicOut, ui.clamp01((t - WINDOW) / 0.2))
-    let w = 4.7 * k
-    let h = w / 1.7778
-    let bar = 0.24 * k
-    let mid = face.compose(at(0.0, 0.0, 0.012))
-    s.instance(r.panel, mid.compose(at(0.0, 0.0, 0.0)).scaled(w + 0.03, h + bar + 0.03, 1.0), glow(p3(0.09, 0.095, 0.105)))
-    s.instance(r.panel, mid.compose(at(0.0, h * 0.5, 0.003)).scaled(w, bar, 1.0), glow(p3(0.022, 0.025, 0.03)))
-    let name = r.names[N_GAMING]
-    let size = 0.17 * k
-    write(r, mut s, name, mid.compose(at(-w * 0.5 + 0.12 + size * name.aspect * 0.5, h * 0.5, 0.006)), size, 0.75)
-    show_game(r, mut s, mid.compose(at(0.0, -bar * 0.5, 0.004)), w, h, t)
-}
-
-/// Words on a surface, `size` high, their middle at `place`.
-priv fn write(r: Film, mut s: bloodshot.Scene3D, w: Words, place: bloodshot.Transform3D, size: f32, bright: f32) {
-    let ink = bloodshot.Material3D { alpha_map: w.map, ..glow(p3(bright, bright * 0.985, bright * 0.96)) }
-    s.instance(r.panel, place.scaled(size * w.aspect, size, 1.0), ink)
-}
-
-/// Words lying on the floor, or on top of something `y` high.
-priv fn write_flat(r: Film, mut s: bloodshot.Scene3D, n: u64, x: f32, y: f32, z: f32, size: f32) {
-    write(r, mut s, r.names[n], at(x, y + 0.006, z).pitch(-std.f32.PI * 0.5), size, 0.8)
-}
-
-// --- Cables
-
-/// A cable, laid from `start`; once it is connected, sound runs along it.
-priv fn show_cable(r: Film, mut s: bloodshot.Scene3D, c: Cable, base: bloodshot.Transform3D, t: f32, start: f32, light: bool) {
-    let f = ((t - start) * 60.0 + 0.5)
-    if f < 1.0 { return }
-    let k = std.num.min<u64>(f.to_u64(), LAY_FRAMES)
-    let skin = if light { glow(bloodshot.V3.srgb(242u8, 92u8, 44u8).mul(1.5)) } else { paint(.Orange) }
-    s.instance(c.steps[k - 1], base, skin)
-    // A plug at each end: the first stays, the other is pulled along.
-    let size: f32 = if light { 0.62 } else { 1.0 }
-    let u = bloodshot.ease_at(bloodshot.Ease.CubicInOut, k.to_f32() / LAY_FRAMES.to_f32())
-    let head = c.point(c.length * u)
-    let tail = head.sub(c.point(std.f32.max(0.0, c.length * u - 0.2)))
-    let first = bloodshot.Transform3D.align_y(c.point(0.0), c.point(0.0).sub(c.point(0.2)))
-    s.instance(r.plug, base.compose(first).scaled(size, size, size), paint(.Dark))
-    s.instance(r.plug, base.compose(bloodshot.Transform3D.align_y(head, tail)).scaled(size, size, size), paint(.Dark))
-    let run = (t - start - LAY) * 3.4
-    if run <= 0.0 { return }
-    let gap: f32 = 1.35
-    let d = run - gap * std.f32.floor(run / gap)
-    while d < std.f32.min(run, c.length - 0.45) {
-        if d > 0.5 {
-            let fwd = c.point(d + 0.06).sub(c.point(d - 0.06))
-            let size: f32 = if light { 0.72 } else { 1.0 }
-            s.instance(r.bead, base.compose(bloodshot.Transform3D.align_y(c.point(d), fwd)).scaled(size, size, size), glow(p3(5.5, 3.9, 2.5)))
-        }
-        d += gap
+/// The same desktop in both places, including the window drag and the pointer.
+priv fn desktop(r: Film, mut s: bloodshot.Scene3D, face: bloodshot.Transform3D, w: f32, t: f32) {
+    let k = w / 640.0
+    s.instance(r.panel, face.scaled(w, 400.0 * k, 1.0), shown(r.pics.desktop))
+    let drag = smooth(t, 25.13, 26.32)
+    let x = -49.0 + 100.0 * drag
+    let y = 6.0 - 18.0 * drag
+    let win = face.compose(at(x * k, y * k, 0.003))
+    s.instance(r.panel, win.compose(at(0.0, 154.5 * k, 0.0)).scaled(500.0 * k, 28.0 * k, 1.0), shown(r.pics.bar))
+    let f = std.num.min<u64>((std.f32.max(0.0, t - DESK) * 30.0).to_u64(), r.far.len() - 1)
+    let screen = win.scaled(500.0 * k, 281.25 * k, 1.0)
+    s.instance(r.far[f], screen, shown(r.pics.far))
+    s.instance(r.panel, win.compose(at(0.0, 0.0, 0.003)).scaled(500.0 * k, 281.25 * k, 1.0), bloodshot.Material3D { alpha_map: r.pics.mask, ..shown(r.pics.train) })
+    s.instance(r.near[f], win.compose(at(0.0, 0.0, 0.006)).scaled(500.0 * k, 281.25 * k, 1.0), bloodshot.Material3D {
+        alpha_map: r.pics.near.repeat(), ..glow(p3(0.012, 0.01, 0.026))
+    })
+    if t >= CAMERA {
+        let u = smooth(t, CAMERA + 0.45, 25.0) - smooth(t, 26.4, 27.3)
+        let loc = face.compose(at((x + 156.0 - 75.0 * u) * k, (y - 98.0 + 243.0 * u) * k, 0.016))
+        s.instance(r.panel, loc.scaled(26.0*k, 32.5*k, 1.0), bloodshot.Material3D { alpha_map: r.pics.arrow_mask, ..shown(r.pics.arrow) })
     }
 }
 
-// --- The shots
-
-priv fn lights(r: Film, mut s: bloodshot.Scene3D, mid: bloodshot.V3) {
-    let up = p3(0.0, 1.0, 0.0)
-    s.area_light(r.panel, mid.add(p3(-9.0, 13.0, 6.0)), mid, up, 9.0, 7.0, p3(2500.0, 2400.0, 2260.0))
-    s.area_light(r.panel, mid.add(p3(9.0, 8.0, -10.0)), mid, up, 8.0, 4.0, p3(1000.0, 1080.0, 1200.0))
-    s.instance(r.floor, at(0.0, 0.0, 0.0), paint(.Floor))
-}
-
-priv fn lens(r: Film, look: Look, stop: f32) -> bloodshot.Camera3D {
-    let eye = look.eye.add(r.look.eye)
-    let aim = look.aim.add(r.look.aim)
-    bloodshot.Camera3D.photograph(eye, aim, eye.distance(aim), 0.24, 0.5, stop)
-}
-
-priv fn mix(a: Look, b: Look, u: f32) -> Look { Look { eye: a.eye.lerp(b.eye, u), aim: a.aim.lerp(b.aim, u) } }
-
-/// The camera at `t`: still or drifting slowly, and one move, from the inputs to the apps.
-priv fn camera(r: Film, t: f32) -> bloodshot.Camera3D {
-    if t < INPUTS {
-        let u = t / INPUTS
-        return lens(r, mix(Look { eye: p3(1.2, 4.3, 15.6), aim: p3(-2.75, 2.3, 0.0) }, Look { eye: p3(0.7, 4.2, 15.1), aim: p3(-2.75, 2.3, 0.0) }, u), 8.0)
+priv fn computers(r: Film, mut s: bloodshot.Scene3D, t: f32) {
+    let mac = at(-3.27, 0.0, 1.24).yaw(0.075).scaled(1.29, 1.29, 1.29)
+    let pc = at(3.4, 0.0, -0.4).yaw(-0.09)
+    r.laptop.show(mut s, mac)
+    desktop(r, mut s, laptop_face(mac), LID_W, t)
+    r.monitor.show(mut s, pc)
+    let face = monitor_face(pc)
+    let obs = t >= 21.3
+    s.instance(r.panel, face.scaled(SCREEN_W, SCREEN_H, 1.0), shown(if obs { r.pics.obs } else { r.pics.mixer }))
+    let k = SCREEN_W / 640.0
+    if t >= CAMERA {
+        desktop(r, mut s, face.compose(at(0.0, 21.5 * k, 0.004)), 424.0 * k, t)
     }
-    if t < COMPUTERS {
-        let drift = (t - INPUTS) / (COMPUTERS - INPUTS)
-        let a = Look { eye: p3(-4.1, 10.9, 17.4), aim: p3(-3.9, 0.0, 1.6) }
-        let b = Look { eye: p3(1.7, 11.6, 18.8), aim: p3(1.95, 0.0, 1.9) }
-        let look = mix(a, b, smooth(t, APPS - 0.4, APPS + 0.8))
-        return lens(r, Look { eye: look.eye.add(p3(0.3 * drift, 0.0, -0.5 * drift)), aim: look.aim }, 11.0)
-    }
-    if t < VIDEO {
-        let u = (t - COMPUTERS) / (VIDEO - COMPUTERS)
-        return lens(r, mix(Look { eye: p3(-0.2, 11.6, 25.6), aim: p3(-0.1, 0.4, 1.3) }, Look { eye: p3(0.1, 11.4, 25.1), aim: p3(-0.1, 0.4, 1.3) }, u), 11.0)
-    }
-    if t < CLOSE {
-        let u = (t - VIDEO) / (CLOSE - VIDEO)
-        return lens(r, mix(Look { eye: p3(-2.3, 8.1, 19.8), aim: p3(-2.95, 0.85, 0.0) }, Look { eye: p3(-2.6, 8.0, 19.3), aim: p3(-2.95, 0.85, 0.0) }, u), 11.0)
-    }
-    let u = (t - CLOSE) / (END - CLOSE)
-    lens(r, mix(Look { eye: p3(-1.4, 3.0, 15.8), aim: p3(3.6, 2.45, 0.0) }, Look { eye: p3(-0.9, 3.0, 15.5), aim: p3(3.6, 2.45, 0.0) }, u), 8.0)
-}
-
-priv const INPUT_AT: [bloodshot.V3; 3] = [
-    bloodshot.V3 { x: -6.1, y: 0.0, z: -3.3 }, bloodshot.V3 { x: -7.2, y: 0.0, z: 0.0 }, bloodshot.V3 { x: -6.5, y: 0.0, z: 3.2 }
-]
-priv const APP_Z: [f32; 3] = [-3.2, 0.0, 3.2]
-priv fn synth() -> bloodshot.Transform3D { bloodshot.Transform3D.at(INPUT_AT[2]).yaw(0.22) }
-priv fn app(i: u64) -> bloodshot.Transform3D { at(7.5, 0.0, APP_Z[i]).yaw(-0.45) }
-/// Where an app's cable goes in: the edge that is towards Relay's box.
-priv const APP_IN: Way = Way { pos: bloodshot.V3 { x: -1.46, y: 0.5, z: 0.0 }, dir: bloodshot.V3 { x: 1.0, y: 0.0, z: 0.0 } }
-/// When input `i` is connected.
-priv fn joined(i: u64) -> f32 { INPUTS + 0.3 + 0.4 * i.to_f32() }
-
-priv fn shot_inputs(r: Film, mut s: bloodshot.Scene3D, t: f32) {
-    lights(r, mut s, p3(-0.5, 0.0, 0.0))
-    r.broadcast.show(mut s, bloodshot.Transform3D.at(INPUT_AT[0]))
-    r.studio.show(mut s, bloodshot.Transform3D.at(INPUT_AT[1]))
-    r.keys.show(mut s, synth())
-    write_flat(r, mut s, N_MIC1, -6.1, 0.0, -1.98, 0.6)
-    write_flat(r, mut s, N_MIC2, -7.2, 0.0, 1.25, 0.6)
-    write_flat(r, mut s, N_KEYS, -6.4, 0.0, 4.7, 0.6)
-
-    r.relay.show(mut s, at(0.0, 0.0, 0.0))
-    let top = BOX_Y + 0.6
-    write_flat(r, mut s, N_RELAY, 0.0, top, 0.35, 0.56)
-    // A meter on the box: three inputs, one level.
-    let on: f32 = 0.0
-    for i in 0..3 { if t > joined(i) + LAY { on += 0.34 } }
-    let l = on * level(1, t) * 1.15
-    for i in 0..14 {
-        let lit = i.to_f32() / 14.0 < l
-        let c = if !lit { p3(0.006, 0.007, 0.008) } else if i > 10 { p3(1.1, 0.78, 0.14) } else { p3(0.09, 0.72, 0.28) }
-        s.instance(r.panel, at(-1.01 + 0.155 * i.to_f32(), top + 0.006, -0.55).pitch(-std.f32.PI * 0.5).scaled(0.11, 0.26, 1.0), glow(c))
-    }
-    for i in 0..3 {
-        show_cable(r, mut s, r.ins[i], at(0.0, 0.0, 0.0), t, joined(i), false)
-    }
-    for i in 0..3 {
-        let face = app(i)
-        s.instance(r.tile, face.compose(at(0.0, 0.85, 0.0)), paint(.Graphite))
-        write(r, mut s, r.names[N_DISCORD + i], face.compose(at(0.0, 0.87, 0.105)), 0.56, 0.8)
-        show_cable(r, mut s, r.outs[i], at(0.0, 0.0, 0.0), t, APPS + 0.7, false)
-    }
-}
-
-// Where everything stands: two computers, each a screen and its case, a laptop and the headphones.
-priv fn gaming() -> bloodshot.Transform3D { at(-7.7, 0.0, -0.7).yaw(0.28) }
-priv fn gaming_case() -> bloodshot.Transform3D { at(-3.95, 0.0, -1.2).yaw(0.1) }
-priv fn yours() -> bloodshot.Transform3D { at(0.1, 0.0, -1.8) }
-priv fn your_case() -> bloodshot.Transform3D { at(4.15, 0.0, -1.2).yaw(-0.06) }
-priv fn notebook() -> bloodshot.Transform3D { at(8.3, 0.0, 0.1).yaw(-0.32) }
-priv fn phones() -> bloodshot.Transform3D { at(3.8, 0.0, 4.6).yaw(-2.0) }
-
-priv fn shot_computers(r: Film, mut s: bloodshot.Scene3D, t: f32) {
-    lights(r, mut s, p3(-0.5, 0.0, 0.0))
-    r.monitor.show(mut s, gaming())
-    show_game(r, mut s, monitor_face(gaming()), SCREEN_W, SCREEN_H, t)
-    r.monitor.show(mut s, yours())
-    show_mixer(r, mut s, monitor_face(yours()), t)
-    show_window(r, mut s, monitor_face(yours()), t)
-    r.tower.show(mut s, gaming_case())
-    r.tower.show(mut s, your_case())
-    r.laptop.show(mut s, notebook())
-    show_laptop(r, mut s, notebook(), t)
-    write_flat(r, mut s, N_GAMING, -7.0, 0.0, 2.7, 0.8)
-    write_flat(r, mut s, N_YOURS, 0.1, 0.0, 2.7, 0.8)
-    write_flat(r, mut s, N_LAPTOP, 8.4, 0.0, 2.7, 0.8)
-    show_cable(r, mut s, r.net[0], at(0.0, 0.0, 0.0), t, COMPUTERS + 0.3, true)
-    show_cable(r, mut s, r.net[1], at(0.0, 0.0, 0.0), t, COMPUTERS + 0.8, true)
-    // They would be cut by the edge of the last picture.
-    if t < VIDEO {
-        r.phones.show(mut s, phones())
-        show_cable(r, mut s, r.lead, at(0.0, 0.0, 0.0), t, PHONES + 0.2, false)
-    }
-}
-
-/// The icon in the lights it was drawn in: where each is, its size, its colour and how strong it is.
-priv fn shot_icon(r: Film, mut s: bloodshot.Scene3D) {
-    let mid = p3(0.0, 2.45, 0.0)
-    let k: f32 = 1.16
-    r.icon.show(mut s, bloodshot.Transform3D.at(mid).yaw(-0.02).scaled(k, k, k))
-    let lamps: [(bloodshot.V3, f32, f32, bloodshot.V3, f32); 5] = [
-        (p3(-3.7, 4.4, 6.5), 5.0, 3.0, p3(1.0, 0.94, 0.84), 500.0)
-        (p3(4.8, 1.0, 3.0), 1.25, 6.0, p3(0.78, 0.88, 1.0), 235.0)
-        (p3(-5.0, -0.2, 2.0), 1.7, 2.4, p3(0.86, 0.94, 1.0), 160.0)
-        (p3(0.0, 4.6, 1.0), 5.0, 0.65, p3(1.0, 0.95, 0.86), 395.0)
-        (p3(-5.0, 7.0, 3.0), 6.0, 5.0, p3(1.0, 0.97, 0.92), 260.0)
-    ]
-    // Farther away and larger, which is the same light on the icon and a more even one on the floor.
-    let far = k * 2.2
-    for (from, w, h, tint, power) in lamps {
-        s.area_light(r.panel, mid.add(from.mul(far)), mid, p3(0.0, 0.0, 1.0), w * far, h * far, tint.mul(power * far * far))
-    }
-    s.instance(r.floor, at(0.0, 0.0, 0.0), paint(.Floor))
-}
-
-priv fn shot(r: Film, mut s: bloodshot.Scene3D, t: f32) {
-    if t < INPUTS {
-        lights(r, mut s, p3(0.0, 0.0, 0.0))
-        r.monitor.show(mut s, at(0.0, 0.0, 0.0).yaw(-0.2))
-        show_mixer(r, mut s, monitor_face(at(0.0, 0.0, 0.0).yaw(-0.2)), t)
-    } else if t < COMPUTERS {
-        shot_inputs(r, mut s, t)
-    } else if t < CLOSE {
-        shot_computers(r, mut s, t)
+    if t < SHARE { return }
+    let l = level(r, t, true)
+    let green = glow(p3(0.09, 0.8, 0.35))
+    if obs {
+        s.instance(r.panel, face.compose(at((357.0 + 68.0 * l - 320.0) * k, -166.0 * k, 0.003)).scaled(136.0 * k * l, 6.0 * k, 1.0), green)
     } else {
-        shot_icon(r, mut s)
+        for i in 1..3 {
+            let x = 43.5 + 210.0 * i.to_f32()
+            s.instance(r.panel, face.compose(at((x - 320.0) * k, (-122.0 + 109.0 * l) * SCREEN_H / 400.0, 0.003)).scaled(13.0 * k, 218.0 * l * SCREEN_H / 400.0, 1.0), green)
+        }
     }
 }
 
-/// Words on the picture: in and out in a quarter of a second, without moving.
-priv fn say(mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, key: str, text: str, x: f32, y: f32, size: f32, face: u8, shown: f32) {
-    if shown <= 0.01 { return }
-    bloodshot.draw_text(mut v, mut stage, key, text, bloodshot.TextSpec { x, y, size_pt: size, face, ink: INK.with_alpha(shown) })
+priv fn scene(r: Film, mut s: bloodshot.Scene3D, t: f32) {
+    let desk = t >= DESK
+    let drift = smooth(t, DESK, END)
+    let from = if desk { p3(-0.3 + 0.55 * drift, 5.15, 17.75 - 0.3 * drift) } else { p3(0.25 - t * 0.045, 11.8, 12.0) }
+    let to = if desk { p3(0.0, 1.34, -0.5) } else { p3(0.0, 0.0, 0.0) }
+    let eye = from.add(r.look.eye)
+    let aim = to.add(r.look.aim)
+    let lens = bloodshot.Camera3D.photograph(eye, aim, eye.distance(aim), 0.24, 0.5, 14.0)
+    s.begin_shutter(lens, lens, bloodshot.Trace3D {
+        spp: 24u32, bounces: 4u32, denoise_passes: 2u32, coverage_filter: 0.6, firefly_limit: 6.0
+        environment: p3(0.046, 0.05, 0.062), exposure: 1.25
+    })
+    let up = p3(0.0, 1.0, 0.0)
+    let mid = if desk { p3(0.0, 0.0, 0.0) } else { p3(-5.0, 0.0, 0.0) }
+    s.area_light(r.panel, mid.add(p3(-7.0, 10.0, 6.0)), mid, up, 7.0, 5.0, p3(1260.0, 1170.0, 1090.0))
+    s.area_light(r.panel, mid.add(p3(if desk { 4.0f32 } else { -1.0f32 }, 6.0, -9.0)), mid, up, 6.0, 2.0, p3(740.0, 980.0, 1390.0))
+    s.instance(r.floor, at(0.0, 0.0, 0.0), paint(.Floor))
+    if desk { computers(r, mut s, t) } else {
+        r.broadcast.show(mut s, at(-5.36, 0.0, -2.05).yaw(0.04).scaled(0.96, 0.96, 0.96))
+        r.studio.show(mut s, at(-4.55, 0.0, 2.19).scaled(0.85, 0.85, 0.85))
+    }
 }
 
-/// How much of the picture is gone, 0 to 1: slow at both ends.
-priv fn faded(t: f32) -> f32 {
-    let u = ui.clamp01((t - FADE) / (BLACK - FADE))
-    u * u * (3.0 - 2.0 * u)
+priv fn wave(mut stage: bloodshot.Stage, slot: u32, x: f32, y: f32, w: f32, t: f32, a: f32) {
+    let width: f32 = if slot == 5u32 { 2779.0 } else { 1656.0 }
+    let rect = ui.Rect.new(x + w - 144.0 * t, y - 42.0, width, 84.0)
+    stage.image_clipped(slot, rect, ui.Rect.new(x, y - 42.0, w, 84.0), a, false)
 }
 
-priv fn presence(t: f32, from: f32, to: f32) -> f32 {
-    std.f32.min(ui.clamp01((t - from) / 0.25), ui.clamp01((to - t) / 0.2))
+priv fn pointer(mut st: bloodshot.Stage, x: f32, y: f32, t: f32, first: f32, last: f32) {
+    let u = smooth(t, first - 0.61, first - 0.07)
+    let v = smooth(t, first + 0.1, last - 0.09)
+    let size = 1.0 - 0.16 * std.f32.max(ui.clamp01(1.0 - std.f32.abs(t - first) * 9.0), ui.clamp01(1.0 - std.f32.abs(t - last) * 9.0))
+    st.image(6u32, ui.Rect.new(x + 43.0 * (1.0 - u) - 90.0 * v, y + 47.0 * (1.0 - u) + 40.0 * v, 20.0 * size, 25.0 * size), smooth(t, first - 0.65, first - 0.38) * (1.0 - smooth(t, last + 0.12, last + 0.4)))
+}
+
+priv fn mics(r: Film, mut st: bloodshot.Stage, t: f32) {
+    st.image(1u32, ui.Rect.new(0.0, 0.0, 960.0, 540.0), 1.0)
+    wave(mut st, 2u32, 225.0, 139.0, 179.0, t, 1.0)
+    wave(mut st, 3u32, 225.0, 327.0, 179.0, t, 1.0)
+    wave(mut st, 4u32, 571.0, 233.0, 297.0, t, 1.0)
+    if t < OBS { return }
+    let slot = if t < 5.82 { 7u32 } else if t < 6.68 { 8u32 } else { 9u32 }
+    st.image(slot, ui.Rect.new(550.0, 292.0, 354.0, 132.0), smooth(t, OBS, OBS + 0.2))
+    pointer(mut st, 852.0, 353.0, t, 5.82, 6.68)
+    if t >= 6.68 {
+        let meter = ui.Rect.new(568.0, 395.0, 318.0, 8.0)
+        let l = level(r, t, false)
+        if l > 0.003 { st.image_clipped(10u32, meter, ui.Rect.new(568.0, 395.0, 318.0 * l, 8.0), 1.0, false) }
+    }
+}
+
+priv fn sharing(mut st: bloodshot.Stage, t: f32) {
+    st.image(11u32, ui.Rect.new(0.0, 0.0, 960.0, 540.0), 1.0)
+    let peer = ui.Rect.new(65.0, 308.0, 354.0, 132.0)
+    let slot = if t < SHARE { 12u32 } else if t < 19.57 { 13u32 } else if t < 20.65 { 15u32 } else { 16u32 }
+    let a = 1.0 - smooth(t, SHARE + 0.6, SHARE + 0.86) + smooth(t, VIDEO - 0.25, VIDEO)
+    let controls = 1.0 - smooth(t, CAMERA + 1.25, CAMERA + 1.6)
+    st.image(slot, peer, a * controls)
+    let enter = smooth(t, SHARE - 0.75, SHARE - 0.05)
+    st.image(6u32, ui.Rect.new(170.0 + 69.0 * (1.0 - enter), 375.0 + 38.0 * (1.0 - enter), 20.0, 25.0), enter * (1.0 - smooth(t, SHARE + 0.1, SHARE + 0.3)))
+    if t >= SHARE && t < VIDEO {
+        st.image(14u32, ui.Rect.new(0.0, 0.0, 960.0, 540.0), 1.0 - a)
+        wave(mut st, 5u32, 65.0, 392.0, 354.0, t - DESK, 1.0 - a)
+        wave(mut st, 5u32, 541.0, 392.0, 354.0, t - DESK, (1.0 - a))
+    }
+    if t >= VIDEO {
+        pointer(mut st, 361.0, 369.0, t, 19.57, 20.65)
+        let device = if t < 21.97 { 17u32 } else if t < CAMERA { 18u32 } else { 19u32 }
+        st.image(device, ui.Rect.new(541.0, 308.0, 354.0, 132.0), smooth(t, 21.25, 21.5) * controls)
+        pointer(mut st, 841.0, 369.0, t, 21.97, CAMERA)
+    }
 }
 
 impl bloodshot.Painter for Film {
     fn draw(r: Film, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
         v.stack("film", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
             let t = bloodshot.secs(sample.t_ns)
-            let open = camera(r, t)
-            stage.scene3d.begin_shutter(open, open, bloodshot.Trace3D {
-                spp: 32u32, bounces: 5u32, denoise_passes: 2u32, coverage_filter: 0.6, firefly_limit: 6.0
-                environment: if t < CLOSE { p3(0.05, 0.055, 0.062) } else { p3(0.1, 0.108, 0.12) }, exposure: 1.3
-            })
-            shot(r, mut stage.scene3d, t)
-            stage.plate_ground_full(ui.Color.srgb(24u8, 26u8, 28u8, 1.0))
-
-            // The first and the last words are the website's own page (assets.py).
-            let whole = ui.Rect { x: 0.0, y: 0.0, w: 960.0, h: 540.0 }
-            if t < INPUTS { stage.image(1u32, whole, ui.clamp01((INPUTS - t) / 0.2)) }
-            if t >= CLOSE { stage.image(2u32, whole, ui.clamp01((t - CLOSE) / 0.25)) }
-            if t > FADE { stage.image(3u32, whole, faded(t)) }
-            let lines = captions()
-            for i in 0..5 {
-                let (from, to) = (lines[i].from, lines[i].to)
-                if t < from || t >= to { continue }
-                let a = presence(t, from, to)
-                if !lines[i].top.is_empty() { say(mut v, mut stage, "top$i", lines[i].top, 56.0, 424.0, 31.0, MEDIUM, a) }
-                say(mut v, mut stage, "caption$i", lines[i].text, 56.0, 464.0, 31.0, MEDIUM, a)
+            scene(r, mut stage.scene3d, t)
+            stage.plate_ground_full(ui.Color.srgb(21u8, 23u8, 28u8, 1.0))
+            if t < DESK { mics(r, mut stage, t) } else { sharing(mut stage, t) }
+            let times: [f32; 7] = [0.0, OBS, DESK, 17.45, 21.25, 25.0, END]
+            for i in 0..6 {
+                if t >= times[i] && t < times[i + 1] {
+                    let a = if i == 0 || i == 2 { 1.0f32 } else { smooth(t, times[i], times[i] + 0.19) }
+                    stage.image(20u32 + i.to_u32(), ui.Rect.new(0.0, 451.0, 960.0, 68.0), a * (1.0 - smooth(t, times[i + 1] - 0.18, times[i + 1])))
+                }
             }
-            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { log_contrast: 1.02, vignette: 0.08 })
+            stage.image(26u32, ui.Rect.new(0.0, 0.0, 960.0, 540.0), smooth(t, FADE, FADE + 2.0))
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { log_contrast: 1.04, vignette: 0.12 })
         }
     }
 }
-
-// --- Building it all, once
 
 priv fn read_picture(mut g: bloodshot.Geometry3D, name: str) -> bloodshot.Map3D needs { std.sys.Fs } fails { bloodshot.Error } {
     let bytes = try { std.sys.Fs.read("$DIR/$name")? } catch { _ => fail bloodshot.err(.Io, "relay film: run tools/film/assets.py first ($name)") }
@@ -438,145 +209,51 @@ priv fn part_of(mut g: bloodshot.Geometry3D, u0: f32, v0: f32, u1: f32, v1: f32)
     g.add(move m)
 }
 
-/// One soft tone into `out`: a few overtones, each fainter, and a little of it a hair off for each ear.
-/// It rises over `rise` seconds, and from there either holds until `to` or, struck, dies away by itself.
-priv fn tone(mut out: Vec<f32>, midi: f32, from: f32, to: f32, rise: f32, level: f32, struck: bool) {
-    let rate: f64 = 48000.0
-    let hz = 440.0 * std.f64.exp2((midi.to_f64() - 69.0) / 12.0)
-    let fall: f32 = if struck { to - from - rise } else { 3.0 }
-    let first = (from.to_f64() * rate).to_u64()
-    let last = std.num.min<u64>((to.to_f64() * rate).to_u64(), out.len() / 2)
-    for i in first..last {
-        let t = (i - first).to_f64() / rate
-        let s = t.to_f32()
-        let up = ui.clamp01(s / rise)
-        let down = ui.clamp01((to - from - s) / fall)
-        let shape = up * up * (3.0 - 2.0 * up) * down * down * (3.0 - 2.0 * down)
-        let swell = if struck { std.f32.exp(-1.1 * s) } else { 0.88 + 0.12 * std.f32.sin(s * 0.9 + midi) }
-        for ear in 0..2 {
-            let w = std.f64.TAU * hz * t
-            let off = w * (if ear == 0 { 0.9988f64 } else { 1.0012f64 })
-            // What a struck string has above its note is gone before the note is.
-            let edge = if struck { std.f64.exp(-4.0 * t) } else { 0.55 }
-            let x = std.f64.sin(w) + 0.22 * std.f64.sin(off) + edge * (0.22 * std.f64.sin(2.0 * w) + 0.06 * std.f64.sin(3.0 * w))
-            out[i * 2 + ear] += x.to_f32() * shape * swell * level
-        }
-    }
-}
-
-/// Quiet, slow chords that change with the pictures, a few soft notes over them, in a large room.
-priv fn soundtrack() -> audio.Buffer {
-    let players = bloodshot.Ensemble.new(ns(END))
-    let chords: [(f32, f32, [f32; 4]); 5] = [
-        (0.0, APPS, [38.0, 57.0, 61.0, 64.0])
-        (APPS, COMPUTERS, [43.0, 54.0, 59.0, 62.0])
-        (COMPUTERS, VIDEO, [35.0, 54.0, 57.0, 62.0])
-        (VIDEO, CLOSE, [43.0, 55.0, 59.0, 66.0])
-        (CLOSE, END, [38.0, 57.0, 62.0, 66.0])
-    ]
-    for (from, to, notes) in chords {
-        for k in 0..4 {
-            // Each chord comes up under the one before it.
-            let start = std.f32.max(0.0, from - 0.6)
-            let end = std.f32.min(to + 2.2, END)
-            tone(mut players.track.samples, notes[k], start, end, 1.5, if k == 0 { 0.15 } else { 0.085 }, false)
-        }
-    }
-    let notes: [(f32, f32); 9] = [
-        (0.6, 69.0), (3.0, 73.0), (APPS + 0.4, 74.0), (COMPUTERS + 0.3, 69.0), (PHONES + 0.2, 66.0), (VIDEO + 0.4, 71.0), (VIDEO + 2.8, 69.0)
-        (CLOSE + 0.3, 74.0), (CLOSE + 3.3, 69.0)
-    ]
-    for (from, midi) in notes { tone(mut players.track.samples, midi, from, std.f32.min(from + 4.5, END), 0.03, 0.075, true) }
-    let room = players.hall(4.0, -7.0)
-    for i in 0..room.samples.len() { room.samples[i] *= 1.0 - faded((i / 2).to_f32() / 48000.0) }
-    room.master_clean(-21.0, -3.0)
-}
-
-/// Into Relay's box, on its left.
-priv fn box_in(z: f32) -> Way { way(p3(-BOX_X - 0.08, BOX_Y, z), p3(1.0, 0.0, 0.0)) }
-
-priv fn build(look: Look, wav: Option<str>) -> bloodshot.Scene<Film> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
-    if !bloodshot.register_font_file("$DIR/geist-medium.ttf", MEDIUM) {
-        fail bloodshot.err(.Io, "relay film: run tools/film/assets.py first (the font)")
-    }
+priv fn build(look: Look) -> bloodshot.Scene<Film> needs { std.sys.Fs } fails { bloodshot.Error } {
     let g = bloodshot.Geometry3D {}
     let pics = Pictures {
-        mixer: read_picture(mut g, "mixer.png")?, cap: read_picture(mut g, "cap.png")?, labels: read_picture(mut g, "labels.png")?
-        far: read_picture(mut g, "far.png")?, near: read_picture(mut g, "near.png")?, timeline: read_picture(mut g, "timeline.png")?
-    }
-    let numbers: Vec<bloodshot.MeshId> = []
-    for i in 0..21 {
-        numbers.push(part_of(mut g, 0.0, 1.0 - (i + 1).to_f32() / 21.0, 1.0, 1.0 - i.to_f32() / 21.0))
+        arrow: read_picture(mut g, "arrow.png")?, arrow_mask: read_picture(mut g, "arrow-mask.png")?
+        desktop: read_picture(mut g, "desktop.png")?, bar: read_picture(mut g, "bar.png")?
+        mixer: read_picture(mut g, "mixer.png")?, obs: read_picture(mut g, "obs.png")?
+        far: read_picture(mut g, "far.png")?, train: read_picture(mut g, "train.png")?
+        mask: read_picture(mut g, "train-mask.png")?, near: read_picture(mut g, "near.png")?
     }
     let far: Vec<bloodshot.MeshId> = []
     let near: Vec<bloodshot.MeshId> = []
-    for i in 0..400 {
-        let wide = 800.0 * 1.74 / 4096.0
-        let a = i.to_f32() * 1.8 / 4096.0
-        let b = i.to_f32() * 7.2 / 4096.0
+    for i in 0..580 {
+        let wide: f32 = 1280.0 / 4096.0
+        let a = i.to_f32() * 1.45 / 4096.0
+        let b = i.to_f32() * 11.67 / 4096.0
         far.push(part_of(mut g, a, 0.0, a + wide, 1.0))
         near.push(part_of(mut g, b, 0.0, b + wide, 1.0))
     }
-    let names: Vec<Words> = []
-    for name in ["Mic 1", "Mic 2", "Synth", "Relay Mic", "Discord", "OBS", "Zoom", "Gaming PC", "Your PC", "MacBook"] {
-        names.push(words(mut g, name)?)
-    }
-    let box = p3(1.0, 0.0, 0.0)
-    let low: f32 = 0.085
-    let ins: Vec<Cable> = [
-        Cable.new(mut g, [BROADCAST_OUT.on(bloodshot.Transform3D.at(INPUT_AT[0])), way(p3(-3.9, low, -2.75), p3(0.8, 0.0, 0.6)), box_in(-1.0)], low)
-        Cable.new(mut g, [STUDIO_OUT.on(bloodshot.Transform3D.at(INPUT_AT[1])), way(p3(-5.5, low, 0.15), box), way(p3(-3.2, low, 0.0), box), box_in(0.0)], low)
-        Cable.new(mut g, [KEYS_OUT.on(synth()), way(p3(-4.4, low, 1.35), p3(1.0, 0.0, -0.1)), box_in(1.0)], low)
-    ]
-    let outs: Vec<Cable> = []
-    for i in 0..3 {
-        let z = -1.0 + i.to_f32()
-        let end = APP_IN.on(app(i))
-        let mid = p3((BOX_X + end.pos.x) * 0.5, low, (z + end.pos.z) * 0.5)
-        outs.push(Cable.new(mut g, [way(p3(BOX_X + 0.08, BOX_Y, z), box), way(mid, p3(1.0, 0.0, (end.pos.z - z) * 0.4)), end], low))
-    }
-    let thin: f32 = 0.055
-    let net: Vec<Cable> = [
-        Cable.new(mut g, [CASE_RIGHT.on(gaming_case()), way(p3(-2.1, thin, 0.15), p3(1.0, 0.0, 0.25)), way(p3(2.3, thin, 0.15), p3(1.0, 0.0, -0.25)), CASE_LEFT.on(your_case()).back()], thin)
-        Cable.new(mut g, [LAPTOP_OUT.on(notebook()), CASE_RIGHT.on(your_case()).back()], thin)
-    ]
-    let lead = Cable.new(mut g, [CASE_FRONT.on(your_case()), way(p3(3.0, 0.075, 2.2), p3(-0.2, 0.0, 1.0)), PHONES_OUT.on(phones()).back()], 0.075)
+    let levels = try { std.sys.Fs.read("$DIR/levels.bin")? } catch { _ => fail bloodshot.err(.Io, "Missing audio levels") }
+    if levels.len() != (END * 60.0 + 0.5).to_u64() * 2 { fail bloodshot.err(.Io, "Sound and picture differ in length") }
     let film = Film {
-        look, pics, numbers: move numbers, far: move far, near: move near, names: move names
+        look, pics, far: move far, near: move near, levels: move levels
         panel: g.add(bloodshot.Mesh3D.panel())
         floor: g.add(bloodshot.Mesh3D.cyclorama(90.0, 30.0, -26.0, 9.0, 30.0))
-        bead: g.add(bloodshot.Mesh3D.lathe([
-            bloodshot.profile3d(0.0, -0.13), bloodshot.profile3d(0.07, -0.12), bloodshot.profile3d(0.1, -0.07), bloodshot.profile3d(0.105, 0.0)
-            bloodshot.profile3d(0.1, 0.07), bloodshot.profile3d(0.07, 0.12), bloodshot.profile3d(0.0, 0.13)
-        ], 24))
-        plug: g.add(bloodshot.Mesh3D.lathe_profile([
-            bloodshot.profile3d(0.0, -0.42), bloodshot.profile3d(0.1, -0.42), bloodshot.profile3d(0.15, -0.34), bloodshot.profile3d(0.15, 0.0), bloodshot.profile3d(0.0, 0.0)
-        ], bloodshot.LatheOptions { segments: 32u32 }))
-        tile: g.add(bloodshot.Mesh3D.slab_segs(p3(2.9, 1.6, 0.2), 0.09, 4))
-        broadcast: broadcast_mic(mut g), studio: studio_mic(mut g), keys: keyboard(mut g), relay: relay_box(mut g)
-        monitor: monitor(mut g), laptop: laptop(mut g), tower: pc_case(mut g), phones: headphones(mut g), icon: icon(mut g)
-        ins: move ins, outs: move outs, net: move net, lead: move lead
+        broadcast: broadcast_mic(mut g), studio: studio_mic(mut g), monitor: monitor(mut g), laptop: laptop(mut g)
     }
     let seq = bloodshot.Seq.new()
-    let _ = seq.beat("Title")
-    for (at_s, name) in [(INPUTS, "Inputs"), (APPS, "Apps"), (COMPUTERS, "Computers"), (PHONES, "Headphones"), (VIDEO, "Video"), (CLOSE, "Close")] {
+    for (at_s, name) in [(0.0f32, "Inputs"), (OBS, "Relay Mic"), (DESK, "MacBook"), (SHARE, "Share sound"), (VIDEO, "Share video"), (CAMERA, "Relay Camera"), (FADE, "Fade")] {
         seq.seek(ns(at_s))
         let _ = seq.beat(name)
     }
     seq.seek(ns(END))
-    let clips: Vec<bloodshot.AudioClip> = match wav {
-        .Some(path) => {
-            bloodshot.write_wav_i16(path, soundtrack())?
-            [bloodshot.AudioClip.single(path)]
-        }
-        .None => []
+    let images: Vec<bloodshot.ImageSpec> = []
+    for name in [
+        "routes", "one", "two", "mix", "system", "cursor", "mic0", "mic1", "mic2", "meter", "machines"
+        "peer0", "peer1", "linked", "peer3", "peer4", "camera0", "camera1", "camera2"
+        "line0", "line1", "line2", "line3", "line4", "line5", "black"
+    ] {
+        let slot = images.len().to_u32() + 1u32
+        images.push(bloodshot.ImageSpec { slot, path: "$DIR/$name.png" })
     }
     bloodshot.Scene<Film> {
         title: "Relay", duration_ns: ns(END), spec: bloodshot.CanvasSpec.hd1080p60(), rig: move film, geometry: move g
-        tl: seq.compile_timeline()?, audio: clips
-        cuts: [ns(INPUTS), ns(COMPUTERS), ns(VIDEO), ns(CLOSE)]
-        fonts: [bloodshot.FontSpec { slot: MEDIUM, spec: "$DIR/geist-medium.ttf" }]
-        images: [bloodshot.ImageSpec { slot: 1u32, path: "$DIR/title.png" }, bloodshot.ImageSpec { slot: 2u32, path: "$DIR/end.png" }, bloodshot.ImageSpec { slot: 3u32, path: "$DIR/black.png" }]
+        tl: seq.compile_timeline()?, audio: [bloodshot.AudioClip.single("$DIR/effects.wav")]
+        cuts: [ns(DESK)], images: move images
     }
 }
 
@@ -592,8 +269,7 @@ pub fn main() -> u8 {
             // For trying a camera without building again.
             let look = Look { eye: params.vec3(zero("eye", "Moves the camera"))?, aim: params.vec3(zero("aim", "Moves what it looks at"))? }
             let .Some(opts) = params.finish()? else { return 0u8 }
-            let wav: Option<str> = if opts.uses_audio() { .Some("$DIR/relay.wav") } else { .None }
-            bloodshot.run_scene_cli(build(look, wav)?, opts)
+            bloodshot.run_scene_cli(build(look)?, opts)
         } catch {
             e => { std.sys.Stdio.eprintln("Relay film: ${e.detail}"); 1u8 }
         }
