@@ -1,194 +1,214 @@
-"""Artwork for the Bloodshot demo. All coordinates here are in the 960 × 540 layout."""
-from functools import lru_cache
-import math
-from pathlib import Path
+# The pictures and the font the film reads: Relay's own mixer, cut from the site's screenshot, and the screens
+# of the Mac and the PC, drawn as web pages. `main.blood` lays the moving parts over them: meters, the clock,
+# the launch.
+#
+#   python tools/film/assets.py OUT
+import base64
+import glob
+import os
+import pathlib
+import shutil
+import subprocess
 import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
 
-import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from fontTools.ttLib import TTFont
 from fontTools.varLib.instancer import instantiateVariableFont
 
-from effects import make_audio
-from railway import scenery
-
-out = Path(sys.argv[1])
+here = pathlib.Path(__file__).resolve().parent
+site = here.parent.parent / 'site'
+out = pathlib.Path(sys.argv[1])
 out.mkdir(parents=True, exist_ok=True)
-site = Path(__file__).resolve().parents[2] / 'site/public'
-S = 3
-white, muted, border, dark = '#f6f6f7', '#b5bec9', '#535862', '#202329'
-orange, blue, green = '#ff8756', '#65c8ff', '#70dfb0'
-for weight in (500, 650):
-    font = TTFont(site / 'geist.woff2')
-    font.flavor = None
-    instantiateVariableFont(font, {'wght': weight}, inplace=True)
-    font.save(out / f'{weight}.ttf')
 
 
-@lru_cache(None)
-def face(size, bold):
-    return ImageFont.truetype(out / ('650.ttf' if bold else '500.ttf'), round(size * S))
+def save(image, name):
+    image.save(out / name, optimize=False, compress_level=2)
 
 
-def label(x, y, body, size, ink=white, bold=False, anchor='lm'):
-    d.text((x*S, y*S), body, font=face(size, bold), fill=ink, anchor=anchor)
+# --- The font
+font = TTFont(site / 'public' / 'geist.woff2')
+font.flavor = None
+font = instantiateVariableFont(font, {'wght': 500})
+for record in font['name'].names:
+    if record.nameID in (1, 4, 16):
+        record.string = 'Geist Film Medium'
+    elif record.nameID in (2, 17):
+        record.string = 'Regular'
+    elif record.nameID == 6:
+        record.string = 'GeistFilm-Medium'
+font['OS/2'].usWeightClass = 400
+font.save(out / 'geist-medium.ttf')
+
+save(Image.new('RGBA', (16, 16), (0, 0, 0, 255)), 'black.png')
+# Darker towards the bottom, where the captions are.
+shade = Image.new('RGBA', (16, 540))
+for y in range(540):
+    u = max(0, (y - 360) / 180)
+    ImageDraw.Draw(shade).line((0, y, 16, y), fill=(4, 5, 7, round(190 * u * u * (3 - 2 * u))))
+save(shade, 'shade.png')
+icon = Image.open(site / 'public' / 'icon.png').convert('RGBA')
+
+# --- The mixer: two microphones and the Relay Mic, each strip made shorter in its middle, its meters dark.
+shot = Image.open(site / 'art' / 'screenshot.png').convert('RGB')
+TOP, CUT_FROM, CUT_TO, LEFT = 281, 900, 1420, {'mic': 33, 'chat': 1109, 'relay': 2337}
+WIDE, BOTTOM = 312, 1968
+segoe = ImageFont.truetype('C:/Windows/Fonts/segoeui.ttf', 30)
+small = ImageFont.truetype('C:/Windows/Fonts/segoeui.ttf', 25)
 
 
-def box(x, y, w, h, radius, fill, line=None):
-    d.rounded_rectangle((x*S, y*S, (x+w)*S, (y+h)*S), radius*S, fill, outline=line, width=S)
+def strip(which, name=None, device=None):
+    x = LEFT[which]
+    im = shot.crop((x, TOP, x + WIDE, BOTTOM))
+    d = ImageDraw.Draw(im)
+    # Meters and gain reduction: back to the empty wells.
+    px = im.load()
+    low = 1823 if which == 'relay' else 1511
+    for i in range(94, 140):
+        well = i - 98 in range(12) or i - 114 in range(12)
+        for y in range(472 - TOP, low - TOP + 3):
+            px[i, y] = (4, 5, 6) if well and y < low - TOP + 1 and y > 473 - TOP else px[70, y]
+    if name:
+        for y in range(300 - TOP, 350 - TOP):
+            d.line((16, y, 290, y), fill=px[8, y])
+        d.text((18, 325 - TOP), name, font=segoe, fill=(236, 238, 241), anchor='lm')
+        for y in range(366 - TOP, 396 - TOP):
+            d.line((24, y, 246, y), fill=px[20, 381 - TOP])
+        d.text((33, 381 - TOP), device, font=small, fill=(220, 223, 227), anchor='lm')
+        # Only the Relay Mic is on under "Send to".
+        other = shot.crop((LEFT['chat'], 1838, LEFT['chat'] + WIDE, 1900))
+        im.paste(other, (0, 1838 - TOP))
+    whole = Image.new('RGB', (WIDE, BOTTOM - TOP - (CUT_TO - CUT_FROM)))
+    whole.paste(im.crop((0, 0, WIDE, CUT_FROM - TOP)), (0, 0))
+    whole.paste(im.crop((0, CUT_TO - TOP, WIDE, BOTTOM - TOP)), (0, CUT_FROM - TOP))
+    return whole
 
 
-def path(points, color, width=1):
-    d.line([(round(x*S), round(y*S)) for x, y in points], fill=color, width=round(width*S), joint='curve')
+strips = [strip('mic', 'Mic 1', 'Shure MV7'), strip('mic', 'Mic 2', 'USB microphone'), strip('relay')]
+tall = strips[0].height
+console = Image.new('RGB', (1160, tall + 150), (19, 21, 24))
+logo = icon.resize((84, 84), Image.Resampling.LANCZOS)
+console.paste(logo, (38, 30), logo)
+bold = ImageFont.truetype(str(out / 'geist-medium.ttf'), 54)
+ImageDraw.Draw(console).text((140, 72), 'Relay', font=bold, fill=(240, 241, 243), anchor='lm')
+spots = [40, 382, 808]
+for im, x in zip(strips, spots):
+    mask = Image.new('L', im.size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, WIDE - 1, tall - 1), 16, fill=255)
+    console.paste(im, (x, 130), mask)
+# An arrow from the microphones to what they become.
+ImageDraw.Draw(console).line((722, 590, 778, 590), fill=(150, 156, 164), width=7)
+ImageDraw.Draw(console).line((756, 566, 780, 590, 756, 614), fill=(150, 156, 164), width=7, joint='curve')
+save(console, 'console.png')
+print('console', console.size, 'strips at', spots, 'meters from', 474 - TOP + 130, 'to',
+      1511 - TOP + 130 - (CUT_TO - CUT_FROM), 1823 - TOP + 130 - (CUT_TO - CUT_FROM))
+
+# --- The screens, as pages
+LOGO = f'data:image/png;base64,{base64.b64encode((site / "public" / "icon.png").read_bytes()).decode()}'
+OBS = """<!doctype html><meta charset="utf-8"><style>
+* { box-sizing: border-box; margin: 0 } html { background: #1d1f26 }
+body { width: 1280px; height: 720px; position: relative; overflow: hidden; background: #1d1f26; color: #e6e7ea; font: 12px 'Segoe UI' }
+body > *, .dock > *, .bar > * { position: absolute } .bar { left: 0; width: 1280px }
+.title { top: 0; height: 24px; background: #15171d; line-height: 24px } .menu { top: 24px; height: 22px; line-height: 21px }
+.view { left: 0; top: 46px; width: 1280px; height: 428px; background: #13141a } .canvas { left: 280px; top: 57px; width: 720px; height: 405px; background: #000 }
+.dock { top: 478px; height: 170px; background: #272a33; border-radius: 5px; overflow: hidden }
+.dock h2 { left: 0; top: 0; width: 100%%; height: 24px; line-height: 23px; padding-left: 9px; font: 600 12px/23px 'Segoe UI'; background: #30333e }
+.row { left: 5px; right: 5px; height: 24px; line-height: 23px; padding-left: 9px; border-radius: 4px } .on { background: #284cb8 }
+.foot { left: 0; right: 0; bottom: 0; height: 24px; background: #2c2f39; color: #a9adb8; line-height: 22px; padding-left: 9px; letter-spacing: 9px; font-size: 14px }
+.btn { left: 7px; right: 7px; height: 24px; line-height: 23px; text-align: center; background: #3c404d; border-radius: 4px } .stop { background: #284cb8 }
+.meter { left: 12px; width: 396px; height: 5px; background: linear-gradient(90deg, #1b4a22 0 66.7%%, #57521c 66.7%% 85%%, #5a2022 85%%) }
+.scale { left: 12px; width: 396px; display: flex; justify-content: space-between; font-size: 8.5px; color: #8d919c }
+.status { top: 650px; height: 22px; line-height: 21px; background: #1d1f26; color: #c9ccd4; font-size: 11.5px }
+.task { top: 672px; height: 48px; background: #1b2029; border-top: 1px solid #2c323d }
+.task img, .task svg { top: 9px; width: 29px; height: 29px }
+</style><div class="bar title"><span style="left:10px">OBS 32.0.2 - Profile: Untitled - Scenes: Untitled</span>
+<svg style="right:14px;top:7px" width="110" height="10" stroke="#c9ccd4" fill="none"><path d="M0 5h10M46 .5h9v9h-9zM98 .5l9 9M107 .5l-9 9"/></svg></div>
+<div class="bar menu"><span style="left:10px;word-spacing:13px">File Edit View Docks Profile Scene&nbsp;Collection Tools Help</span></div>
+<div class="view"></div><div class="canvas">%(canvas)s</div>
+<div class="dock" style="left:6px;width:200px"><h2>Scenes</h2><div class="row on" style="top:29px">%(scene)s</div><div class="foot">+−⌃⌄</div></div>
+<div class="dock" style="left:210px;width:222px"><h2>Sources</h2>%(sources)s<div class="foot">+−⚙</div></div>
+<div class="dock" style="left:436px;width:420px"><h2>Audio Mixer</h2>
+<div style="left:12px;top:33px;font-size:15px">%(source)s</div><div style="right:12px;top:35px;font-size:12.5px;color:#b9bdc8">0.0 dB</div>
+<div class="meter" style="top:60px"></div><div class="meter" style="top:68px"></div>
+<div class="scale" style="top:75px"><i>-60</i><i>-55</i><i>-50</i><i>-45</i><i>-40</i><i>-35</i><i>-30</i><i>-25</i><i>-20</i><i>-15</i><i>-10</i><i>-5</i><i>0</i></div>
+<div style="left:40px;top:107px;width:368px;height:4px;border-radius:2px;background:#284cb8"></div>
+<div style="left:396px;top:101px;width:9px;height:16px;border-radius:3px;background:#f2f3f5"></div>
+<svg style="left:12px;top:100px" width="18" height="18" fill="none" stroke="#e6e7ea" stroke-width="1.6"><path d="M2 7h3l4-4v12l-4-4H2zM12 6q2.5 3 0 6M14.5 3.5q4.5 5.500 0 11" /></svg>
+<div class="foot">⚙</div></div>
+<div class="dock" style="left:860px;width:180px"><h2>Scene Transitions</h2><div class="btn" style="top:31px;text-align:left;padding-left:9px">Fade</div>
+<div style="left:9px;top:66px">Duration</div><div class="btn" style="top:61px;left:66px">300 ms</div></div>
+<div class="dock" style="left:1044px;width:230px"><h2>Controls</h2><div class="btn" style="top:29px">Start Streaming</div><div class="btn stop" style="top:56px">Stop Recording</div>
+<div class="btn" style="top:83px">Start Virtual Camera</div><div class="btn" style="top:110px">Settings</div><div class="btn" style="top:137px">Exit</div></div>
+<div class="bar status"><span style="left:958px">CPU: 1.2%%</span><span style="left:1030px">60.00 / 60.00 FPS</span></div>
+<div class="bar task"><svg style="left:511px" viewBox="0 0 29 29" fill="#4cb4f0"><path d="M3 3h11v11H3zM15.500 3h11v11h-11zM3 15.500h11v11H3zM15.500 15.500h11v11h-11z"/></svg>
+<svg style="left:557px" viewBox="0 0 29 29" fill="none" stroke="#dfe3ea" stroke-width="2.6"><circle cx="12.500" cy="12.500" r="7.500"/><path d="M18 18l7 7"/></svg>
+<svg style="left:603px" viewBox="0 0 29 29"><path d="M2 6h9l3 3h13v16H2z" fill="#e9b949"/><path d="M2 11h25v14H2z" fill="#f8d775"/></svg>
+<svg style="left:649px" viewBox="0 0 29 29"><circle cx="14.500" cy="14.500" r="13" fill="#23252c" stroke="#e8e9ec" stroke-width="1.500"/><g fill="#e8e9ec"><circle cx="14.500" cy="9" r="4"/><circle cx="9.700" cy="17.300" r="4"/><circle cx="19.300" cy="17.300" r="4"/></g></svg>
+<img style="left:695px" src="%(logo)s"><div style="left:657px;top:41px;width:14px;height:3px;border-radius:2px;background:#4cb4f0"></div></div>"""
+MAC = """<!doctype html><meta charset="utf-8"><style>
+* { box-sizing: border-box; margin: 0 } body { width: 1440px; height: 900px; position: relative; overflow: hidden; font: 500 14px Inter, 'Segoe UI'; color: #fff;
+background: radial-gradient(900px 620px at 84%% 108%%, #f0a07c 0, #e07a6c55 46%%, #0000 72%%), radial-gradient(1000px 700px at 10%% 100%%, #5a6fd8 0, #4657b455 50%%, #0000 76%%), radial-gradient(900px 500px at 50%% -8%%, #27508f 0, #0000 80%%), #1b2450 }
+body > * { position: absolute } .top { left: 0; top: 0; width: 1440px; height: 27px; line-height: 26px; background: #0e142a80 } .top * { position: absolute; top: 0 }
+.win { left: 150px; top: 46px; width: 1140px; height: 671px; border-radius: 12px; background: #2a2b2e; overflow: hidden; box-shadow: 0 24px 60px #0009, 0 0 0 1px #0008 }
+.win i { position: absolute; top: 9px; width: 13px; height: 13px; border-radius: 9px } .win b { position: absolute; left: 0; width: 100%%; top: 6px; text-align: center; font-weight: 600; color: #d8d9dc }
+.win div { position: absolute; left: 0; top: 30px; width: 1140px; height: 641px; background: #000 }
+.dock { left: 460px; top: 806px; width: 520px; height: 80px; border-radius: 24px; background: #ffffff38; box-shadow: inset 0 0 0 1px #ffffff40; display: flex; gap: 12px; padding: 10px 14px }
+.dock > * { width: 60px; height: 60px; border-radius: 14px; flex: none }
+</style><div class="top"><b style="left:50px;font-weight:700">Player</b><span style="left:112px;word-spacing:14px">File Edit View Window Help</span><span style="right:18px">Wed 1 Apr&nbsp; 6:35 PM</span>
+<svg style="right:170px;top:6px" width="70" height="14" fill="none" stroke="#fff" stroke-width="1.600"><path d="M2 5q8-7 16 0M5 8.500q5-4 10 0"/><circle cx="10" cy="12" r="1" fill="#fff"/><rect x="36" y="2" width="24" height="11" rx="3"/><rect x="38.500" y="4.500" width="16" height="6" rx="1" fill="#fff" stroke="none"/></svg></div>
+<div class="win"><i style="left:12px;background:#ff5f57"></i><i style="left:33px;background:#febc2e"></i><i style="left:54px;background:#28c840"></i><b>artemis-launch.mp4</b><div></div></div>
+<div class="dock"><p style="background:linear-gradient(#66b7ff,#1d6df0)"></p><p style="background:linear-gradient(#fdfdfd,#cfd6df)"></p><p style="background:linear-gradient(#7df08a,#19b53a)"></p><p style="background:linear-gradient(#ffd35c,#ff8a1f)"></p>
+<p style="background:linear-gradient(#3a3d45,#15171b)"></p><p style="background:linear-gradient(#ff7d9d,#e8304f)"></p><img src="%(logo)s" style="border-radius:0"></div>"""
 
 
-def layer(w=960, h=540):
-    global img, d
-    img = Image.new('RGBA', (w*S, h*S))
-    d = ImageDraw.Draw(img)
+def sources(*names):
+    return ''.join(f'<div class="row{" on" if i == 0 else ""}" style="top:{29 + 26 * i}px">{n}</div>' for i, n in enumerate(names))
 
 
-def save(name):
-    img.resize((img.width*2//S, img.height*2//S), Image.Resampling.LANCZOS).save(out / f'{name}.png')
+desk = here / 'media' / 'desk.jpg'
+PAGES = {
+    'obs-mic': (1280, 720, 3, OBS % dict(scene='Podcast', sources=sources('Camera'), source='Relay Mic', logo=LOGO, canvas=(
+        f'<img style="width:720px;height:405px" src="{desk.as_uri()}">' if desk.exists() else ''))),
+    'obs-mac': (1280, 720, 3, OBS % dict(scene='Mac', sources=sources('Mac screen'), source='Mac sound', logo=LOGO, canvas='')),
+    'mac': (1440, 900, 2, MAC % dict(logo=LOGO)),
+}
+browser = os.environ.get('BROWSER') or next(
+    path for path in (shutil.which('chrome'), shutil.which('msedge'), shutil.which('chromium'),
+                      'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+                      'C:/Program Files/Google/Chrome/Application/chrome.exe',
+                      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome') if path and os.path.exists(path))
 
 
-# Signal paths meet just before the mixed waveform.
-layer()
-for y, ink, word, desc in [(139, orange, 'Mic 1', 'Taps'), (327, blue, 'Mic 2', 'Typing')]:
-    label(225, y-58, word, 22, ink, True)
-    label(294, y-57, desc, 17, muted)
-    path([(225, y), (404, y)], ink, 1.4)
-    path([(404+137*u, y+(233-y)*u*u*(3-2*u)) for u in np.linspace(0, 1, 120)], ink, 2.5)
-path([(541,233),(868,233)], green, 1.4)
-box(534, 226, 14, 14, 7, green)
-label(571, 170, 'Relay Mic', 28, white, True)
-label(719, 171, 'Virtual mic', 18, muted)
-save('routes')
+def photograph(name):
+    w, h, k, html = PAGES[name]
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+        page, png = pathlib.Path(folder, 'page.html'), pathlib.Path(folder, 'page.png')
+        page.write_text(html, encoding='utf-8')
+        # The window is taller than the page it shows.
+        subprocess.run([browser, '--headless=new', '--disable-gpu', '--hide-scrollbars', f'--user-data-dir={folder}/profile',
+                        f'--force-device-scale-factor={k}', f'--window-size={w},{h + 120}', '--virtual-time-budget=3000',
+                        f'--screenshot={png}', page.as_uri()], check=True, capture_output=True, timeout=60)
+        save(Image.open(png).convert('RGB').crop((0, 0, w * k, h * k)), f'{name}.png')
 
-# Enlarged device selections, so the viewer can read the names even on a phone.
-for name, title, before, after in [('mic', 'OBS   /   Audio Input Capture', 'Mic 1', 'Relay Mic'),
-                                    ('camera', 'OBS   /   Video Capture Device', 'Select device', 'Relay Camera')]:
-    for state in range(3):
-        layer(354, 132)
-        box(1, 1, 352, 130, 13, dark, border)
-        label(18, 25, title, 17, white, True)
-        box(17, 45, 320, 42, 6, '#111419', '#777f89' if state == 1 else border)
-        label(30, 65, after if state == 2 else before, 20)
-        path([(308,63),(314,69),(320,63)], muted, 2)
-        if state == 1:
-            box(17, 83, 320, 42, 6, '#385d84')
-            label(30, 103, after, 20)
-        elif name == 'mic':
-            box(18, 103, 318, 8, 2, '#101317')
-        else:
-            label(19, 108, 'MacBook display' if state == 2 else 'No video', 15, muted)
-        save(f'{name}{state}')
 
-layer(24, 30)
-d.polygon([(2*S,2*S),(2*S,23*S),(8*S,18*S),(13*S,28*S),(18*S,25*S),(13*S,16*S),(21*S,16*S)],
-          fill=white, outline='#101317', width=round(1.3*S))
-save('cursor')
-img.getchannel('A').convert('RGB').save(out / 'arrow-mask.png')
-img.convert('RGB').save(out / 'arrow.png')
-layer(318, 8)
-for x in range(0, 318, 4):
-    box(x, 0, 3.3, 8, .35, green if x < 257 else '#f8ca64' if x < 301 else '#fa645d')
-save('meter')
+# --- The launch: 30 pictures a second, 45 on each sheet.
+def launch():
+    for old in glob.glob(str(out / 'launch*.png')):
+        os.remove(old)
+    subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(here / 'media' / 'launch.mp4'), '-vf', 'fps=30,scale=800:450:flags=lanczos,tile=5x9',
+                    '-compression_level', '2', '-pix_fmt', 'rgb24', str(out / 'launch%02d.png')], check=True)
 
-layer()
-for x, word in [(242, 'MacBook'), (718, 'Windows PC')]:
-    label(x, 34, word, 23, white, True, 'mm')
-save('machines')
-layer()
-for x in (65, 541):
-    box(x-7, 356, 368, 72, 10, (12,16,22,223))
-path([(428, 392), (526, 392)], green, 2)
-path([(517,382),(527,392),(517,402)], green, 2)
-save('linked')
-for state in (0, 1, 3, 4):
-    layer(354, 132)
-    box(1, 1, 352, 130, 13, dark, border)
-    box(19, 18, 8, 8, 4, green)
-    label(36, 22, 'Relay   /   Windows PC', 17, white, True)
-    box(16, 44, 151, 38, 7, '#343940', border)
-    label(91, 62, 'Share sound' if state == 0 else 'Stop sound', 17, white, False, 'mm')
-    box(178, 44, 158, 38, 7, '#343940', border)
-    label(257, 62, 'Stop video' if state == 4 else 'Share video  ›', 17, white, False, 'mm')
-    if state == 3:
-        box(130, 81, 206, 42, 6, '#385d84')
-        label(147, 101, 'Built-in Display', 18)
-    else:
-        label(18, 106, ['Connected', 'Sending sound', 'Sending sound', '', 'Sending sound and video'][state], 16, muted)
-    save(f'peer{state}')
 
-layer(16, 16)
-box(0, 0, 16, 16, 0, 'black')
-save('black')
-for i, sentence in enumerate([
-        'Relay mixes these two mics into one virtual microphone.',
-        'I select Relay Mic in OBS to record both.',
-        'I send all my Mac’s audio to my Windows PC.',
-        'Relay can send the whole screen over the network too.',
-        'In OBS on Windows, I select Relay Camera.',
-        'Now OBS shows my Mac’s entire desktop.']):
-    layer(960, 68)
-    label(480, 33, sentence, 29, white, False, 'mm')
-    save(f'line{i}')
+# The time of the recording, one row for each second.
+clock = Image.new('RGB', (480, 66 * 40), (29, 31, 38))
+digits = ImageFont.truetype('C:/Windows/Fonts/segoeui.ttf', 36)
+for i in range(40):
+    ImageDraw.Draw(clock).ellipse((8, 66 * i + 22, 30, 66 * i + 44), fill=(235, 64, 64))
+    ImageDraw.Draw(clock).text((46, 66 * i + 33), f'REC: 00:{12 + i // 60:02}:{i % 60:02}', font=digits, fill=(226, 228, 233), anchor='lm')
+save(clock, 'clock.png')
 
-# A Mac desktop and a Windows capture preview. Both display the same moving player.
-layer(640, 400)
-for y in range(400*S):
-    u = y / (400*S)
-    d.line((0, y, 640*S, y), tuple(round(a+(b-a)*u) for a,b in zip((40,93,165), (14,21,68))))
-for k, color in enumerate(['#317eb5','#58a6cd','#3672b3','#263e8c','#142965']):
-    points = [(x*S,(233+36*k+86*math.sin(x*.008+k*.53))*S) for x in range(641)]
-    d.polygon(points+[(640*S,400*S),(0,400*S)], fill=color)
-box(0,0,640,23,0,'#20283e')
-label(12,11,'Player     File     Edit     View     Window',12,white,True)
-label(620,11,'9:41',12,white,True,'rm')
-box(176,351,288,45,11,'#7485ae')
-for i, ink in enumerate(['#64b4fd','#272c40','#f8f9fb','#fd8060','#7db2fc','#68bb8d','#d8dde6']):
-    x = 184+i*39
-    box(x,357,33,33,7,ink)
-    box(x+6,364,21,4,2,'#ffffff')
-    box(x+6,372,13,4,2,'#f1f4ff')
-save('desktop')
-layer(640,372)
-box(0,0,640,372,0,'#262a34')
-box(0,0,640,26,0,'#181b23')
-label(13,12,'OBS Studio',15,white,True)
-box(108,32,424,265,0,'#0c0e14')
-for x, w, title, text in [(7,120,'Scenes','Scene'), (133,209,'Sources','MacBook'), (348,155,'Audio Mixer','Desktop Audio'), (509,124,'Controls','Record')]:
-    box(x,303,w,64,3,'#353b48')
-    label(x+9,317,title,13,white,True)
-    if x == 348:
-        label(x+9,338,text,12)
-    else:
-        box(x+5,332,w-10,28,3,'#355d94' if x != 509 else '#4a5263')
-        label(x+13,345,text,14)
-save('obs')
-layer(640, 400)
-box(0,0,640,400,0,'#242834')
-label(15,16,'Relay',18,white,True)
-label(106,16,'Mixer       Computers       Settings',13,muted)
-path([(0,34),(640,34)], border)
-for i, title in enumerate(['Computer sound','MacBook','Headphones']):
-    x = 10+210*i
-    box(x,53,200,335,6,'#181b20','#363b43')
-    label(x+14,73,title,18,white,True)
-    box(x+26,103,15,219,3,'#080a0d')
-    box(x+94,103,9,219,3,'#080a0d')
-    box(x+94,151,9,171,3,orange)
-    box(x+78,143,41,20,4,'#d0d4da')
-    for j in range(9):
-        path([(x+123,118+23*j),(x+133,118+23*j)], muted)
-    label(x+99,354,'0.0 dB',15,muted,False,'mm')
-save('mixer')
-layer(500, 28)
-box(0,0,500,28,0,'#21232e')
-for i, color in enumerate(['#ff625e','#fbc552','#60cf73']):
-    box(10+16*i,9,10,10,5,color)
-label(250,13,'Railway.mov',14,white,True,'mm')
-save('bar')
-scenery(out)
-make_audio(out)
+with ThreadPoolExecutor(4) as pool:
+    jobs = [pool.submit(photograph, name) for name in PAGES] + [pool.submit(launch)]
+    for job in jobs:
+        job.result()

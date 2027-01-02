@@ -1,0 +1,295 @@
+/// What is in front of the camera: two microphones, Relay's mixer and a PC with OBS; then a Mac and the PC.
+/// Every waveform and meter is the sound that is heard (sounds.py), and all of it travels left to right.
+namespace bloodshot.relay_film
+
+/// The cut to the Mac, the fade and the end, in seconds; sounds.py has the same.
+pub const CUT: f32 = 13.2
+pub const FADE: f32 = 28.6
+pub const BLACK: f32 = 30.6
+pub const END: f32 = 30.7
+/// The Mac's screen leaves for the PC: the first time, how often, how many times, and how long it takes.
+pub const SEND: f32 = CUT + 6.2
+priv const EVERY: f32 = 0.42
+priv const SENT: u64 = 9
+priv const FLIGHT: f32 = 1.7
+
+/// Words as a picture, for the things in the scene.
+@derive(Copy)
+pub struct Words { pub map: bloodshot.Map3D, pub aspect: f32 }
+
+@derive(Copy)
+pub struct Pictures {
+    pub console: bloodshot.Map3D, pub obs_mic: bloodshot.Map3D, pub obs_mac: bloodshot.Map3D, pub mac: bloodshot.Map3D, pub clock: bloodshot.Map3D
+}
+
+pub struct Film {
+    pub look: Look
+    pub panel: bloodshot.MeshId
+    pub floor: bloodshot.MeshId
+    /// Waveform bars, from short to tall, so that their round ends stay round.
+    pub bars: Vec<bloodshot.MeshId>
+    /// The 45 places on a sheet of the launch, and the 40 rows of the clock.
+    pub cells: Vec<bloodshot.MeshId>
+    pub rows: Vec<bloodshot.MeshId>
+    pub sheets: Vec<bloodshot.Map3D>
+    pub pics: Pictures
+    pub broadcast: Thing
+    pub studio: Thing
+    pub desk: Thing
+    pub monitor: Thing
+    pub laptop: Thing
+    pub tower: Thing
+    pub speaker: Thing
+    pub cone: Thing
+    pub sheet: bloodshot.MeshId
+    pub lanes: Vec<Route>
+    pub words: Vec<Words>
+    pub levels: Vec<u8>
+    /// How wide each caption is.
+    pub wide: Vec<f32>
+}
+
+pub fn smooth(t: f32, a: f32, b: f32) -> f32 {
+    let u = ui.clamp01((t - a) / (b - a))
+    u * u * (3.0 - 2.0 * u)
+}
+
+// --- How loud it is (levels.bin)
+
+priv const BARS_S: f32 = 30.0
+priv const AROUND: f32 = 6.0
+pub const BARS_N: u64 = 1281
+pub const METER_N: u64 = 1842
+@derive(Copy, Eq)
+pub enum Sound { Voice, Guitar, Mix, Mac, Low }
+
+/// Bar `k` of a waveform, 30 a second.
+priv fn bar(r: Film, lane: u64, k: i64) -> f32 {
+    let i = k + (AROUND * BARS_S).to_i64()
+    if i < 0 || i >= BARS_N.to_i64() { return 0.0 }
+    r.levels[lane * BARS_N + i.to_u64()].to_f32() / 255.0
+}
+
+/// A meter at `t`.
+priv fn meter(r: Film, what: Sound, t: f32) -> f32 {
+    if t < 0.0 { return 0.0 }
+    let n: u64 = match what { .Voice => 0, .Guitar => 1, .Mix => 2, .Mac => 3, .Low => 4 }
+    let i = std.num.min<u64>((t * 60.0).to_u64(), METER_N - 1)
+    r.levels[3 * BARS_N + n * METER_N + i].to_f32() / 255.0
+}
+
+// --- Waveforms
+
+/// How fast they go past where the camera looks, and the sound in one bar's width of them.
+pub const SPEED: f32 = 3.0
+pub const BAR_SIZES: u64 = 40
+pub const BAR_TALL: f32 = 1.9
+pub const ORANGE: bloodshot.V3 = bloodshot.V3 { x: 1.0, y: 0.15, z: 0.012 }
+pub const BLUE: bloodshot.V3 = bloodshot.V3 { x: 0.02, y: 0.27, z: 1.0 }
+pub const GREEN: bloodshot.V3 = bloodshot.V3 { x: 0.01, y: 0.8, z: 0.3 }
+
+/// One bar `h` high, from where it is as the shutter opens to where it is as it closes.
+priv fn show_bar(r: Film, mut s: bloodshot.Scene3D, from: bloodshot.Transform3D, to: bloodshot.Transform3D, mid: f32, h: f32, tint: bloodshot.V3) {
+    let size = std.f32.clamp(h / BAR_TALL, 1.0 / BAR_SIZES.to_f32(), 1.0) * BAR_SIZES.to_f32()
+    let n = std.num.min<u64>(std.f32.ceil(size).to_u64(), BAR_SIZES) - 1
+    let k = size / (n + 1).to_f32()
+    let (a, b) = (from.compose(at(0.0, mid, 0.0)).scaled(1.0, k, 1.0), to.compose(at(0.0, mid, 0.0)).scaled(1.0, k, 1.0))
+    s.moving_instance(r.bars[n], a, b, glow(tint.mul(1.05)))
+}
+
+/// Sound on its way along `route`, which starts at `start` on the line that `now` is on: the place where it is
+/// what is heard. Two sounds in one line have the first in the middle of each bar and the second around it.
+priv fn show_wave(r: Film, mut s: bloodshot.Scene3D, route: Route, start: f32, sounds: [u64], tints: [bloodshot.V3], t: f32, size: f32, grow: (f32, f32)) {
+    let open = now(t)
+    let shut = now(t + SHUTTER)
+    // Bar k is at now + SPEED * (t - k / 30).
+    let first = std.f32.ceil((t - (start + route.length - open) / SPEED) * BARS_S).to_i64()
+    let last = std.f32.floor((t - (start - open) / SPEED) * BARS_S).to_i64()
+    for k in first..last + 1 {
+        let at_s = k.to_f32() / BARS_S
+        let d = open + SPEED * (t - at_s) - start
+        let e = shut + SPEED * (t + SHUTTER - at_s) - start
+        // Small where it leaves one thing and goes into another.
+        let fit = smooth(d, -0.1, grow.0) * smooth(route.length - d, -0.1, grow.1)
+        let (from, to) = (route.pose(d), route.pose(e))
+        let a = bar(r, sounds[0], k)
+        if sounds.len == 1 {
+            if a > 0.012 { show_bar(r, mut s, from, to, 0.0, (0.05 + a * size) * (0.16 + 0.84 * fit), tints[0]) }
+            continue
+        }
+        let b = bar(r, sounds[1], k)
+        let (inner, outer) = (a * size * 0.62, b * size * 0.5)
+        let small = 0.16 + 0.84 * fit
+        if a > 0.012 { show_bar(r, mut s, from, to, 0.0, (0.05 + inner) * small, tints[0]) }
+        if b > 0.012 {
+            let h = (0.05 + outer) * small * 0.5
+            let y = (if a > 0.012 { (0.05 + inner) * small * 0.5 + 0.03 } else { 0.0 }) + h * 0.5
+            show_bar(r, mut s, from, to, y, h, tints[1])
+            show_bar(r, mut s, from, to, -y, h, tints[1])
+        }
+    }
+}
+
+// --- What is on the screens
+
+priv fn shown(map: bloodshot.Map3D, bright: f32) -> bloodshot.Material3D {
+    bloodshot.Material3D { emissive_map: map.clamp(), ..glow(p3(bright, bright, bright)) }
+}
+priv const BRIGHT: f32 = 1.2
+
+/// A piece of a `w` by `h` picture on `face`, which is `wide` across: from x0, y0 to x1, y1 in its pixels.
+priv fn piece(face: bloodshot.Transform3D, wide: f32, w: f32, h: f32, x0: f32, y0: f32, x1: f32, y1: f32, lift: f32) -> bloodshot.Transform3D {
+    let k = wide / w
+    face.compose(at(((x0 + x1) * 0.5 - w * 0.5) * k, (h * 0.5 - (y0 + y1) * 0.5) * k, lift)).scaled((x1 - x0) * k, (y1 - y0) * k, 1.0)
+}
+
+/// Relay's mixer with its meters moving; `t` is when what it hears is heard.
+priv fn show_console(r: Film, mut s: bloodshot.Scene3D, t: f32) {
+    let face = desk_face()
+    let (w, h): (f32, f32) = (1160.0, 1317.0)
+    s.instance(r.panel, face.scaled(DESK_W, DESK_W * h / w, 1.0), shown(r.pics.console, 1.15))
+    let strips: [(f32, f32, Sound); 3] = [(138.0, 840.0, .Voice), (480.0, 840.0, .Guitar), (906.0, 1152.0, .Mix)]
+    for (x, low, what) in strips {
+        let l = meter(r, what, t) * (low - 324.0)
+        let yellow = low - (low - 324.0) * 0.8
+        for side in 0..2 {
+            let x0 = x + 16.0 * side.to_f32()
+            let top = low - std.f32.max(0.0, l - 7.0 * side.to_f32())
+            if top < low - 1.0 {
+                s.instance(r.panel, piece(face, DESK_W, w, h, x0, std.f32.max(top, yellow), x0 + 12.0, low, 0.004), glow(p3(0.05, 0.62, 0.2)))
+            }
+            if top < yellow { s.instance(r.panel, piece(face, DESK_W, w, h, x0, top, x0 + 12.0, yellow, 0.004), glow(p3(0.8, 0.5, 0.05))) }
+        }
+    }
+}
+
+/// OBS on the PC's screen: its meter at `l`, the recording's clock.
+priv fn show_obs(r: Film, mut s: bloodshot.Scene3D, face: bloodshot.Transform3D, map: bloodshot.Map3D, l: f32, second: f32) {
+    s.instance(r.panel, face.scaled(SCREEN_W, SCREEN_H, 1.0), shown(map, BRIGHT))
+    let ends: [(f32, f32, bloodshot.V3); 3] = [(0.0, 0.667, p3(0.09, 0.78, 0.16)), (0.667, 0.85, p3(0.95, 0.78, 0.08)), (0.85, 1.0, p3(0.95, 0.12, 0.09))]
+    for (a, b, tint) in ends {
+        for row in 0..2 {
+            let to = std.f32.min(b, l - 0.012 * row.to_f32())
+            if to <= a { continue }
+            let y = 538.0 + 8.0 * row.to_f32()
+            s.instance(r.panel, piece(face, SCREEN_W, 1280.0, 720.0, 448.0 + 396.0 * a, y, 448.0 + 396.0 * to, y + 5.0, 0.004), glow(tint))
+        }
+    }
+    let row = std.num.min<u64>(std.f32.max(0.0, second).to_u64(), 39)
+    s.instance(r.rows[row], piece(face, SCREEN_W, 1280.0, 720.0, 1148.0, 651.0, 1268.0, 667.5, 0.004), shown(r.pics.clock, BRIGHT))
+}
+
+/// The Mac's whole screen, `w` across, with the launch playing on it.
+priv fn show_mac(r: Film, mut s: bloodshot.Scene3D, face: bloodshot.Transform3D, close: bloodshot.Transform3D, w: f32, t: f32, bright: f32) {
+    s.moving_instance(r.panel, face.scaled(w, w * 0.625, 1.0), close.scaled(w, w * 0.625, 1.0), shown(r.pics.mac, bright))
+    let f = std.num.min<u64>((std.f32.max(0.0, t - CUT) * 30.0 + 0.01).to_u64(), r.sheets.len() * 45 - 1)
+    let lift = 0.0012 * w
+    let (a, b) = (piece(face, w, 1440.0, 900.0, 150.0, 76.0, 1290.0, 717.0, lift), piece(close, w, 1440.0, 900.0, 150.0, 76.0, 1290.0, 717.0, lift))
+    s.moving_instance(r.cells[f % 45], a, b, shown(r.sheets[f / 45], bright))
+}
+
+/// Words lying on the floor; at 0 they are as dark as it is, and gone.
+priv fn write_flat(r: Film, mut s: bloodshot.Scene3D, n: u64, x: f32, z: f32, size: f32, lit: f32) {
+    if lit <= 0.0 { return }
+    let w = r.words[n]
+    let ink = bloodshot.Material3D { alpha_map: w.map, ..glow(p3(0.72, 0.72, 0.74).mul(0.04 + 0.96 * lit)) }
+    s.instance(r.panel, at(x, 0.006, z).pitch(-std.f32.PI * 0.5).scaled(size * w.aspect, size, 1.0), ink)
+}
+
+// --- The two scenes
+
+priv fn lights(r: Film, mut s: bloodshot.Scene3D, mid: bloodshot.V3) {
+    let up = p3(0.0, 1.0, 0.0)
+    // A large soft one from behind, which draws the edges, a warm one from the left and a weak cool one.
+    s.area_light_onesided(r.panel, mid.add(p3(0.0, 11.0, -11.0)), mid.add(p3(0.0, 1.0, 0.0)), up, 22.0, 3.5, p3(2300.0, 2550.0, 3000.0))
+    s.area_light(r.panel, mid.add(p3(-10.0, 10.0, 7.0)), mid, up, 7.0, 6.0, p3(1500.0, 1330.0, 1130.0))
+    s.area_light(r.panel, mid.add(p3(12.0, 7.0, 6.0)), mid, up, 5.0, 5.0, p3(330.0, 400.0, 520.0))
+    // And one on the wall far behind, so that the dark has a horizon.
+    s.area_light_onesided(r.panel, mid.add(p3(0.0, 5.5, -13.0)), mid.add(p3(0.0, 7.5, -24.0)), up, 34.0, 1.5, p3(420.0, 500.0, 720.0))
+    s.instance(r.floor, at(mid.x, 0.0, 0.0), paint(.Floor))
+}
+
+pub const MIC_1: bloodshot.V3 = bloodshot.V3 { x: -12.3, y: 0.0, z: 2.2 }
+pub const MIC_2: bloodshot.V3 = bloodshot.V3 { x: -10.2, y: 0.0, z: -2.6 }
+pub fn podcast_pc() -> bloodshot.Transform3D { at(10.6, 0.0, -0.5).yaw(-0.42) }
+/// Where the sound goes into OBS: the left end of its meter.
+pub fn meter_end() -> Way {
+    let face = monitor_face(podcast_pc())
+    let k = SCREEN_W / 1280.0
+    Way { pos: bloodshot.V3 { x: (446.0 - 640.0) * k, y: (360.0 - 542.5) * k, z: 0.02 }, dir: bloodshot.V3 { x: 0.55, y: 0.0, z: -0.83 } }.on(face)
+}
+
+pub fn scene_mics(r: Film, mut s: bloodshot.Scene3D, t: f32) {
+    // The light goes along with the camera.
+    lights(r, mut s, p3(std.f32.clamp(look_at(t).aim.x * 0.8, -9.0, 8.0), 0.0, 0.0))
+    r.broadcast.show(mut s, bloodshot.Transform3D.at(MIC_1))
+    r.studio.show(mut s, bloodshot.Transform3D.at(MIC_2))
+    write_flat(r, mut s, 0, MIC_1.x + 1.6, MIC_1.z + 0.1, 0.56, 1.0)
+    write_flat(r, mut s, 1, MIC_2.x + 1.6, MIC_2.z + 0.3, 0.56, 1.0)
+    write_flat(r, mut s, 2, 4.4, -4.3, 0.8, 1.0)
+    r.desk.show(mut s, at(0.0, 0.0, 0.0))
+    let here = now(t)
+    show_console(r, mut s, t + here / SPEED)
+    // The lanes end at 0, where the mixer is, and what comes out of it starts there.
+    for i in 0..2 { show_wave(r, mut s, r.lanes[i], -r.lanes[i].length, [i], [if i == 0 { ORANGE } else { BLUE }], t, 1.6, (1.0, 1.3)) }
+    show_wave(r, mut s, r.lanes[2], 0.0, [0, 1], [ORANGE, BLUE], t, 1.75, (1.1, 2.4))
+    r.monitor.show(mut s, podcast_pc())
+    show_obs(r, mut s, monitor_face(podcast_pc()), r.pics.obs_mic, meter(r, .Mix, t + (here - r.lanes[2].length) / SPEED), t)
+}
+
+pub fn macbook() -> bloodshot.Transform3D { at(-9.6, 0.0, 0.2).yaw(0.16).scaled(1.25, 1.25, 1.25) }
+pub fn studio_case() -> bloodshot.Transform3D { at(-0.6, 0.0, -0.9).yaw(0.08) }
+pub fn studio_pc() -> bloodshot.Transform3D { at(5.6, 0.0, -0.9).yaw(-0.06) }
+
+/// Where a screen on its way is, `u` of the way there.
+priv fn sent(u: f32) -> (bloodshot.Transform3D, f32) {
+    let from = laptop_face(macbook())
+    let to = monitor_face(studio_pc()).compose(at(0.0, (360.0 - 259.5) * SCREEN_W / 1280.0, 0.01))
+    let e = u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+    let p = from.origin.lerp(to.origin, e)
+    let up = std.f32.sin(std.f32.PI * e)
+    let mid = bloodshot.Transform3D.at(p.add(p3(0.0, 2.1 * up, 1.4 * up + 0.05)))
+    let turn = mid.yaw(0.16 + (-0.06 - 0.16) * e + 0.35 * up).pitch(-0.3 * (1.0 - e))
+    (turn, LID_W * 1.25 + (648.0 * SCREEN_W / 1280.0 - LID_W * 1.25) * e)
+}
+
+pub fn scene_mac(r: Film, mut s: bloodshot.Scene3D, t: f32) {
+    lights(r, mut s, p3(std.f32.clamp(look_at(t).aim.x * 0.8, -7.0, 5.0), 0.0, 0.0))
+    r.laptop.show(mut s, macbook())
+    let lid = laptop_face(macbook())
+    show_mac(r, mut s, lid, lid, LID_W, t, BRIGHT * 1.1)
+    // Only while both are in the picture, and out of the caption's way.
+    let names = smooth(t, CUT + 5.6, CUT + 6.1) - smooth(t, CUT + 8.0, CUT + 8.4)
+    write_flat(r, mut s, 3, -9.4, 3.15, 0.85, names)
+    write_flat(r, mut s, 4, 4.4, 2.3, 0.85, names)
+    r.tower.show(mut s, studio_case())
+    r.monitor.show(mut s, studio_pc())
+    let here = now(t)
+    let lane = r.lanes[3]
+    show_wave(r, mut s, lane, 0.0, [2], [GREEN], t, 1.7, (1.2, 1.2))
+    let l = meter(r, .Mac, t + (here - lane.length) / SPEED)
+    let face = monitor_face(studio_pc())
+    show_obs(r, mut s, face, r.pics.obs_mac, l, t - CUT)
+    // The speakers play it: their cones move as far as its low notes do.
+    for side in 0..2 {
+        let base = at(if side == 0 { 1.45f32 } else { 9.75 }, 0.0, -0.5).yaw(if side == 0 { 0.16f32 } else { -0.24 })
+        r.speaker.show(mut s, base)
+        let low = meter(r, .Low, t + (here - lane.length) / SPEED)
+        let push = 0.11 * low * std.f32.sin(t * 150.0)
+        r.cone.show(mut s, base.compose(bloodshot.Transform3D.align_y(WOOFER.add(p3(0.0, 0.0, push)), p3(0.0, 0.0, 1.0))))
+        r.cone.show(mut s, base.compose(bloodshot.Transform3D.align_y(TWEETER, p3(0.0, 0.0, 1.0))).scaled(0.45, 0.45, 0.45))
+    }
+    // The Mac's screen, over and over, on its way to OBS, which has it from when the first is there.
+    if t >= SEND + FLIGHT {
+        let (at_end, w) = sent(1.0)
+        show_mac(r, mut s, at_end, at_end, w, t, BRIGHT)
+    }
+    for i in 0..SENT {
+        let u = (t - SEND - EVERY * i.to_f32()) / FLIGHT
+        if u <= 0.0 || u >= 1.0 { continue }
+        let (a, w) = sent(u)
+        let (b, _) = sent(std.f32.min(1.0, u + SHUTTER / FLIGHT))
+        s.moving_instance(r.sheet, a.compose(at(0.0, 0.0, -0.035)).scaled(w, w, 1.0), b.compose(at(0.0, 0.0, -0.035)).scaled(w, w, 1.0), paint(.Dark))
+        show_mac(r, mut s, a, b, w, t, BRIGHT)
+    }
+}
