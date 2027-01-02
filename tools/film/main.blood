@@ -1,17 +1,20 @@
-/// What Relay does, in twenty seconds: several inputs into one microphone of its own, and sound and video
+/// What Relay does, in half a minute: several inputs into one microphone of its own, and sound and video
 /// between computers. Made with `bash tools/film/make.sh`.
 namespace bloodshot.relay_film
 
 /// Where each shot starts, in seconds; the last is the end.
 priv const INPUTS: f32 = 1.8
-priv const COMPUTERS: f32 = 8.8
-priv const VIDEO: f32 = 14.8
-priv const CLOSE: f32 = 17.6
-priv const END: f32 = 20.6
+priv const COMPUTERS: f32 = 10.2
+priv const VIDEO: f32 = 18.6
+priv const CLOSE: f32 = 23.4
+priv const END: f32 = 31.0
 /// Things that happen inside a shot.
-priv const APPS: f32 = 5.4
-priv const PHONES: f32 = 12.2
-priv const WINDOW: f32 = 15.2
+priv const APPS: f32 = 6.0
+priv const PHONES: f32 = 15.2
+priv const WINDOW: f32 = 19.1
+/// The end goes to black, picture and sound.
+priv const FADE: f32 = 28.9
+priv const BLACK: f32 = 30.9
 /// How long a cable takes to be laid.
 priv const LAY: f32 = 0.5
 
@@ -377,6 +380,12 @@ priv fn say(mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, ke
     bloodshot.draw_text(mut v, mut stage, key, text, bloodshot.TextSpec { x, y, size_pt: size, face, ink: INK.with_alpha(shown) })
 }
 
+/// How much of the picture is gone, 0 to 1: slow at both ends.
+priv fn faded(t: f32) -> f32 {
+    let u = ui.clamp01((t - FADE) / (BLACK - FADE))
+    u * u * (3.0 - 2.0 * u)
+}
+
 priv fn presence(t: f32, from: f32, to: f32) -> f32 {
     std.f32.min(ui.clamp01((t - from) / 0.25), ui.clamp01((to - t) / 0.2))
 }
@@ -397,6 +406,7 @@ impl bloodshot.Painter for Film {
             let whole = ui.Rect { x: 0.0, y: 0.0, w: 960.0, h: 540.0 }
             if t < INPUTS { stage.image(1u32, whole, ui.clamp01((INPUTS - t) / 0.2)) }
             if t >= CLOSE { stage.image(2u32, whole, ui.clamp01((t - CLOSE) / 0.25)) }
+            if t > FADE { stage.image(3u32, whole, faded(t)) }
             let lines = captions()
             for i in 0..5 {
                 let (from, to) = (lines[i].from, lines[i].to)
@@ -472,16 +482,13 @@ priv fn soundtrack() -> audio.Buffer {
             tone(mut players.track.samples, notes[k], start, end, 1.5, if k == 0 { 0.15 } else { 0.085 }, false)
         }
     }
-    let notes: [(f32, f32); 7] = [
-        (0.6, 69.0), (3.0, 73.0), (APPS + 0.4, 74.0), (COMPUTERS + 0.3, 69.0), (PHONES + 0.2, 66.0), (VIDEO + 0.4, 71.0), (CLOSE + 0.3, 74.0)
+    let notes: [(f32, f32); 9] = [
+        (0.6, 69.0), (3.0, 73.0), (APPS + 0.4, 74.0), (COMPUTERS + 0.3, 69.0), (PHONES + 0.2, 66.0), (VIDEO + 0.4, 71.0), (VIDEO + 2.8, 69.0)
+        (CLOSE + 0.3, 74.0), (CLOSE + 3.3, 69.0)
     ]
     for (from, midi) in notes { tone(mut players.track.samples, midi, from, std.f32.min(from + 4.5, END), 0.03, 0.075, true) }
     let room = players.hall(4.0, -7.0)
-    let n = room.samples.len()
-    for i in 0..n {
-        let left = (n - i).to_f32() / 96000.0
-        room.samples[i] *= ui.clamp01(left / 2.0)
-    }
+    for i in 0..room.samples.len() { room.samples[i] *= 1.0 - faded((i / 2).to_f32() / 48000.0) }
     room.master_clean(-21.0, -3.0)
 }
 
@@ -503,7 +510,7 @@ priv fn build(look: Look, wav: Option<str>) -> bloodshot.Scene<Film> needs { std
     }
     let far: Vec<bloodshot.MeshId> = []
     let near: Vec<bloodshot.MeshId> = []
-    for i in 0..380 {
+    for i in 0..400 {
         let wide = 800.0 * 1.74 / 4096.0
         let a = i.to_f32() * 1.8 / 4096.0
         let b = i.to_f32() * 7.2 / 4096.0
@@ -569,7 +576,7 @@ priv fn build(look: Look, wav: Option<str>) -> bloodshot.Scene<Film> needs { std
         tl: seq.compile_timeline()?, audio: clips
         cuts: [ns(INPUTS), ns(COMPUTERS), ns(VIDEO), ns(CLOSE)]
         fonts: [bloodshot.FontSpec { slot: MEDIUM, spec: "$DIR/geist-medium.ttf" }]
-        images: [bloodshot.ImageSpec { slot: 1u32, path: "$DIR/title.png" }, bloodshot.ImageSpec { slot: 2u32, path: "$DIR/end.png" }]
+        images: [bloodshot.ImageSpec { slot: 1u32, path: "$DIR/title.png" }, bloodshot.ImageSpec { slot: 2u32, path: "$DIR/end.png" }, bloodshot.ImageSpec { slot: 3u32, path: "$DIR/black.png" }]
     }
 }
 

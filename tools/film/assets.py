@@ -71,6 +71,8 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
                        check=True, capture_output=True, timeout=60)
         save(Image.open(shot).convert('RGBA').resize((1920, 1080), Image.Resampling.LANCZOS), f'{name}.png')
 
+save(Image.new('RGBA', (16, 16), (0, 0, 0, 255)), 'black.png')
+
 # --- The mixer
 mixer = Image.open(os.path.join(site, 'art', 'screenshot.png')).convert('RGB')
 px = mixer.load()
