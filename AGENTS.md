@@ -143,7 +143,7 @@ a build to try turns "Offer builds that are not released yet" on as well (`engin
   captions are in `main.blood`, what is in front of it in `scenes.blood`, the screens in `assets.py`. Its sound is
   real recordings (`media`, sources in `sounds.py`), and every waveform and meter is drawn from them, so timing
   that changes in one changes in the other. Use `--build`, then `--stills` on the program to try it.
-  Show the owner a preview first (`--size 1280x720 --fps 30`, `BLOODSHOT_SPP=10`, 4 minutes); the whole quality
+  Show the owner a preview first (`--layout-size --fps 30`, `BLOODSHOT_SPP=10`, 3 minutes; other sizes misplace the captions); the whole quality
   takes most of an hour and is for a film they have approved.
 - Screenshots: `powershell -File tools/screenshot.ps1 -ProcId <pid> -Out shot.png` takes one of a window even
   behind others. Look at every page you changed.

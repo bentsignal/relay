@@ -100,9 +100,10 @@ impl bloodshot.Painter for Film {
             stage.plate_ground_full(ui.Color.srgb(14u8, 15u8, 18u8, 1.0))
             let whole = ui.Rect { x: 0.0, y: 0.0, w: 960.0, h: 540.0 }
             stage.image(2u32, whole, 1.0)
+            // Words are over every picture, the black one too, so they fade by themselves.
             let lines = captions()
             for i in 0..6 {
-                let a = smooth(t, lines[i].from, lines[i].from + 0.3) * (1.0 - smooth(t, lines[i].to - 0.2, lines[i].to))
+                let a = smooth(t, lines[i].from, lines[i].from + 0.3) * (1.0 - smooth(t, lines[i].to - 0.2, lines[i].to)) * (1.0 - smooth(t, FADE, BLACK))
                 if a <= 0.01 { continue }
                 let x = 480.0 - r.wide[i] * 0.5
                 bloodshot.draw_text(mut v, mut stage, "caption$i", lines[i].text, bloodshot.TextSpec {
