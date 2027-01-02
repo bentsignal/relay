@@ -162,11 +162,16 @@ priv fn build(look: Look) -> bloodshot.Scene<Film> needs { std.sys.Fs, std.sys.S
     for i in 1..13 { sheets.push(read_picture(mut g, if i < 10 { "launch0$i.png" } else { "launch$i.png" })?) }
     // Half a pixel in, so that no picture shows its neighbour's edge.
     let cells: Vec<bloodshot.MeshId> = []
+    let movie: Vec<bloodshot.DynamicMesh3D> = []
     for i in 0..45 {
         let (x, y) = ((i % 5).to_f32(), (i / 5).to_f32())
         let (ex, ey): (f32, f32) = (0.7 / 4000.0, 0.7 / 4050.0)
-        cells.push(part_of(mut g, x / 5.0 + ex, 1.0 - (y + 1.0) / 9.0 + ey, (x + 1.0) / 5.0 - ex, 1.0 - y / 9.0 - ey))
+        let (u0, v0, u1, v1) = (x / 5.0 + ex, 1.0 - (y + 1.0) / 9.0 + ey, (x + 1.0) / 5.0 - ex, 1.0 - y / 9.0 - ey)
+        cells.push(part_of(mut g, u0, v0, u1, v1))
+        movie.push(g.add_dynamic_mesh(MOVIE.mesh(u0, v0, u1, v1), true)?)
     }
+    let desktop = g.add_dynamic_mesh(DESKTOP.mesh(0.0, 0.0, 1.0, 1.0), true)?
+    let gaps = g.add_dynamic_mesh(DESKTOP.mesh(0.0, 0.0, 1.0, 1.0), true)?
     let rows: Vec<bloodshot.MeshId> = []
     for i in 0..40 { rows.push(part_of(mut g, 0.0, 1.0 - (i + 1).to_f32() / 40.0, 1.0, 1.0 - i.to_f32() / 40.0)) }
     let bars: Vec<bloodshot.MeshId> = []
@@ -191,7 +196,7 @@ priv fn build(look: Look) -> bloodshot.Scene<Film> needs { std.sys.Fs, std.sys.S
         look, pics, bars: move bars, cells: move cells, rows: move rows, sheets: move sheets, words: move names, levels: move levels
         panel: g.add(bloodshot.Mesh3D.panel())
         floor: g.add(bloodshot.Mesh3D.cyclorama(120.0, 30.0, -22.0, 9.0, 30.0))
-        sheet: g.add(bloodshot.Mesh3D.slab_segs(p3(1.012, 0.637, 0.04), 0.01, 2))
+        desktop, movie: move movie, gaps
         broadcast: broadcast_mic(mut g), studio: studio_mic(mut g), desk: mixer_desk(mut g), monitor: monitor(mut g), laptop: laptop(mut g)
         tower: pc_case(mut g), speaker: speaker(mut g), cone: cone(mut g), lanes: move lanes, wide: move wide
     }

@@ -140,7 +140,8 @@ a build to try turns "Offer builds that are not released yet" on as well (`engin
   `%APPDATA%\Relay Dev`. Take it away afterwards.
 - The film that shows what Relay does is code in `tools/film`, made by `bash tools/film/make.sh OUT.mp4` with
   [Bloodshot](https://github.com/anomalyco/bloodshot), which brings a newer Blood of its own. The camera and the
-  captions are in `main.blood`, what is in front of it in `scenes.blood`, the screens in `assets.py`. Its sound is
+  captions are in `main.blood`, what is in front of it in `scenes.blood`, the screen that
+  flies over in pixels in `pixels.blood`, the screens in `assets.py`. Its sound is
   real recordings (`media`, sources in `sounds.py`), and every waveform and meter is drawn from them, so timing
   that changes in one changes in the other. Use `--build`, then `--stills` on the program to try it.
   Show the owner a preview first (`--layout-size --fps 30`, `BLOODSHOT_SPP=10`, 3 minutes; other sizes misplace the captions); the whole quality

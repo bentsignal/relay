@@ -1,0 +1,96 @@
+/// The Mac's screen on its way to the PC: it comes apart into its pixels, which float over and make the same
+/// picture there. What they show goes on playing meanwhile.
+namespace bloodshot.relay_film
+
+/// When the first leave, how long it takes until the last do, and how long each is on its way at most.
+pub const SEND: f32 = CUT + 6.1
+priv const LEAVING: f32 = 1.7
+priv const FLIGHT: f32 = 2.5
+/// When the last is there.
+pub const SENT: f32 = SEND + LEAVING + FLIGHT
+
+/// The screen's size in its own pixels, and where the launch plays on it.
+pub const MAC_W: f32 = 1440.0
+pub const MAC_H: f32 = 900.0
+pub const PLAYER: [f32; 4] = [150.0, 76.0, 1290.0, 717.0]
+
+/// A part of the screen, cut into `nx` by `ny`.
+@derive(Copy)
+pub struct Grid { pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32, pub nx: u64, pub ny: u64 }
+pub const DESKTOP: Grid = Grid { x0: 0.0, y0: 0.0, x1: MAC_W, y1: MAC_H, nx: 120, ny: 75 }
+pub const MOVIE: Grid = Grid { x0: PLAYER[0], y0: PLAYER[1], x1: PLAYER[2], y1: PLAYER[3], nx: 95, ny: 54 }
+
+/// A mesh of all of them, each with its piece of the picture, which is at u0, v0 (its bottom left) to u1, v1.
+pub fn Grid.mesh(c: Grid, u0: f32, v0: f32, u1: f32, v1: f32) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let (w, h) = (1.0 / c.nx.to_f32(), 1.0 / c.ny.to_f32())
+    for y in 0..c.ny {
+        for x in 0..c.nx {
+            let (a, b) = (x.to_f32() * w, 1.0 - (y + 1).to_f32() * h)
+            let (ua, ub) = (u0 + (u1 - u0) * a, u0 + (u1 - u0) * (a + w))
+            let (va, vb) = (v0 + (v1 - v0) * b, v0 + (v1 - v0) * (b + h))
+            m.push_quad_uv(
+                [p3(a, b, 0.0), p3(a + w, b, 0.0), p3(a + w, b + h, 0.0), p3(a, b + h, 0.0)]
+                [bloodshot.UV3D { u: ua, v: va }, bloodshot.UV3D { u: ub, v: va }, bloodshot.UV3D { u: ub, v: vb }, bloodshot.UV3D { u: ua, v: vb }]
+                p3(0.0, 0.0, 1.0)
+            )
+        }
+    }
+    m
+}
+
+/// The same number from 0 to 1 for the same `n` and `salt`.
+priv fn chance(n: u64, salt: u64) -> f32 {
+    let x = (n * 2654435761 + salt * 974711 + 12345) % 4294967296
+    let y = ((x / 65536) * 40503 + (x % 65536) * 30011 + salt * 7919) % 1000003
+    (y * 48271 % 1000003).to_f32() / 1000003.0
+}
+
+/// The pixels of a part at a time; or, with `gaps`, the dark they leave on the Mac until it has drawn the next.
+@derive(Copy)
+pub struct Pixels { pub grid: Grid, pub from: bloodshot.Transform3D, pub to: bloodshot.Transform3D, pub gaps: bool, pub lift: f32 }
+
+impl bloodshot.PatchSource for Pixels {
+    fn sample_vertex(s: Pixels, index: u64, t_ns: u64) -> bloodshot.PatchVertex {
+        let t = bloodshot.secs(t_ns)
+        let (n, corner) = (index / 4, index % 4)
+        let g = s.grid
+        let (w, h) = ((g.x1 - g.x0) / g.nx.to_f32(), (g.y1 - g.y0) / g.ny.to_f32())
+        let (x, y) = (g.x0 + ((n % g.nx).to_f32() + 0.5) * w, g.y0 + ((n / g.nx).to_f32() + 0.5) * h)
+        let id = n + g.nx * 100003
+        // The right side goes first, in ragged patches.
+        let patch = 0.5 + 0.25 * std.f32.sin(x * 0.011 + y * 0.017) + 0.25 * std.f32.sin(x * 0.023 - y * 0.013 + 2.0)
+        let late = 0.58 * (1.0 - x / MAC_W) + 0.2 * patch + 0.22 * chance(id, 1)
+        let leave = SEND + LEAVING * late
+        let (cx, cy): (f32, f32) = (if corner == 1 || corner == 2 { 0.5 } else { -0.5 }, if corner >= 2 { 0.5 } else { -0.5 })
+        // Both pictures are one wide in their own frames.
+        let (px, py) = ((x - MAC_W * 0.5) / MAC_W, (MAC_H * 0.5 - y) / MAC_W)
+        if s.gaps {
+            let size = if t < leave { 0.0001f32 } else { std.f32.max(0.0001, 1.0 - smooth(t, leave + 0.12, leave + 0.75)) }
+            let p = s.from.point(p3(px + cx * size * w / MAC_W, py + cy * size * h / MAC_W, s.lift))
+            return bloodshot.PatchVertex { point: p, normal: s.from.z }
+        }
+        let u = ui.clamp01((t - leave) / (FLIGHT * (0.78 + 0.22 * chance(id, 2))))
+        let e = u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+        let out = std.f32.sin(std.f32.PI * e)
+        // Those that haven't left are behind the screen and next to nothing, and so is the desktop behind the launch.
+        let behind = g.x0 == 0.0 && x - w * 0.5 >= PLAYER[0] && x + w * 0.5 <= PLAYER[2] && y - h * 0.5 >= PLAYER[1] && y + h * 0.5 <= PLAYER[3]
+        let size = if u <= 0.0 || behind { 0.0001f32 } else { 1.0 + 0.2 * out }
+        let a = s.from.point(p3(px, py, if u <= 0.0 || behind { -0.002 } else { s.lift }))
+        let b = s.to.point(p3(px, py, s.lift))
+        // Each goes its own way, and all of them in the same slow swirl.
+        let (r1, r2, r3) = (chance(id, 3) - 0.5, chance(id, 4) - 0.5, chance(id, 5) - 0.5)
+        let (m1, m2) = (std.f32.sin(px * 9.0 + t * 1.3 + e * 5.0), std.f32.sin(py * 13.0 - t * 1.1 + e * 4.0))
+        let away = p3(r1 * 1.1 + 0.3 * m2, 1.0 + r2 * 0.85 + 0.34 * m1, 1.0 + r3 * 1.5 + 0.3 * m2).mul(out)
+        let mid = a.lerp(b, e).add(away)
+        let (sx, sy) = (s.from.x.lerp(s.to.x, e), s.from.y.lerp(s.to.y, e))
+        // They turn a little on the way.
+        let (k, tip) = ((chance(id, 6) - 0.5) * 1.0 * out, (chance(id, 7) - 0.5) * 0.8 * out)
+        let across = sx.add(s.from.z.unit().mul(sx.length() * k)).unit().mul(sx.length())
+        let up = sy.add(s.from.z.unit().mul(sy.length() * tip)).unit().mul(sy.length())
+        bloodshot.PatchVertex {
+            point: mid.add(across.mul(cx * size * w / MAC_W)).add(up.mul(cy * size * h / MAC_W))
+            normal: across.cross(up).unit()
+        }
+    }
+}

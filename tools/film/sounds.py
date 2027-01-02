@@ -3,8 +3,9 @@
 #
 #   python tools/film/sounds.py OUT
 #
-# The recordings are in media/: a narrator (freesound.org/s/384982) and an acoustic guitar
-# (freesound.org/s/338082), both CC0, and NASA's live broadcast of the launch of Artemis II, public domain.
+# The recordings are in media/: the host of NASA's podcast Curious Universe (the episode "What Voyager Teaches Us
+# From One Light-Day Away") and NASA's live broadcast of the launch of Artemis II, both public domain, and an
+# acoustic guitar (freesound.org/s/338082), CC0.
 import os
 import subprocess
 import sys
@@ -62,10 +63,8 @@ def squeeze(x, ceiling):
     return x * np.minimum(low, np.convolve(np.pad(low, (n, n), mode='edge'), w / w.sum(), 'valid'))[:, None]
 
 
-voice = placed(level(band(load('voice.opus')[:round(12.95 * RATE)], 70, 16000), -19), -0.42)
+voice = placed(level(band(load('voice.opus'), 70, 16000), -19), 0.45)
 guitar = placed(level(load('guitar.opus'), -23), 1.62)
-# The narrator's breath before the first word is left out.
-voice *= ease(np.arange(len(voice)) / RATE - AROUND, 0.40, 0.48)[:, None]
 mac = placed(level(band(load('launch.mp4'), 32, 15000), -18), CUT)
 t = np.arange(len(voice)) / RATE - AROUND
 

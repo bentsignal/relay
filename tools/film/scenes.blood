@@ -7,11 +7,6 @@ pub const CUT: f32 = 13.2
 pub const FADE: f32 = 28.6
 pub const BLACK: f32 = 30.6
 pub const END: f32 = 30.7
-/// The Mac's screen leaves for the PC: the first time, how often, how many times, and how long it takes.
-pub const SEND: f32 = CUT + 6.2
-priv const EVERY: f32 = 0.42
-priv const SENT: u64 = 9
-priv const FLIGHT: f32 = 1.7
 
 /// Words as a picture, for the things in the scene.
 @derive(Copy)
@@ -41,7 +36,10 @@ pub struct Film {
     pub tower: Thing
     pub speaker: Thing
     pub cone: Thing
-    pub sheet: bloodshot.MeshId
+    /// The Mac's screen in pixels: all but the launch, the launch for each place on a sheet, and the gaps.
+    pub desktop: bloodshot.DynamicMesh3D
+    pub movie: Vec<bloodshot.DynamicMesh3D>
+    pub gaps: bloodshot.DynamicMesh3D
     pub lanes: Vec<Route>
     pub words: Vec<Words>
     pub levels: Vec<u8>
@@ -179,13 +177,23 @@ priv fn show_obs(r: Film, mut s: bloodshot.Scene3D, face: bloodshot.Transform3D,
     s.instance(r.rows[row], piece(face, SCREEN_W, 1280.0, 720.0, 1148.0, 651.0, 1268.0, 667.5, 0.004), shown(r.pics.clock, BRIGHT))
 }
 
+/// Which picture of the launch plays.
+priv fn playing(r: Film, t: f32) -> u64 { std.num.min<u64>((std.f32.max(0.0, t - CUT) * 30.0 + 0.01).to_u64(), r.sheets.len() * 45 - 1) }
+
 /// The Mac's whole screen, `w` across, with the launch playing on it.
-priv fn show_mac(r: Film, mut s: bloodshot.Scene3D, face: bloodshot.Transform3D, close: bloodshot.Transform3D, w: f32, t: f32, bright: f32) {
-    s.moving_instance(r.panel, face.scaled(w, w * 0.625, 1.0), close.scaled(w, w * 0.625, 1.0), shown(r.pics.mac, bright))
-    let f = std.num.min<u64>((std.f32.max(0.0, t - CUT) * 30.0 + 0.01).to_u64(), r.sheets.len() * 45 - 1)
-    let lift = 0.0012 * w
-    let (a, b) = (piece(face, w, 1440.0, 900.0, 150.0, 76.0, 1290.0, 717.0, lift), piece(close, w, 1440.0, 900.0, 150.0, 76.0, 1290.0, 717.0, lift))
-    s.moving_instance(r.cells[f % 45], a, b, shown(r.sheets[f / 45], bright))
+priv fn show_mac(r: Film, mut s: bloodshot.Scene3D, face: bloodshot.Transform3D, w: f32, t: f32, bright: f32) {
+    s.instance(r.panel, face.scaled(w, w * MAC_H / MAC_W, 1.0), shown(r.pics.mac, bright))
+    let f = playing(r, t)
+    s.instance(r.cells[f % 45], piece(face, w, MAC_W, MAC_H, PLAYER[0], PLAYER[1], PLAYER[2], PLAYER[3], 0.0012 * w), shown(r.sheets[f / 45], bright))
+}
+
+/// The same screen on its way from `from` to `to`, in pixels.
+priv fn show_pixels(r: Film, mut s: bloodshot.Scene3D, from: bloodshot.Transform3D, to: bloodshot.Transform3D, t: f32) {
+    let f = playing(r, t)
+    let time = bloodshot.DynamicShutterSpec { open_ns: bloodshot.ms((t * 1000.0).to_u64()), close_ns: bloodshot.ms(((t + SHUTTER) * 1000.0).to_u64()) }
+    s.dynamic_shutter_instance(r.desktop, Pixels { grid: DESKTOP, from, to, gaps: false, lift: 0.002 }, time, shown(r.pics.mac, BRIGHT * 1.1))
+    s.dynamic_shutter_instance(r.movie[f % 45], Pixels { grid: MOVIE, from, to, gaps: false, lift: 0.004 }, time, shown(r.sheets[f / 45], BRIGHT * 1.1))
+    s.dynamic_shutter_instance(r.gaps, Pixels { grid: DESKTOP, from, to, gaps: true, lift: 0.0018 }, time, paint(.Black))
 }
 
 /// Words lying on the floor; at 0 they are as dark as it is, and gone.
@@ -241,23 +249,15 @@ pub fn macbook() -> bloodshot.Transform3D { at(-9.6, 0.0, 0.2).yaw(0.16).scaled(
 pub fn studio_case() -> bloodshot.Transform3D { at(-0.6, 0.0, -0.9).yaw(0.08) }
 pub fn studio_pc() -> bloodshot.Transform3D { at(5.6, 0.0, -0.9).yaw(-0.06) }
 
-/// Where a screen on its way is, `u` of the way there.
-priv fn sent(u: f32) -> (bloodshot.Transform3D, f32) {
-    let from = laptop_face(macbook())
-    let to = monitor_face(studio_pc()).compose(at(0.0, (360.0 - 259.5) * SCREEN_W / 1280.0, 0.01))
-    let e = u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
-    let p = from.origin.lerp(to.origin, e)
-    let up = std.f32.sin(std.f32.PI * e)
-    let mid = bloodshot.Transform3D.at(p.add(p3(0.0, 2.1 * up, 1.4 * up + 0.05)))
-    let turn = mid.yaw(0.16 + (-0.06 - 0.16) * e + 0.35 * up).pitch(-0.3 * (1.0 - e))
-    (turn, LID_W * 1.25 + (648.0 * SCREEN_W / 1280.0 - LID_W * 1.25) * e)
-}
+/// Where the Mac's screen is in OBS, and how wide.
+priv const SOURCE_W: f32 = 648.0 * SCREEN_W / 1280.0
+priv fn source_face() -> bloodshot.Transform3D { monitor_face(studio_pc()).compose(at(0.0, (360.0 - 259.5) * SCREEN_W / 1280.0, 0.006)) }
 
 pub fn scene_mac(r: Film, mut s: bloodshot.Scene3D, t: f32) {
     lights(r, mut s, p3(std.f32.clamp(look_at(t).aim.x * 0.8, -7.0, 5.0), 0.0, 0.0))
     r.laptop.show(mut s, macbook())
     let lid = laptop_face(macbook())
-    show_mac(r, mut s, lid, lid, LID_W, t, BRIGHT * 1.1)
+    show_mac(r, mut s, lid, LID_W, t, BRIGHT * 1.1)
     // Only while both are in the picture, and out of the caption's way.
     let names = smooth(t, CUT + 5.6, CUT + 6.1) - smooth(t, CUT + 8.0, CUT + 8.4)
     write_flat(r, mut s, 3, -9.4, 3.15, 0.85, names)
@@ -279,17 +279,9 @@ pub fn scene_mac(r: Film, mut s: bloodshot.Scene3D, t: f32) {
         r.cone.show(mut s, base.compose(bloodshot.Transform3D.align_y(WOOFER.add(p3(0.0, 0.0, push)), p3(0.0, 0.0, 1.0))))
         r.cone.show(mut s, base.compose(bloodshot.Transform3D.align_y(TWEETER, p3(0.0, 0.0, 1.0))).scaled(0.45, 0.45, 0.45))
     }
-    // The Mac's screen, over and over, on its way to OBS, which has it from when the first is there.
-    if t >= SEND + FLIGHT {
-        let (at_end, w) = sent(1.0)
-        show_mac(r, mut s, at_end, at_end, w, t, BRIGHT)
-    }
-    for i in 0..SENT {
-        let u = (t - SEND - EVERY * i.to_f32()) / FLIGHT
-        if u <= 0.0 || u >= 1.0 { continue }
-        let (a, w) = sent(u)
-        let (b, _) = sent(std.f32.min(1.0, u + SHUTTER / FLIGHT))
-        s.moving_instance(r.sheet, a.compose(at(0.0, 0.0, -0.035)).scaled(w, w, 1.0), b.compose(at(0.0, 0.0, -0.035)).scaled(w, w, 1.0), paint(.Dark))
-        show_mac(r, mut s, a, b, w, t, BRIGHT)
+    if t >= SENT {
+        show_mac(r, mut s, source_face(), SOURCE_W, t, BRIGHT)
+    } else if t > SEND - SHUTTER {
+        show_pixels(r, mut s, lid.scaled(LID_W, LID_W, LID_W), source_face().scaled(SOURCE_W, SOURCE_W, SOURCE_W), t)
     }
 }
